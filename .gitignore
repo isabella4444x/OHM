@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+
+# Experiment outputs
+checkpoints/
+logs/
+outputs/
+runs/
+wandb/
+
+# Local datasets and generated assets
+data/*
+!data/README.md
+
