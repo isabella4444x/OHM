@@ -18,7 +18,26 @@ outputs/
 runs/
 wandb/
 
-# Local datasets and generated assets
+# Local datasets
 data/*
 !data/README.md
+!data/raw/
+data/raw/*
+!data/raw/README.md
+!data/raw/omomo/
+data/raw/omomo/*
+!data/raw/omomo/README.md
+!data/raw/lafan/
+data/raw/lafan/*
+!data/raw/lafan/README.md
+!data/raw/climb/
+data/raw/climb/*
+!data/raw/climb/README.md
+!data/retarget_data/
+data/retarget_data/*
+!data/retarget_data/README.md
+!data/retarget_data/wbt/
+data/retarget_data/wbt/*
+!data/retarget_data/wbt/README.md
 
+third_party/*

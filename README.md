@@ -34,38 +34,43 @@ human motion (mocap / video)
 
 ```text
 OHM/
-├── assets/           # Humanoid models and simulation assets
+├── ohm/              # Importable OHM Python package
+├── assets/           # Robots, objects, scenes, and terrains loaded by simulators
 ├── configs/          # Shared experiment configurations
 ├── data/             # Local datasets and generated artifacts
-├── distill/          # Generalist policy distillation
-├── envs/             # Humanoid simulation environments
-├── retarget/         # Mocap/video-to-humanoid motion retargeting
-├── rl/               # Reinforcement learning and motion tracking
-└── scripts/          # Training, evaluation, and data utilities
+├── docs/             # Workflow and data-contract documentation
+├── scripts/          # Training, retargeting, deployment, and distillation entry points
+└── third_party/      # Reference repositories, excluded from the OHM runtime
 ```
 
 ## Modules
 
-### `retarget/`
+### `ohm/retarget/`
 
 Transforms human trajectories from motion capture or video into motions that
 respect the target humanoid's morphology, joint limits, and dynamics.
 
-### `rl/`
+### `ohm/rl/`
 
-Trains humanoid policies from retargeted reference motions. This module will
-host environments, rewards, policy definitions, and training/evaluation code.
+Contains simulator backends, humanoid environments, managers, agents, rewards,
+and motion-tracking training/evaluation code.
 
-### `envs/`
-
-Contains humanoid simulation environments and assets shared by training and
-evaluation.
-
-### `distill/`
+### `ohm/distill/`
 
 Distills multiple experts or trajectory-conditioned policies into one policy
 that generalizes across human motions.
 
+### `ohm/play/`
+
+Contains ONNX policy loading, robot interfaces, input devices, and real-robot
+deployment workflows.
+
+### `assets/`
+
+Contains simulator-ready robots, objects, scenes, terrains, and meshes.
+
 ## Status
 
 OHM is in its initial research and infrastructure stage.
+
+See [`docs/workflow.md`](docs/workflow.md) for the native OHM workflow.

@@ -9,19 +9,85 @@ description = "One humanoid policy learning from diverse human motion."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
+dependencies = ["numpy>=1.24,<2"]
+
+[project.scripts]
+ohm-motion = "ohm.retarget.cli:main"
+ohm-distill-data = "ohm.distill.cli:main"
+ohm-distill = "ohm.distill.train_cli:main"
+ohm-train = "ohm.rl.train_agent:main"
+ohm-eval = "ohm.rl.eval_agent:main"
+ohm-play = "ohm.play.run_policy:main"
 
 [project.optional-dependencies]
 dev = [
   "pytest>=8.0",
   "ruff>=0.4",
 ]
+rl = [
+  "easydict",
+  "loguru",
+  "matplotlib",
+  "mujoco",
+  "omegaconf",
+  "onnx",
+  "onnxruntime",
+  "pygame",
+  "scipy",
+  "tensorboard",
+  "tensordict",
+  "tqdm",
+  "trimesh",
+  "tyro>=1.0.0",
+  "wandb",
+]
+retarget = [
+  "cvxpy",
+  "jinja2",
+  "libigl",
+  "matplotlib",
+  "mujoco",
+  "robot_descriptions",
+  "scipy",
+  "smplx",
+  "torch",
+  "trimesh",
+  "tyro",
+  "viser",
+  "yourdfpy",
+]
+play = [
+  "defusedxml",
+  "loguru",
+  "netifaces",
+  "onnx",
+  "onnxruntime",
+  "pydantic",
+  "pyyaml",
+  "scipy",
+  "sshkeyboard",
+  "termcolor",
+  "tyro",
+  "wandb",
+  "zmq",
+]
+train = ["torch>=2.2"]
+visual = ["matplotlib>=3.8"]
+
+[project.entry-points."ohm.rl.bridge"]
+unitree = "ohm.rl.bridge.unitree.unitree_sdk2py_bridge:UnitreeSdk2Bridge"
+booster = "ohm.rl.bridge.booster.booster_sdk2py_bridge:BoosterSdk2Bridge"
+
+[project.entry-points."ohm.rl.sdk"]
+unitree = "ohm.play.sdk.unitree.unitree_interface:UnitreeInterface"
+unitree_mp = "ohm.play.sdk.unitree.unitree_interface_mp:UnitreeInterfaceMP"
+booster = "ohm.play.sdk.booster.booster_interface:BoosterInterface"
 
 [tool.setuptools.packages.find]
-include = ["retarget*", "rl*", "distill*"]
+include = ["ohm*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
-
