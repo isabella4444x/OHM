@@ -11,10 +11,10 @@ import trimesh
 from isaaclab.sensors.ray_caster.patterns import PinholeCameraPatternCfg
 from loguru import logger
 
-from ohm.utils.module_utils import get_asset_root
-from ohm.utils.path import resolve_data_file_path
-from ohm.sensors.grouped_ray_caster_camera import GroupedRayCasterCamera, GroupedRayCasterCameraCfg
-from ohm.simulator.isaacsim.isaacsim import IsaacSim as BaseIsaacSim
+from ohm.rl.utils.module_utils import get_assets_root
+from ohm.rl.utils.path import resolve_data_file_path
+from ohm.rl.sensors.grouped_ray_caster_camera import GroupedRayCasterCamera, GroupedRayCasterCameraCfg
+from ohm.rl.simulator.isaacsim.isaacsim import IsaacSim as BaseIsaacSim
 
 
 class IsaacSim(BaseIsaacSim):
@@ -173,8 +173,12 @@ class IsaacSim(BaseIsaacSim):
         if asset is None:
             return None
         asset_root = asset.asset_root
-        if asset_root.startswith('@ohm'):
-            asset_root = asset_root.replace('@ohm', get_asset_root())
+        if asset_root.startswith('@assets'):
+            asset_root = asset_root.replace('@assets', get_assets_root())
+        elif asset_root.startswith('@ohm'):
+            asset_root = asset_root.replace('@ohm', get_assets_root())
+        elif asset_root.startswith('@holosoma'):
+            asset_root = asset_root.replace('@holosoma', '/home/salty/holosoma/src/holosoma/holosoma')
         urdf_path = Path(asset_root) / asset.urdf_file
         return urdf_path if urdf_path.exists() else None
 

@@ -13,12 +13,12 @@ from typing import TYPE_CHECKING
 from loguru import logger
 
 from ohm.bridge import BasicSdk2Bridge, create_sdk2py_bridge
-from ohm.config_types.simulator import BridgeConfig
-from ohm.utils.clock import ClockPub
-from ohm.utils.safe_torch_import import torch
+from ohm.rl.config_types.simulator import BridgeConfig
+from ohm.rl.utils.clock import ClockPub
+from ohm.rl.utils.safe_torch_import import torch
 
 if TYPE_CHECKING:
-    from ohm.simulator.base_simulator.base_simulator import BaseSimulator
+    from ohm.rl.simulator.base_simulator.base_simulator import BaseSimulator
 
 
 class SimulatorBridge:

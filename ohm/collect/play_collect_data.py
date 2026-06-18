@@ -4,22 +4,24 @@ from __future__ import annotations
 
 import tyro
 from loguru import logger
+from dataclasses import replace
 from pathlib import Path
 from pydantic.dataclasses import dataclass
 import torch
 
-from ohm.agents.base_algo.base_algo import BaseAlgo
-from ohm.config_types.eval_callback import EvalCallbacksConfig as ohmEvalCallbacksConfig
-from ohm.config_types.experiment import ExperimentConfig
-from ohm.utils.eval_utils import (
+import ohm.rl.config_values.logger as logger_values
+from ohm.rl.agents.base_algo.base_algo import BaseAlgo
+from ohm.rl.config_types.eval_callback import EvalCallbacksConfig as ohmEvalCallbacksConfig
+from ohm.rl.config_types.experiment import ExperimentConfig
+from ohm.rl.utils.eval_utils import (
     CheckpointConfig,
     init_eval_logging,
     load_checkpoint,
     load_saved_experiment_config,
 )
-from ohm.utils.helpers import get_class
-from ohm.utils.sim_utils import close_simulation_app, setup_simulation_environment
-from ohm.utils.tyro_utils import TYRO_CONIFG
+from ohm.rl.utils.helpers import get_class
+from ohm.rl.utils.sim_utils import close_simulation_app, setup_simulation_environment
+from ohm.rl.utils.tyro_utils import TYRO_CONIFG
 
 
 @dataclass(frozen=True)
@@ -27,7 +29,7 @@ class CollectionConfig:
     """Settings for the dedicated offline rollout collection entry point."""
 
     enabled: bool = True
-    output_dir: str = "data/mocap/rollout"
+    output_dir: str = "data/collect/raw"
     min_episode_steps: int = 16
     max_episodes: int | None = None
     total_steps: int | None = None
@@ -68,6 +70,7 @@ def main() -> None:
         description="Override the saved ohm training config while collecting OHM data.",
         config=TYRO_CONIFG,
     )
+    config = replace(config, logger=logger_values.disabled)
     env, device, simulation_app = setup_simulation_environment(config)
     try:
         callback_configs = callbacks_cfg.collect_active_callbacks()

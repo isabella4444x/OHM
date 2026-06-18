@@ -10,7 +10,7 @@ from typing import Any
 import pathlib
 import trimesh
 
-from ohm.config_types.full_sim import FullSimConfig
+from ohm.rl.config_types.full_sim import FullSimConfig
 import isaaclab.sim as sim_utils
 from isaaclab.assets import RigidObject, RigidObjectCfg
 import isaaclab.terrains as terrain_gen
@@ -30,34 +30,34 @@ from isaaclab.utils.timer import Timer
 from loguru import logger
 from omegaconf import DictConfig
 
-from ohm.utils.module_utils import get_asset_root
-from ohm.utils.path import resolve_data_file_path
-from ohm.config_types.simulator import SimulatorInitConfig, SceneConfig
-from ohm.managers.terrain import TerrainManager
-from ohm.simulator.base_simulator.base_simulator import BaseSimulator
-from ohm.simulator.isaacsim.event_cfg import EventCfg
-from ohm.simulator.isaacsim.events import randomize_body_com, randomize_rigid_body_inertia
-from ohm.simulator.isaacsim.isaaclab_viewpoint_camera_controller import ViewportCameraController
-from ohm.simulator.isaacsim.isaacsim_articulation_cfg import ARTICULATION_CFG
-from ohm.simulator.isaacsim.usd_file_loader import USDFileLoader
-from ohm.simulator.isaacsim.registry_utils import register_objects
-from ohm.simulator.isaacsim.proxy_utils import AllRootStatesProxy, RootStatesProxy
-from ohm.simulator.isaacsim.state_adapter import IsaacSimStateAdapter
-from ohm.simulator.isaacsim.prim_utils import (
+from ohm.rl.utils.module_utils import get_asset_root
+from ohm.rl.utils.path import resolve_data_file_path
+from ohm.rl.config_types.simulator import SimulatorInitConfig, SceneConfig
+from ohm.rl.managers.terrain import TerrainManager
+from ohm.rl.simulator.base_simulator.base_simulator import BaseSimulator
+from ohm.rl.simulator.isaacsim.event_cfg import EventCfg
+from ohm.rl.simulator.isaacsim.events import randomize_body_com, randomize_rigid_body_inertia
+from ohm.rl.simulator.isaacsim.isaaclab_viewpoint_camera_controller import ViewportCameraController
+from ohm.rl.simulator.isaacsim.isaacsim_articulation_cfg import ARTICULATION_CFG
+from ohm.rl.simulator.isaacsim.usd_file_loader import USDFileLoader
+from ohm.rl.simulator.isaacsim.registry_utils import register_objects
+from ohm.rl.simulator.isaacsim.proxy_utils import AllRootStatesProxy, RootStatesProxy
+from ohm.rl.simulator.isaacsim.state_adapter import IsaacSimStateAdapter
+from ohm.rl.simulator.isaacsim.prim_utils import (
     log_robot_properties,
     print_prim_tree,
     UsdSceneLoaderCfg,
     create_usd_scene_loader,
 )
-from ohm.simulator.isaacsim.video_recorder import IsaacSimVideoRecorder
-from ohm.simulator.shared.virtual_gantry import (
+from ohm.rl.simulator.isaacsim.video_recorder import IsaacSimVideoRecorder
+from ohm.rl.simulator.shared.virtual_gantry import (
     VirtualGantry,
     create_virtual_gantry,
     GantryCommand,
     GantryCommandData,
 )
 
-from ohm.simulator.types import ActorNames, ActorIndices, EnvIds, ActorStates, ActorPoses
+from ohm.rl.simulator.types import ActorNames, ActorIndices, EnvIds, ActorStates, ActorPoses
 
 
 class IsaacSim(BaseSimulator):
@@ -199,8 +199,12 @@ class IsaacSim(BaseSimulator):
         robot_asset_cfg = self.robot_config.asset
 
         asset_root = robot_asset_cfg.asset_root
-        if asset_root.startswith("@ohm/"):
+        if asset_root.startswith("@assets"):
+            asset_root = asset_root.replace("@assets", get_asset_root())
+        elif asset_root.startswith("@ohm/"):
             asset_root = asset_root.replace("@ohm", get_asset_root())
+        elif asset_root.startswith("@holosoma/"):
+            asset_root = asset_root.replace("@holosoma", "/home/salty/holosoma/src/holosoma/holosoma")
 
         robot_rigid_props = sim_utils.RigidBodyPropertiesCfg(
             disable_gravity=False,
@@ -1020,19 +1024,19 @@ class IsaacSim(BaseSimulator):
     # debug visualization - delegate to draw adapter
     def clear_lines(self):
         """Delegate to draw adapter."""
-        from ohm.utils.draw import clear_lines
+        from ohm.rl.utils.draw import clear_lines
 
         clear_lines(self)
 
     def draw_sphere(self, pos, radius, color, env_id, pos_id):
         """Delegate to draw adapter."""
-        from ohm.utils.draw import draw_sphere
+        from ohm.rl.utils.draw import draw_sphere
 
         draw_sphere(self, pos, radius, color, env_id, pos_id)
 
     def draw_line(self, start_point, end_point, color, env_id):
         """Delegate to draw adapter."""
-        from ohm.utils.draw import draw_line
+        from ohm.rl.utils.draw import draw_line
 
         draw_line(self, start_point, end_point, color, env_id)
 

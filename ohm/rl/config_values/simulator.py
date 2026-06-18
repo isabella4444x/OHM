@@ -7,7 +7,7 @@ from ohm.rl.config_types.simulator import (
 )
 
 isaacsim = SimulatorConfig(
-    _target_="ohm.rl_tmp.simulator.isaacsim.isaacsim.IsaacSim",
+    _target_="ohm.rl.simulator.isaacsim.isaacsim.IsaacSim",
     _recursive_=False,
     config=SimulatorInitConfig(
         name="isaacsim",

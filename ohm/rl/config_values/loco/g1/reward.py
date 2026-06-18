@@ -1,45 +1,45 @@
 """Locomotion reward presets for the G1 robot."""
 
-from rl.config_types.reward import RewardManagerCfg, RewardTermCfg
+from ohm.rl.config_types.reward import RewardManagerCfg, RewardTermCfg
 
 g1_29dof_loco = RewardManagerCfg(
     only_positive_rewards=False,
     terms={
         "tracking_lin_vel": RewardTermCfg(
-            func="rl_tmp.managers.reward.terms.locomotion:tracking_lin_vel",
+            func="ohm.rl.managers.reward.terms.locomotion:tracking_lin_vel",
             weight=2.0,
             params={"tracking_sigma": 0.25},
         ),
         "tracking_ang_vel": RewardTermCfg(
-            func="rl_tmp.managers.reward.terms.locomotion:tracking_ang_vel",
+            func="ohm.rl.managers.reward.terms.locomotion:tracking_ang_vel",
             weight=1.5,
             params={"tracking_sigma": 0.25},
         ),
         "penalty_ang_vel_xy": RewardTermCfg(
-            func="rl_tmp.managers.reward.terms.locomotion:penalty_ang_vel_xy",
+            func="ohm.rl.managers.reward.terms.locomotion:penalty_ang_vel_xy",
             weight=-1.0,
             params={},
             tags=["penalty_schedule"],
         ),
         "penalty_orientation": RewardTermCfg(
-            func="rl_tmp.managers.reward.terms.locomotion:penalty_orientation",
+            func="ohm.rl.managers.reward.terms.locomotion:penalty_orientation",
             weight=-10.0,
             params={},
             tags=["penalty_schedule"],
         ),
         "penalty_action_rate": RewardTermCfg(
-            func="rl_tmp.managers.reward.terms.locomotion:penalty_action_rate",
+            func="ohm.rl.managers.reward.terms.locomotion:penalty_action_rate",
             weight=-2.0,
             params={},
             tags=["penalty_schedule"],
         ),
         "feet_phase": RewardTermCfg(
-            func="rl_tmp.managers.reward.terms.locomotion:feet_phase",
+            func="ohm.rl.managers.reward.terms.locomotion:feet_phase",
             weight=5.0,
             params={"swing_height": 0.09, "tracking_sigma": 0.008},
         ),
         "pose": RewardTermCfg(
-            func="rl_tmp.managers.reward.terms.locomotion:pose",
+            func="ohm.rl.managers.reward.terms.locomotion:pose",
             weight=-0.5,
             params={
                 "pose_weights": [
@@ -77,19 +77,19 @@ g1_29dof_loco = RewardManagerCfg(
             tags=["penalty_schedule"],
         ),
         "penalty_close_feet_xy": RewardTermCfg(
-            func="rl_tmp.managers.reward.terms.locomotion:penalty_close_feet_xy",
+            func="ohm.rl.managers.reward.terms.locomotion:penalty_close_feet_xy",
             weight=-10.0,
             params={"close_feet_threshold": 0.15},
             tags=["penalty_schedule"],
         ),
         "penalty_feet_ori": RewardTermCfg(
-            func="rl_tmp.managers.reward.terms.locomotion:penalty_feet_ori",
+            func="ohm.rl.managers.reward.terms.locomotion:penalty_feet_ori",
             weight=-5.0,
             params={},
             tags=["penalty_schedule"],
         ),
         "alive": RewardTermCfg(
-            func="rl_tmp.managers.reward.terms.locomotion:alive",
+            func="ohm.rl.managers.reward.terms.locomotion:alive",
             weight=1.0,
             params={},
         ),

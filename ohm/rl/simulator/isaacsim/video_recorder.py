@@ -21,10 +21,10 @@ from isaaclab.utils.math import (
     quat_from_matrix,
 )
 
-from ohm.simulator.shared.video_recorder import VideoRecorderInterface
+from ohm.rl.simulator.shared.video_recorder import VideoRecorderInterface
 
 if TYPE_CHECKING:
-    from ohm.simulator.isaacsim.isaacsim import IsaacSim
+    from ohm.rl.simulator.isaacsim.isaacsim import IsaacSim
 
 
 class IsaacSimVideoRecorder(VideoRecorderInterface):

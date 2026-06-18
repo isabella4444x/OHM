@@ -15,6 +15,7 @@ from tqdm import tqdm
 
 # CONFIG_NAME is "ohm_config.yaml" - the primary configuration file for OHM
 # This file contains all settings for training and evaluation of models
+from ohm.paths import PROJECT_ROOT
 from ohm.rl.config_types.experiment import ExperimentConfig
 from ohm.rl.utils.config_utils import CONFIG_NAME
 from ohm.rl.utils.file_cache import get_cached_file_path
@@ -63,6 +64,34 @@ class CheckpointConfig:
     """Path to a local checkpoint file, or W&B URI in the format `wandb://<entity>/<project>/<run_id>[/<checkpoint_name>]`."""
 
 
+def _remap_legacy_runtime_targets(value):
+    """Map serialized holosoma/rl_tmp runtime targets into this refactored OHM package."""
+
+    if isinstance(value, dict):
+        return {k: _remap_legacy_runtime_targets(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_remap_legacy_runtime_targets(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_remap_legacy_runtime_targets(v) for v in value)
+    if isinstance(value, str):
+        if value.startswith("@holosoma/"):
+            return value.replace("@holosoma/", "/home/salty/holosoma/src/holosoma/holosoma/", 1)
+        if value.startswith("/root/holosoma/"):
+            value = value.replace("/root/holosoma/", "/home/salty/holosoma/", 1)
+        retarget_prefixes = (
+            "/home/salty/holosoma/src/holosoma_retargeting/holosoma_retargeting/converted_res/object_interaction/",
+            "/home/salty/holosoma/src/holosoma/holosoma/data/motions/g1_29dof/whole_body_tracking/",
+        )
+        for retarget_prefix in retarget_prefixes:
+            if value.startswith(retarget_prefix):
+                candidate = PROJECT_ROOT / "data/retargeting/converted_res/object_interaction" / value.removeprefix(retarget_prefix)
+                return str(candidate) if candidate.exists() else value
+        if value.startswith("holosoma/data/"):
+            return value.replace("holosoma/data/", "/home/salty/holosoma/src/holosoma/holosoma/data/", 1)
+        return value.replace("holosoma.", "ohm.rl.").replace("rl_tmp.", "ohm.rl.").replace("ohm.rl_tmp.", "ohm.rl.")
+    return value
+
+
 def load_saved_experiment_config(checkpoint_cfg: CheckpointConfig) -> tuple[ExperimentConfig, str | None]:
     """Load checkpoint configuration from either W&B run or local checkpoint.
 
@@ -93,7 +122,7 @@ def load_saved_experiment_config(checkpoint_cfg: CheckpointConfig) -> tuple[Expe
     cached_config_path = get_cached_file_path(config_uri)
 
     with open(cached_config_path) as f:
-        return ExperimentConfig(**yaml.safe_load(f)), wandb_run_path
+        return ExperimentConfig(**_remap_legacy_runtime_targets(yaml.safe_load(f))), wandb_run_path
 
 
 def _load_config_from_checkpoint(checkpoint_path: Path) -> tuple[ExperimentConfig, str | None]:
@@ -101,7 +130,7 @@ def _load_config_from_checkpoint(checkpoint_path: Path) -> tuple[ExperimentConfi
 
     checkpoint_contents = torch.load(checkpoint_path, map_location="cpu")
     config_data = checkpoint_contents["experiment_config"]
-    return ExperimentConfig(**config_data), checkpoint_contents.get("wandb_run_path")
+    return ExperimentConfig(**_remap_legacy_runtime_targets(config_data)), checkpoint_contents.get("wandb_run_path")
 
 
 class CheckpointMetadata(TypedDict):

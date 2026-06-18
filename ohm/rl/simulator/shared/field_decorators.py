@@ -34,7 +34,7 @@ def mujoco_required_field(field: str) -> Callable:
 
     Examples
     --------
-    >>> from holosoma.simulator import mujoco_required_field
+    >>> from ohm.rl.simulator import mujoco_required_field
     >>>
     >>> # Randomization term
     >>> @mujoco_required_field("body_mass")

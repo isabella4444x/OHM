@@ -20,12 +20,12 @@ import numpy as np
 import numpy.typing as npt
 from loguru import logger
 
-from ohm.simulator.shared.camera_controller import CameraController, CameraParameters
-from ohm.utils.video_utils import create_video, format_command_labels, overlay_text_on_image
+from ohm.rl.simulator.shared.camera_controller import CameraController, CameraParameters
+from ohm.rl.utils.video_utils import create_video, format_command_labels, overlay_text_on_image
 
 if TYPE_CHECKING:
-    from ohm.config_types.video import VideoConfig
-    from ohm.simulator.base_simulator.base_simulator import BaseSimulator
+    from ohm.rl.config_types.video import VideoConfig
+    from ohm.rl.simulator.base_simulator.base_simulator import BaseSimulator
 
 
 class VideoRecorderInterface(ABC):

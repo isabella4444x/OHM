@@ -4,7 +4,7 @@ from dataclasses import dataclass, field, replace
 
 import torch
 
-from ohm.envs.wbt.wbt_manager import WholeBodyTrackingManager
+from ohm.rl.envs.wbt.wbt_manager import WholeBodyTrackingManager
 
 
 @dataclass(frozen=True)
@@ -62,7 +62,7 @@ class WholeBodyTrackingPointCloudManager(WholeBodyTrackingManager):
             'simulator',
             replace(
                 tyro_config.simulator,
-                _target_='ohm.simulator.isaacsim.isaacsim_pointcloud.IsaacSim',
+                _target_='ohm.rl.simulator.isaacsim.isaacsim_pointcloud.IsaacSim',
                 config=pointcloud_simulator_init,
             ),
         )

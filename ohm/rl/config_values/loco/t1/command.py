@@ -1,6 +1,6 @@
 """Locomotion command presets for the T1 robot."""
 
-from ohm.config_types.command import CommandManagerCfg, CommandTermCfg
+from ohm.rl.config_types.command import CommandManagerCfg, CommandTermCfg
 
 t1_29dof_command = CommandManagerCfg(
     params={
@@ -8,10 +8,10 @@ t1_29dof_command = CommandManagerCfg(
     },
     setup_terms={
         "locomotion_gait": CommandTermCfg(
-            func="ohm.managers.command.terms.locomotion:LocomotionGait",
+            func="ohm.rl.managers.command.terms.locomotion:LocomotionGait",
         ),
         "locomotion_command": CommandTermCfg(
-            func="ohm.managers.command.terms.locomotion:LocomotionCommand",
+            func="ohm.rl.managers.command.terms.locomotion:LocomotionCommand",
             params={
                 "command_ranges": {
                     "lin_vel_x": [-1.0, 1.0],
@@ -24,15 +24,15 @@ t1_29dof_command = CommandManagerCfg(
         ),
     },
     reset_terms={
-        "locomotion_gait": CommandTermCfg(func="ohm.managers.command.terms.locomotion:LocomotionGait"),
+        "locomotion_gait": CommandTermCfg(func="ohm.rl.managers.command.terms.locomotion:LocomotionGait"),
         "locomotion_command": CommandTermCfg(
-            func="ohm.managers.command.terms.locomotion:LocomotionCommand",
+            func="ohm.rl.managers.command.terms.locomotion:LocomotionCommand",
         ),
     },
     step_terms={
-        "locomotion_gait": CommandTermCfg(func="ohm.managers.command.terms.locomotion:LocomotionGait"),
+        "locomotion_gait": CommandTermCfg(func="ohm.rl.managers.command.terms.locomotion:LocomotionGait"),
         "locomotion_command": CommandTermCfg(
-            func="ohm.managers.command.terms.locomotion:LocomotionCommand",
+            func="ohm.rl.managers.command.terms.locomotion:LocomotionCommand",
         ),
     },
 )

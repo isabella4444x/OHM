@@ -5,7 +5,7 @@ system and IsaacLab's specific configuration types.
 """
 
 import isaaclab.sim as sim_utils
-from holosoma.config_types.simulator import PhysicsConfig
+from ohm.rl.config_types.simulator import PhysicsConfig
 from loguru import logger
 
 

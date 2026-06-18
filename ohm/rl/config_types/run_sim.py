@@ -52,7 +52,7 @@ class RunSimConfig:
     simulator: Annotated[
         SimulatorConfig,
         tyro.conf.arg(constructor=tyro.extras.subcommand_type_from_defaults(SIMULATOR_DEFAULTS)),
-    ] = ohm.rl.config_values.run_sim.mujoco
+    ] = ohm.rl.config_values.run_sim.isaacsim
 
     robot: Annotated[
         RobotConfig,

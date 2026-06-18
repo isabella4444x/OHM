@@ -12,7 +12,7 @@ from isaaclab.sensors.ray_caster.patterns import PinholeCameraPatternCfg
 from isaaclab.utils import configclass
 import isaaclab.utils.math as math_utils
 
-from ohm.sensors.grouped_ray_caster import GroupedRayCaster, GroupedRayCasterCfg, raycast_mesh_grouped
+from ohm.rl.sensors.grouped_ray_caster import GroupedRayCaster, GroupedRayCasterCfg, raycast_mesh_grouped
 
 
 @configclass

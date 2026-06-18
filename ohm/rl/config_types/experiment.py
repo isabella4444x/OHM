@@ -111,7 +111,7 @@ class ExperimentConfig:
     simulator: Annotated[
         SimulatorConfig,
         tyro.conf.arg(constructor=tyro.extras.subcommand_type_from_defaults(ohm.rl.config_values.simulator.DEFAULTS)),
-    ] = ohm.rl.config_values.simulator.isaacgym
+    ] = ohm.rl.config_values.simulator.isaacsim
     terrain: Annotated[
         TerrainManagerCfg,
         tyro.conf.arg(constructor=tyro.extras.subcommand_type_from_defaults(ohm.rl.config_values.terrain.DEFAULTS)),
@@ -146,7 +146,7 @@ class ExperimentConfig:
         CommandManagerCfg | None,
         tyro.conf.arg(constructor=tyro.extras.subcommand_type_from_defaults(ohm.rl.config_values.command.DEFAULTS)),
     ] = ohm.rl.config_values.command.none
-    
+
     robot: Annotated[
         RobotConfig,
         tyro.conf.arg(constructor=tyro.extras.subcommand_type_from_defaults(ohm.rl.config_values.robot.DEFAULTS)),
@@ -156,6 +156,9 @@ class ExperimentConfig:
         tyro.conf.arg(constructor=tyro.extras.subcommand_type_from_defaults(ohm.rl.config_values.logger.DEFAULTS)),
     ] = ohm.rl.config_values.logger.disabled
     nightly: NightlyConfig | None = None
+
+    use_pc: bool = False
+    """Use the WBT point-cloud environment and PC-capable IsaacSim wrapper."""
 
     eval_overrides: EvalOverridesConfig = EvalOverridesConfig()
 

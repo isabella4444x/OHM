@@ -9,10 +9,10 @@ from typing import Any
 import numpy as np
 import trimesh
 
-from ohm.config_types.terrain import TerrainTermCfg
-from ohm.simulator.shared.terrain_types import TerrainInterface
-from ohm.utils import terrain_utils
-from ohm.utils.path import resolve_data_file_path
+from ohm.rl.config_types.terrain import TerrainTermCfg
+from ohm.rl.simulator.shared.terrain_types import TerrainInterface
+from ohm.rl.utils import terrain_utils
+from ohm.rl.utils.path import resolve_data_file_path
 
 
 class Terrain(TerrainInterface):

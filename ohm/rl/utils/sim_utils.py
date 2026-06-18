@@ -17,17 +17,17 @@ from typing import Any
 from loguru import logger
 from typing_extensions import Self
 
-from ohm.config_types.env import get_tyro_env_config
-from ohm.config_types.experiment import ExperimentConfig
-from ohm.config_types.full_sim import FullSimConfig
-from ohm.config_types.run_sim import RunSimConfig
-from ohm.managers.terrain.manager import TerrainManager
-from ohm.utils.common import seeding
-from ohm.utils.helpers import get_class
-from ohm.utils.rate import RateLimiter
-from ohm.utils.safe_torch_import import torch
-from ohm.utils.simulator_config import SimulatorType, get_simulator_type, set_simulator_type
-from ohm.utils.torch_utils import to_torch
+from ohm.rl.config_types.env import get_tyro_env_config
+from ohm.rl.config_types.experiment import ExperimentConfig
+from ohm.rl.config_types.full_sim import FullSimConfig
+from ohm.rl.config_types.run_sim import RunSimConfig
+from ohm.rl.managers.terrain.manager import TerrainManager
+from ohm.rl.utils.common import seeding
+from ohm.rl.utils.helpers import get_class
+from ohm.rl.utils.rate import RateLimiter
+from ohm.rl.utils.safe_torch_import import torch
+from ohm.rl.utils.simulator_config import SimulatorType, get_simulator_type, set_simulator_type
+from ohm.rl.utils.torch_utils import to_torch
 
 
 def setup_simulator_imports(config: ExperimentConfig | RunSimConfig) -> None:
@@ -178,6 +178,7 @@ def setup_keyboard_listener(env) -> threading.Thread:
 def setup_simulation_environment(
     config: ExperimentConfig | RunSimConfig,
     device: str | None = None,
+    allow_pc: bool = False,
 ) -> tuple[Any, str, Any]:
     """Setup simulation environment with shared infrastructure.
 
@@ -269,17 +270,20 @@ def setup_simulation_environment(
     else:
         # Original ExperimentConfig path
         if getattr(config, "use_pc", False):
-            from dataclasses import replace
+            if allow_pc:
+                from dataclasses import replace
 
-            logger.info("use_pc=True: selecting WBT point-cloud environment and PC-capable IsaacSim wrapper.")
-            config = replace(
-                config,
-                env_class="ohm.envs.wbt.wbt_pointcloud_manager.WholeBodyTrackingPointCloudManager",
-                simulator=replace(
-                    config.simulator,
-                    _target_="ohm.simulator.isaacsim.isaacsim_pointcloud.IsaacSim",
-                ),
-            )
+                logger.info("use_pc=True and allow_pc=True: selecting WBT point-cloud environment and PC-capable IsaacSim wrapper.")
+                config = replace(
+                    config,
+                    env_class="ohm.rl.envs.wbt.wbt_pointcloud_manager.WholeBodyTrackingPointCloudManager",
+                    simulator=replace(
+                        config.simulator,
+                        _target_="ohm.rl.simulator.isaacsim.isaacsim_pointcloud.IsaacSim",
+                    ),
+                )
+            else:
+                logger.info("use_pc=True ignored for this entry point; using configured RL environment {}", config.env_class)
 
         env_target = config.env_class
         tyro_env_config = get_tyro_env_config(config)

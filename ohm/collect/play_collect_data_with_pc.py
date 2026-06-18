@@ -9,6 +9,7 @@ until ``--collect.config.total-steps`` is reached.
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -18,14 +19,15 @@ import tyro
 from loguru import logger
 from pydantic.dataclasses import dataclass
 
-from ohm.agents.base_algo.base_algo import BaseAlgo
+import ohm.rl.config_values.logger as logger_values
+from ohm.rl.agents.base_algo.base_algo import BaseAlgo
 from ohm.collect.play_collect_data import CollectionConfig
 from ohm.collect.schema import RawRolloutEpisode, RolloutTarWriter
-from ohm.config_types.experiment import ExperimentConfig
-from ohm.utils.eval_utils import CheckpointConfig, init_eval_logging, load_checkpoint, load_saved_experiment_config
-from ohm.utils.helpers import get_class
-from ohm.utils.sim_utils import close_simulation_app, setup_simulation_environment
-from ohm.utils.tyro_utils import TYRO_CONIFG
+from ohm.rl.config_types.experiment import ExperimentConfig
+from ohm.rl.utils.eval_utils import CheckpointConfig, init_eval_logging, load_checkpoint, load_saved_experiment_config
+from ohm.rl.utils.helpers import get_class
+from ohm.rl.utils.sim_utils import close_simulation_app, setup_simulation_environment
+from ohm.rl.utils.tyro_utils import TYRO_CONIFG
 
 try:
     from pytorch3d.ops import sample_farthest_points
@@ -413,6 +415,8 @@ def main() -> None:
         config=TYRO_CONIFG,
     )
 
+    config = replace(config, logger=logger_values.disabled)
+
     collect_cfg = collect_wrapper_cfg.collect.config
     pc_cfg = collect_wrapper_cfg.collect
     if collect_cfg.total_steps is None and collect_cfg.max_episodes is None:
@@ -421,7 +425,7 @@ def main() -> None:
     object.__setattr__(config, 'use_pc', True)
     ego_depth_max_distance = float(config.simulator.config.scene.ego_pointcloud.max_distance)
 
-    env, device, simulation_app = setup_simulation_environment(config)
+    env, device, simulation_app = setup_simulation_environment(config, allow_pc=True)
     writer: RolloutTarWriter | None = None
     try:
         algo_class = get_class(config.algo._target_)

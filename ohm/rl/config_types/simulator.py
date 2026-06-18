@@ -94,6 +94,15 @@ class SimEngineConfig:
 
 
 
+
+
+@dataclass(frozen=True)
+class IsaacGymPhysicsConfig:
+    """Compatibility placeholder; IsaacGym backend is not wired in this OHM RL subset."""
+
+    pass
+
+
 @dataclass(frozen=True)
 class IsaacSimPhysicsConfig:
     """Rigid-body material properties for the IsaacSim simulator.
@@ -310,34 +319,23 @@ class RigidObjectConfig:
 
 
 @dataclass(frozen=True)
-class SceneConfig:
-    """Composition of scene assets for the simulator."""
-
-    replicate_physics: bool = True
-    """Whether to reuse physics properties across duplicated assets."""
-
-    asset_root: str | None = None
-    """Optional root directory for relative asset paths."""
-
-    scene_files: Annotated[list[SceneFileConfig] | None, tyro.conf.Suppress] = None
-    """List of scene files (USD/URDF) to load. Set programmatically, not via CLI."""
-
-    rigid_objects: Annotated[list[RigidObjectConfig] | None, tyro.conf.Suppress] = None
-    """Standalone rigid objects to instantiate. Set programmatically, not via CLI."""
-
-    env_spacing: float = 20.0
-    """Distance between parallel environments in the grid layout."""
-
-    ego_pointcloud: EgoPointCloudConfig = field(default_factory=lambda: EgoPointCloudConfig())
-    """Optional robot-mounted ego point-cloud sensor configuration."""
-
-
-@dataclass(frozen=True)
 class EgoPointCloudConfig:
     """Configuration for a robot-mounted ego point-cloud sensor."""
 
     enabled: bool = False
     """Whether to enable the ego point-cloud sensor."""
+
+    camera_enabled: bool = False
+    """Whether to enable the GPU tensor ray-caster camera observation."""
+
+    camera_width: int = 0
+    """Ray-caster camera image width; 0 lets the PC environment choose its default."""
+
+    camera_height: int = 0
+    """Ray-caster camera image height; 0 lets the PC environment choose its default."""
+
+    camera_depth_annotator: str = "distance_to_image_plane"
+    """Depth channel emitted by the ray-caster camera."""
 
     attachment_body_names: list[str] = field(
         default_factory=lambda: [
@@ -389,6 +387,30 @@ class EgoPointCloudConfig:
 
     debug_vis: bool = False
     """Whether to show IsaacLab debug visualization for the sensor."""
+
+
+
+@dataclass(frozen=True)
+class SceneConfig:
+    """Composition of scene assets for the simulator."""
+
+    replicate_physics: bool = True
+    """Whether to reuse physics properties across duplicated assets."""
+
+    asset_root: str | None = None
+    """Optional root directory for relative asset paths."""
+
+    scene_files: Annotated[list[SceneFileConfig] | None, tyro.conf.Suppress] = None
+    """List of scene files (USD/URDF) to load. Set programmatically, not via CLI."""
+
+    rigid_objects: Annotated[list[RigidObjectConfig] | None, tyro.conf.Suppress] = None
+    """Standalone rigid objects to instantiate. Set programmatically, not via CLI."""
+
+    env_spacing: float = 20.0
+    """Distance between parallel environments in the grid layout."""
+
+    ego_pointcloud: EgoPointCloudConfig = field(default_factory=lambda: EgoPointCloudConfig())
+    """Optional robot-mounted ego point-cloud sensor configuration."""
 
 
 @dataclass(frozen=True)
@@ -460,6 +482,22 @@ class BridgeConfig:
     # ROS settings
     use_ros: bool = False
     """Whether to use ROS for communication."""
+
+
+
+
+class MujocoBackend(str, Enum):
+    """Compatibility enum retained for legacy randomization/config code."""
+
+    CLASSIC = "classic"
+    WARP = "warp"
+
+
+@dataclass(frozen=True)
+class MujocoWarpConfig:
+    """Compatibility placeholder; OHM RL currently only wires IsaacSim."""
+
+    pass
 
 
 @dataclass(frozen=True)

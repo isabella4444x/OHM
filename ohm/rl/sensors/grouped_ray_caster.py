@@ -174,19 +174,29 @@ class GroupedRayCaster(RayCaster):
 
     def _get_rigid_body_view(self, env_prim_path_expr: str, matched_leaf_names: list[str]) -> physx.RigidBodyView | None:
         parent_prim_paths = sim_utils.find_matching_prim_paths(env_prim_path_expr)
+        if not parent_prim_paths:
+            return None
+
         body_names = []
         for potential_body_name in matched_leaf_names:
-            prim = prim_utils.get_prim_at_path(parent_prim_paths[0] + '/' + potential_body_name)
+            prim = prim_utils.get_prim_at_path(parent_prim_paths[0] + "/" + potential_body_name)
             if prim.IsValid() and prim.HasAPI(UsdPhysics.RigidBodyAPI):
-                body_names.append(prim.GetPath().pathString.rsplit('/', 1)[-1])
+                body_names.append(prim.GetPath().pathString.rsplit("/", 1)[-1])
+
+        if not body_names:
+            parent_prim = prim_utils.get_prim_at_path(parent_prim_paths[0])
+            if parent_prim.IsValid() and parent_prim.HasAPI(UsdPhysics.RigidBodyAPI):
+                return self._physics_sim_view.create_rigid_body_view(env_prim_path_expr.replace(".*", "*"))
+
+            for child in parent_prim.GetChildren():
+                if child.HasAPI(UsdPhysics.RigidBodyAPI):
+                    body_names.append(child.GetPath().pathString.rsplit("/", 1)[-1])
+
         if body_names:
-            body_names_regex = r'(' + '|'.join(body_names) + r')'
-            body_names_regex = f'{env_prim_path_expr}/{body_names_regex}'
-            body_names_glob = body_names_regex.replace('.*', '*')
+            body_names_regex = r"(" + "|".join(sorted(set(body_names))) + r")"
+            body_names_regex = f"{env_prim_path_expr}/{body_names_regex}"
+            body_names_glob = body_names_regex.replace(".*", "*")
             return self._physics_sim_view.create_rigid_body_view(body_names_glob)
-        prim = prim_utils.get_prim_at_path(parent_prim_paths[0])
-        if prim.IsValid() and prim.HasAPI(UsdPhysics.RigidBodyAPI):
-            return self._physics_sim_view.create_rigid_body_view(env_prim_path_expr.replace('.*', '*'))
         return None
 
     def _get_collision_groups_by_env_str(self, rigid_body_view: physx.RigidBodyView, env_name_pattern: str = r'/World/envs/env_\d+') -> list[int]:
@@ -302,7 +312,7 @@ class GroupedRayCaster(RayCaster):
         if rigid_body_view is None:
             self.mesh_prototype_ids.append(wp_mesh.id)
             self.mesh_collision_groups.append(-1)
-            omni.log.warn(f'Loaded {mesh_path} as a static ray-cast mesh; Object/baseLink rigid body was not found.')
+            omni.log.warn(f'Loaded {mesh_path} as a static ray-cast mesh; Object rigid body was not found.')
             return
         self.mesh_prototype_ids.extend([wp_mesh.id] * rigid_body_view.count)
         self.rigid_body_mesh_transform_segments[mesh_directive] = slice(

@@ -56,7 +56,11 @@ g1_29dof_wbt = ExperimentConfig(
             action_scale=0.25,
             action_scales_by_effort_limit_over_p_gain=True,
         ),
-        asset=replace(robot.g1_29dof.asset, enable_self_collisions=True),
+        asset=replace(
+            robot.g1_29dof.asset,
+            asset_root="@assets/robots",
+            enable_self_collisions=True,
+        ),
         init_state=replace(robot.g1_29dof.init_state, pos=[0.0, 0.0, 0.76]),
     ),
     terrain=terrain.terrain_locomotion_plane,
@@ -87,6 +91,7 @@ g1_29dof_wbt_w_object = replace(
         robot.g1_29dof_w_object,
         asset=replace(
             robot.g1_29dof_w_object.asset,
+            asset_root="@assets/robots",
             enable_self_collisions=True,
         ),
         object=replace(
@@ -98,11 +103,8 @@ g1_29dof_wbt_w_object = replace(
     randomization=randomization.g1_29dof_wbt_randomization_w_object,
     observation=observation.g1_29dof_wbt_observation_w_object,
     reward=reward.g1_29dof_wbt_reward_w_object,
-    simulator=replace(
-        simulator.isaacsim,
-        config=replace(simulator.isaacsim.config, scene=replace(simulator.isaacsim.config.scene, env_spacing=0.0)),
-    ),
 )
+
 
 
 __all__ = [

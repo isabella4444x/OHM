@@ -13,6 +13,8 @@ class SimulatorType(Enum):
     """Enum retained for compatibility, but runtime is IsaacSim-only."""
 
     ISAACSIM = "isaacsim"
+    ISAACGYM = "isaacgym"
+    MUJOCO = "mujoco"
 
     def __str__(self) -> str:
         """Return the string value of the enum."""

@@ -27,7 +27,7 @@ for USD files with missing APIs.
 
 Usage Example:
 ```python
-from holosoma.simulator.isaacsim.spawners.schema_utils import ensure_api_and_modify
+from ohm.rl.simulator.isaacsim.spawners.schema_utils import ensure_api_and_modify
 from isaaclab.sim import schemas
 from pxr import UsdPhysics
 
