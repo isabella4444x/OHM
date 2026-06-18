@@ -8,7 +8,7 @@ consistent, self-documenting interfaces that work across different simulator bac
 
 Examples
 --------
->>> from ohm.rl.simulator.types import ActorNames, EnvIds, ActorStates
+>>> from ohm.simulator.types import ActorNames, EnvIds, ActorStates
 >>>
 >>> # Clear, typed function signatures
 >>> def reset_objects(names: ActorNames, env_ids: EnvIds) -> ActorStates:
@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from typing import List
 
-from ohm.rl.utils.safe_torch_import import torch
+from ohm.utils.safe_torch_import import torch
 
 # Core simulator types for actor/object management
 ActorNames = List[str]

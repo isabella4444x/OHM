@@ -5,8 +5,8 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
 PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/../.." >/dev/null && pwd)"
 cd "$PROJECT_ROOT"
 
-# Train the baseline student from collected expert rollout episodes.
-DATA_DIR="${DATA_DIR:-data/distill/g1}"
+# Train the replaceable baseline only after selecting and processing a student data contract.
+DATA_DIR="${DATA_DIR:-data/distill/processed}"
 OUTPUT="${OUTPUT:-checkpoints/distill/g1_student.pt}"
 DEVICE="${DEVICE:-cuda}"
 

@@ -7,7 +7,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import List, Tuple
 
-from ohm.rl.utils.safe_torch_import import torch
+from ohm.utils.safe_torch_import import torch
 
 
 class ObjectType(Enum):

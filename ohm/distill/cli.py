@@ -29,7 +29,8 @@ def main() -> None:
             "metadata": episode.metadata,
         }, indent=2))
     elif args.command == "dataset":
-        print(json.dumps({"windows": len(DistillDataset(args.root, args.horizon))}, indent=2))
+        value = DistillDataset(args.root, args.horizon)
+        print(json.dumps({"windows": len(value), "contract": value.contract}, indent=2))
     else:
         visualize_episode(args.episode)
 

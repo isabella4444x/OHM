@@ -4,15 +4,15 @@ from __future__ import annotations
 
 from enum import Enum
 
+from loguru import logger
+
 import ohm.rl.config_types.simulator
 
 
 class SimulatorType(Enum):
-    """Enum for supported simulator types."""
+    """Enum retained for compatibility, but runtime is IsaacSim-only."""
 
-    ISAACGYM = "isaacgym"
     ISAACSIM = "isaacsim"
-    MUJOCO = "mujoco"
 
     def __str__(self) -> str:
         """Return the string value of the enum."""
@@ -20,11 +20,10 @@ class SimulatorType(Enum):
 
 
 class SimulatorConfig:
-    """Singleton class to manage simulator configuration."""
+    """Singleton class to manage simulator configuration (IsaacSim-only)."""
 
     _instance: SimulatorConfig | None = None
-    _simulator_type: SimulatorType | None = None
-    _supported_simulator_names = {sim_type.value for sim_type in SimulatorType}
+    _simulator_type: SimulatorType = SimulatorType.ISAACSIM
 
     def __new__(cls):
         if cls._instance is None:
@@ -33,48 +32,39 @@ class SimulatorConfig:
 
     @classmethod
     def set_simulator_type(cls, config: ohm.rl.config_types.simulator.SimulatorConfig) -> None:
-        """Set the simulator type from config to use throughout the codebase."""
-        simulator_type = config._target_
-        simulator_type_name = simulator_type.split(".")[-1].lower()
-        simulator_config_name = config.config.name
-        if simulator_config_name != simulator_type_name:
-            raise ValueError(
-                f"Config mismatch: simulator._target_ type '{simulator_type}' inconsistent with "
-                f"config name '{simulator_config_name}'"
+        """Set simulator type from config, forced to IsaacSim.
+
+        The project runtime has been simplified to IsaacSim-only mode.
+        """
+        target = config._target_.lower()
+        if "isaacsim" not in target:
+            logger.warning(
+                "Non-IsaacSim simulator target '{}' requested; forcing IsaacSim-only mode.",
+                config._target_,
             )
-        cls._set_simulator_type_str(simulator_type_name)
+        cls._simulator_type = SimulatorType.ISAACSIM
 
     @classmethod
     def set_simulator_type_enum(cls, simulator_type: SimulatorType) -> None:
-        """Set the simulator type directly using the SimulatorType enum.
+        """Set simulator type directly.
 
         Args:
             simulator_type: The SimulatorType enum value to set
         """
-        if not isinstance(simulator_type, SimulatorType):
-            raise ValueError(f"Expected SimulatorType enum, got {type(simulator_type)}")
-        cls._simulator_type = simulator_type
+        if simulator_type != SimulatorType.ISAACSIM:
+            logger.warning("SimulatorType '{}' requested; forcing IsaacSim-only mode.", simulator_type)
+        cls._simulator_type = SimulatorType.ISAACSIM
 
     @classmethod
     def _set_simulator_type_str(cls, simulator_type: str) -> None:
-        """Set the simulator type to use throughout the codebase."""
-        if simulator_type not in cls._supported_simulator_names:
-            raise ValueError(f"Unsupported simulator type: {simulator_type}")
-
-        # Convert string to enum
-        for sim_type in SimulatorType:
-            if sim_type.value == simulator_type:
-                cls._simulator_type = sim_type
-                return
-
-        # This should never happen if _supported_simulator_names is kept in sync with SimulatorType
-        raise ValueError(f"Failed to convert {simulator_type} to SimulatorType enum")
+        """Compatibility shim for legacy string-based callers."""
+        if simulator_type != "isaacsim":
+            logger.warning("Simulator type '{}' requested; forcing IsaacSim-only mode.", simulator_type)
+        cls._simulator_type = SimulatorType.ISAACSIM
 
     @classmethod
     def get_simulator_type(cls) -> SimulatorType:
         """Get the currently configured simulator type."""
-        if cls._simulator_type is None:
-            raise RuntimeError("Simulator type not set. Call set_simulator_type() first.")
         return cls._simulator_type
 
 

@@ -6,7 +6,6 @@ from ohm.rl.config_types.env import EnvConfig
 from ohm.rl.config_types.full_sim import FullSimConfig
 from ohm.rl.managers.action import ActionManager
 from ohm.rl.managers.command import CommandManager
-from ohm.rl.managers.curriculum import CurriculumManager
 from ohm.rl.managers.observation import ObservationManager
 from ohm.rl.managers.randomization import RandomizationManager
 from ohm.rl.managers.reset_events.manager import ResetEventManager
@@ -48,7 +47,6 @@ class BaseTask:
         termination_config = tyro_config.termination
         randomization_config = tyro_config.randomization
         command_config = tyro_config.command
-        curriculum_config = tyro_config.curriculum
         training_config = tyro_config.training
 
         self.training_config = training_config
@@ -67,8 +65,6 @@ class BaseTask:
             raise ValueError("randomization_config must be provided for manager-based environments.")
         if command_config is None:
             raise ValueError("command_config must be provided for manager-based environments.")
-        if curriculum_config is None:
-            raise ValueError("curriculum_config must be provided for manager-based environments.")
         if terrain_config is None:
             raise ValueError("terrain_config must be provided for manager-based environments.")
 
@@ -149,7 +145,6 @@ class BaseTask:
         if not is_isaacgym_manager:
             self.randomization_manager = RandomizationManager(randomization_config, self, self.device)
         self.command_manager = CommandManager(command_config, self, self.device)
-        self.curriculum_manager = CurriculumManager(curriculum_config, self, self.device)
 
         self._init_buffers()
 
@@ -168,8 +163,6 @@ class BaseTask:
             self.action_manager.setup()
         if self.command_manager is not None:
             self.command_manager.setup()
-        if self.curriculum_manager is not None:
-            self.curriculum_manager.setup()
         if self.terrain_manager is not None:
             self.terrain_manager.setup()
 
@@ -211,10 +204,6 @@ class BaseTask:
         if not state:
             return
 
-    def synchronize_curriculum_state(self, *, device: str, world_size: int) -> None:
-        """Synchronize curriculum-related state across distributed processes."""
-        return
-
     def reset_all(self):
         """Reset all robots"""
         env_ids = torch.arange(self.num_envs, device=self.device)
@@ -255,9 +244,6 @@ class BaseTask:
 
         if self.command_manager is not None:
             self.command_manager.reset(env_ids)
-
-        if self.curriculum_manager is not None:
-            self.curriculum_manager.reset(env_ids)
 
         if self.termination_manager is not None:
             self.termination_manager.reset(env_ids)
@@ -510,7 +496,6 @@ class BaseTask:
 
     def _update_tasks_callback(self):
         self.command_manager.step()
-        self.curriculum_manager.step()
         self.randomization_manager.step()
 
     def _init_counters(self):

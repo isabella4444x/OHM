@@ -2,7 +2,7 @@
 
 This module provides a lightweight adapter that handles object state access
 with automatic quaternion format conversion between IsaacSim's native wxyz
-format and ohm.rl's standard xyzw format.
+format and ohm's standard xyzw format.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ class IsaacSimStateAdapter:
 
     This adapter provides a clean interface for object state management while
     handling the quaternion format conversion between IsaacSim (wxyz) and
-    ohm.rl (xyzw) automatically.
+    ohm (xyzw) automatically.
 
     Parameters
     ----------

@@ -12,13 +12,13 @@ from typing import TYPE_CHECKING
 
 from loguru import logger
 
-from ohm.rl.bridge import BasicSdk2Bridge, create_sdk2py_bridge
-from ohm.rl.config_types.simulator import BridgeConfig
-from ohm.rl.utils.clock import ClockPub
-from ohm.rl.utils.safe_torch_import import torch
+from ohm.bridge import BasicSdk2Bridge, create_sdk2py_bridge
+from ohm.config_types.simulator import BridgeConfig
+from ohm.utils.clock import ClockPub
+from ohm.utils.safe_torch_import import torch
 
 if TYPE_CHECKING:
-    from ohm.rl.simulator.base_simulator.base_simulator import BaseSimulator
+    from ohm.simulator.base_simulator.base_simulator import BaseSimulator
 
 
 class SimulatorBridge:
@@ -72,7 +72,7 @@ class SimulatorBridge:
     def _init_robot_bridge(self):
         """Initialize the robot bridge using the copied factory function."""
         try:
-            # Create robot bridge using the factory function from ohm.rl.bridge
+            # Create robot bridge using the factory function from ohm.bridge
             self.robot_bridge = create_sdk2py_bridge(self.simulator, self.simulator.robot_config, self.bridge_config)
             logger.info(
                 f"Robot bridge initialized successfully with SDK type: {self.simulator.robot_config.bridge.sdk_type}"
@@ -100,7 +100,7 @@ class SimulatorBridge:
             raise RuntimeError(f"Failed to initialize joystick: {e}") from e
 
     def _auto_detect_interface(self):
-        # Auto-detect interface based on platform (like ohm.play)
+        # Auto-detect interface based on platform (like ohm_inference)
         if sys.platform == "linux":
             return "lo"
         if sys.platform == "darwin":

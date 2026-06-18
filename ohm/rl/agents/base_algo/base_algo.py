@@ -71,31 +71,6 @@ class BaseAlgo:
             metadata["iteration"] = int(iteration)
         return metadata
 
-    def has_curricula_enabled(self) -> bool:
-        """Check if any curricula are enabled in the environment.
-
-        This helper method checks for the presence of various curriculum flags
-        to determine if any curriculum learning is active. This is commonly used
-        for multi-GPU synchronization and logging purposes.
-
-        Returns
-        -------
-        bool
-            True if any curriculum is enabled, False otherwise.
-        """
-        return getattr(self.env, "use_reward_penalty_curriculum", False) or getattr(
-            self.env, "use_domain_rand_scale_curriculum", False
-        )
-
-    def _synchronize_curriculum_metrics(self):
-        """Synchronize curriculum-related metrics across all GPUs."""
-        # Check if any curricula are enabled before synchronizing
-        if not self.has_curricula_enabled():
-            return
-
-        env = self._unwrap_env()
-        env.synchronize_curriculum_state(device=self.device, world_size=self.gpu_world_size)
-
     def get_inference_policy(self, device: str | None = None) -> Callable[[dict[str, torch.Tensor]], torch.Tensor]:
         """Get a callable policy function for inference.
 

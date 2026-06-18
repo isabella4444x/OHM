@@ -419,7 +419,7 @@ def apply_rigid_body_properties_to_prim(prim_path: str, rigid_props=None):
         rigid_props: RigidBodyPropertiesCfg to apply, defaults to basic config
     """
     from isaaclab.sim import schemas
-    from ohm.rl.simulator.isaacsim.spawners.schema_utils import ensure_api_and_modify
+    from ohm.simulator.isaacsim.spawners.schema_utils import ensure_api_and_modify
     from pxr import UsdPhysics
 
     # Use default rigid props if none provided
@@ -463,8 +463,8 @@ def create_usd_scene_loader(cfg: UsdSceneLoaderCfg) -> RigidObjectCollection:
     Returns:
         RigidObjectCollection: Collection containing the loaded rigid objects
     """
-    from ohm.rl.simulator.isaacsim.spawners.from_files_cfg import CustomUsdFileCfg
-    from ohm.rl.simulator.isaacsim.path_utils import transform_usd_path_to_spawned_path
+    from ohm.simulator.isaacsim.spawners.from_files_cfg import CustomUsdFileCfg
+    from ohm.simulator.isaacsim.path_utils import transform_usd_path_to_spawned_path
 
     omni.log.info(f"Loading USD scene from: {cfg.usd_path}")
 

@@ -12,8 +12,7 @@ from ohm.rl.config_types.simulator import MujocoBackend
 from ohm.rl.managers.action.terms.joint_control import JointPositionActionTerm
 from ohm.rl.managers.randomization.base import RandomizationTermBase
 from ohm.rl.managers.randomization.exceptions import RandomizerNotSupportedError
-from ohm.rl.simulator import mujoco_required_field
-from ohm.rl.simulator.shared.field_decorators import MUJOCO_FIELD_ATTR
+from ohm.rl.simulator.shared.field_decorators import MUJOCO_FIELD_ATTR, mujoco_required_field
 from ohm.rl.utils.torch_utils import torch_rand_float
 
 if TYPE_CHECKING:
@@ -678,23 +677,7 @@ def randomize_base_com_startup(
             num_envs=simulator.training_config.num_envs,
         )
     elif simulator.simulator_config.mujoco_backend == MujocoBackend.WARP:
-        from ohm.rl.simulator.mujoco.backends.warp_randomization import randomize_field
-
-        # convert xyz to 012
-        base_com_range_remapped = {}
-        for key, value in base_com_range.items():
-            assert len(value) == 2, f"Range for '{key}' must have exactly 2 elements, got {len(value)}"
-            base_com_range_remapped["xyz".index(key)] = (value[0], value[1])
-        randomize_field(
-            simulator,
-            field=getattr(randomize_base_com_startup, MUJOCO_FIELD_ATTR),
-            ranges=base_com_range_remapped,
-            env_ids=idx,
-            entity_names=[env.robot_config.torso_name],
-            entity_type="body",
-            operation="add",
-            distribution="uniform",
-        )
+        raise RandomizerNotSupportedError("MuJoCo randomization path is disabled in IsaacSim-only mode.")
 
     else:  # pragma: no cover - defensive
         raise RandomizerNotSupportedError(
@@ -807,39 +790,7 @@ def randomize_mass_startup(
                 operation="add",
             )
     elif simulator.simulator_config.mujoco_backend == MujocoBackend.WARP:
-        from ohm.rl.simulator.mujoco.backends.warp_randomization import randomize_field
-
-        # randomize over the range (scale and/or shift)
-        if idx.numel() == 0:
-            return
-
-        if enable_link_mass:
-            assert len(link_mass_range) == 2, (
-                f"link_mass_range must have exactly 2 elements, got {len(link_mass_range)}"
-            )
-            randomize_field(
-                simulator,
-                field=getattr(randomize_mass_startup, MUJOCO_FIELD_ATTR),
-                ranges=(link_mass_range[0], link_mass_range[1]),
-                env_ids=idx,
-                entity_names=env.robot_config.randomize_link_body_names,
-                entity_type="body",
-                operation="scale",
-            )
-
-        if enable_base_mass:
-            assert len(added_mass_range) == 2, (
-                f"added_mass_range must have exactly 2 elements, got {len(added_mass_range)}"
-            )
-            randomize_field(
-                simulator,
-                field=getattr(randomize_mass_startup, MUJOCO_FIELD_ATTR),
-                ranges=(added_mass_range[0], added_mass_range[1]),
-                env_ids=idx,
-                entity_names=[env.robot_config.torso_name],
-                entity_type="body",
-                operation="add",
-            )
+        raise RandomizerNotSupportedError("MuJoCo randomization path is disabled in IsaacSim-only mode.")
 
     else:  # pragma: no cover - defensive
         raise RandomizerNotSupportedError(
@@ -918,16 +869,7 @@ def randomize_friction_startup(
         )
 
     elif simulator.simulator_config.mujoco_backend == MujocoBackend.WARP:
-        from ohm.rl.simulator.mujoco.backends.warp_randomization import randomize_field
-
-        assert len(friction_range) == 2, f"friction_range must have exactly 2 elements, got {len(friction_range)}"
-        randomize_field(
-            simulator,
-            field=getattr(randomize_friction_startup, MUJOCO_FIELD_ATTR),
-            ranges={0: (friction_range[0], friction_range[1])},
-            env_ids=idx,
-            operation="abs",
-        )
+        raise RandomizerNotSupportedError("MuJoCo randomization path is disabled in IsaacSim-only mode.")
 
     else:  # pragma: no cover - defensive
         raise RandomizerNotSupportedError(

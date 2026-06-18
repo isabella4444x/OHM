@@ -321,7 +321,6 @@ def train(tyro_config: ExperimentConfig, training_context: TrainingContext | Non
 
 def main() -> None:
     tyro_cfg = tyro.cli(AnnotatedExperimentConfig, config=TYRO_CONIFG)
-    print(tyro_cfg.curriculum)
     train(tyro_cfg)
 
 

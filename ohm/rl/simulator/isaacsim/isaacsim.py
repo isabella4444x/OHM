@@ -10,7 +10,7 @@ from typing import Any
 import pathlib
 import trimesh
 
-from ohm.rl.config_types.full_sim import FullSimConfig
+from ohm.config_types.full_sim import FullSimConfig
 import isaaclab.sim as sim_utils
 from isaaclab.assets import RigidObject, RigidObjectCfg
 import isaaclab.terrains as terrain_gen
@@ -30,34 +30,34 @@ from isaaclab.utils.timer import Timer
 from loguru import logger
 from omegaconf import DictConfig
 
-from ohm.rl.utils.module_utils import get_assets_root
-from ohm.rl.utils.path import resolve_data_file_path
-from ohm.rl.config_types.simulator import SimulatorInitConfig, SceneConfig
-from ohm.rl.managers.terrain import TerrainManager
-from ohm.rl.simulator.base_simulator.base_simulator import BaseSimulator
-from ohm.rl.simulator.isaacsim.event_cfg import EventCfg
-from ohm.rl.simulator.isaacsim.events import randomize_body_com, randomize_rigid_body_inertia
-from ohm.rl.simulator.isaacsim.isaaclab_viewpoint_camera_controller import ViewportCameraController
-from ohm.rl.simulator.isaacsim.isaacsim_articulation_cfg import ARTICULATION_CFG
-from ohm.rl.simulator.isaacsim.usd_file_loader import USDFileLoader
-from ohm.rl.simulator.isaacsim.registry_utils import register_objects
-from ohm.rl.simulator.isaacsim.proxy_utils import AllRootStatesProxy, RootStatesProxy
-from ohm.rl.simulator.isaacsim.state_adapter import IsaacSimStateAdapter
-from ohm.rl.simulator.isaacsim.prim_utils import (
+from ohm.utils.module_utils import get_asset_root
+from ohm.utils.path import resolve_data_file_path
+from ohm.config_types.simulator import SimulatorInitConfig, SceneConfig
+from ohm.managers.terrain import TerrainManager
+from ohm.simulator.base_simulator.base_simulator import BaseSimulator
+from ohm.simulator.isaacsim.event_cfg import EventCfg
+from ohm.simulator.isaacsim.events import randomize_body_com, randomize_rigid_body_inertia
+from ohm.simulator.isaacsim.isaaclab_viewpoint_camera_controller import ViewportCameraController
+from ohm.simulator.isaacsim.isaacsim_articulation_cfg import ARTICULATION_CFG
+from ohm.simulator.isaacsim.usd_file_loader import USDFileLoader
+from ohm.simulator.isaacsim.registry_utils import register_objects
+from ohm.simulator.isaacsim.proxy_utils import AllRootStatesProxy, RootStatesProxy
+from ohm.simulator.isaacsim.state_adapter import IsaacSimStateAdapter
+from ohm.simulator.isaacsim.prim_utils import (
     log_robot_properties,
     print_prim_tree,
     UsdSceneLoaderCfg,
     create_usd_scene_loader,
 )
-from ohm.rl.simulator.isaacsim.video_recorder import IsaacSimVideoRecorder
-from ohm.rl.simulator.shared.virtual_gantry import (
+from ohm.simulator.isaacsim.video_recorder import IsaacSimVideoRecorder
+from ohm.simulator.shared.virtual_gantry import (
     VirtualGantry,
     create_virtual_gantry,
     GantryCommand,
     GantryCommandData,
 )
 
-from ohm.rl.simulator.types import ActorNames, ActorIndices, EnvIds, ActorStates, ActorPoses
+from ohm.simulator.types import ActorNames, ActorIndices, EnvIds, ActorStates, ActorPoses
 
 
 class IsaacSim(BaseSimulator):
@@ -199,8 +199,8 @@ class IsaacSim(BaseSimulator):
         robot_asset_cfg = self.robot_config.asset
 
         asset_root = robot_asset_cfg.asset_root
-        if asset_root.startswith("@assets/"):
-            asset_root = asset_root.replace("@assets", get_assets_root())
+        if asset_root.startswith("@ohm/"):
+            asset_root = asset_root.replace("@ohm", get_asset_root())
 
         robot_rigid_props = sim_utils.RigidBodyPropertiesCfg(
             disable_gravity=False,
@@ -256,7 +256,7 @@ class IsaacSim(BaseSimulator):
             )
 
         # prepare to override the articulation configuration in
-        # ohm.rl/ohm.rl/simulator/isaacsim_articulation_cfg.py
+        # ohm/ohm/simulator/isaacsim_articulation_cfg.py
         default_joint_angles = copy.deepcopy(self.robot_config.init_state.default_joint_angles)
         # import ipdb; ipdb.set_trace()
         init_state = ArticulationCfg.InitialStateCfg(
@@ -613,7 +613,7 @@ class IsaacSim(BaseSimulator):
         self.body_ids, self.body_names = self._robot.find_bodies(self.robot_config.body_names, preserve_order=True)
 
         self._body_list = self.body_names.copy()
-        # dof_ids and body_ids is convert dfs order (isaacsim) to dfs order (isaacgym, ohm.rl config)
+        # dof_ids and body_ids is convert dfs order (isaacsim) to dfs order (isaacgym, ohm config)
         # i.e., bfs_order_tensor = dfs_order_tensor[dof_ids]
 
         # add joint names with "joint" postfix
@@ -666,6 +666,14 @@ class IsaacSim(BaseSimulator):
         self.num_envs = num_envs
         self.env_origins = env_origins
         self.base_init_state = base_init_state
+        if self.scene.env_origins.shape != env_origins.shape:
+            raise ValueError(
+                f"Terrain env origins shape {env_origins.shape} does not match "
+                f"IsaacSim scene env origins shape {self.scene.env_origins.shape}."
+            )
+        self.scene.env_origins[:] = env_origins.to(
+            device=self.scene.env_origins.device, dtype=self.scene.env_origins.dtype
+        )
 
         return self.scene, self._robot
 
@@ -1012,19 +1020,19 @@ class IsaacSim(BaseSimulator):
     # debug visualization - delegate to draw adapter
     def clear_lines(self):
         """Delegate to draw adapter."""
-        from ohm.rl.utils.draw import clear_lines
+        from ohm.utils.draw import clear_lines
 
         clear_lines(self)
 
     def draw_sphere(self, pos, radius, color, env_id, pos_id):
         """Delegate to draw adapter."""
-        from ohm.rl.utils.draw import draw_sphere
+        from ohm.utils.draw import draw_sphere
 
         draw_sphere(self, pos, radius, color, env_id, pos_id)
 
     def draw_line(self, start_point, end_point, color, env_id):
         """Delegate to draw adapter."""
-        from ohm.rl.utils.draw import draw_line
+        from ohm.utils.draw import draw_line
 
         draw_line(self, start_point, end_point, color, env_id)
 
@@ -1204,7 +1212,7 @@ class IsaacSim(BaseSimulator):
         Retrieves the default/initial state for an object within a scene collection
         using IsaacLab's tensor data after simulation initialization.
 
-        NOTE: Returns quat in IsaacSim wxyz format, not ohm.rl xyzw format (internal function)
+        NOTE: Returns quat in IsaacSim wxyz format, not ohm xyzw format (internal function)
 
         Parameters
         ----------

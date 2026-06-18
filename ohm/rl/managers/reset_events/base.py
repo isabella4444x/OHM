@@ -6,7 +6,7 @@ to be managed by the ResetEventManager.
 
 from typing import Protocol, runtime_checkable
 
-from ohm.rl.simulator.types import EnvIds
+from ohm.rl.utils.safe_torch_import import torch
 
 
 @runtime_checkable
@@ -17,7 +17,7 @@ class ResetEvent(Protocol):
     with the reset event management system.
     """
 
-    def reset(self, env_ids: EnvIds) -> None:
+    def reset(self, env_ids: torch.Tensor) -> None:
         """Execute the reset event for specified environment IDs."""
         ...
 

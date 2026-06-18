@@ -13,9 +13,9 @@ import numpy as np
 import numpy.typing as npt
 from loguru import logger
 
-from ohm.rl.config_types.simulator import VirtualGantryCfg
-from ohm.rl.utils.safe_torch_import import torch
-from ohm.rl.utils.simulator_config import SimulatorType, get_simulator_type
+from ohm.config_types.simulator import VirtualGantryCfg
+from ohm.utils.safe_torch_import import torch
+from ohm.utils.simulator_config import SimulatorType, get_simulator_type
 
 
 class GantryCommand(Enum):
@@ -270,14 +270,14 @@ class VirtualGantry:
         - Blue line connecting anchor point to robot position
 
         Only draws when gantry is enabled. Requires the simulator to support
-        the draw utilities from ohm.rl.utils.draw.
+        the draw utilities from ohm.utils.draw.
         """
         assert self.sim
 
         if not self.enabled:
             return
 
-        from ohm.rl.utils.draw import draw_line, draw_sphere
+        from ohm.utils.draw import draw_line, draw_sphere
 
         # Red sphere at gantry anchor point
         anchor_pos = torch.from_numpy(self.point).float().to(self.sim.device)
@@ -513,7 +513,7 @@ def create_virtual_gantry(
     ... )
     """
     if attachment_body_names is None:
-        # Default names from ohm.play, likely needs updating or removing to force users to specify
+        # Default names from ohm_inference, likely needs updating or removing to force users to specify
         attachment_body_names = ["torso_link", "torso", "base_link", "pelvis", "Trunk", "Waist", "base"]
 
     logger.info("=== Setting up virtual gantry system ===")

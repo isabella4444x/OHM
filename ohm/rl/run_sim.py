@@ -30,16 +30,6 @@ def run_simulation(config: RunSimConfig):
     config : RunSimConfig
         Configuration containing all simulation settings.
     """
-    # Auto-set device for GPU-accelerated backends if still on default CPU
-    if config.device == "cpu":
-        # Check if using Warp backend (requires CUDA)
-        if hasattr(config.simulator.config, "mujoco_backend"):
-            from ohm.rl.config_types.simulator import MujocoBackend  # noqa: PLC0415 -- deferred
-
-            if config.simulator.config.mujoco_backend == MujocoBackend.WARP:
-                logger.info("Auto-detected MuJoCo Warp backend - setting device to cuda:0")
-                config = dataclasses.replace(config, device="cuda:0")
-
     config = dataclasses.replace(config, device=config.device)
 
     logger.info("Starting OHM Direct Simulation...")
@@ -76,8 +66,7 @@ def main() -> None:
         "Usage: python -m ohm.rl.run_sim simulator:<sim> robot:<robot> terrain:<terrain>\n"
         "Examples:\n"
         "  python -m ohm.rl.run_sim # defaults \n"
-        "  python -m ohm.rl.run_sim simulator:mujoco robot:t1_29dof_waist_wrist terrain:terrain_locomotion_plane\n"
-        "  python -m ohm.rl.run_sim simulator:isaacgym robot:g1_29dof terrain:terrain_locomotion_mix",
+        "  python -m ohm.rl.run_sim simulator:isaacsim robot:g1_29dof terrain:terrain_locomotion_mix",
         config=TYRO_CONIFG,
     )
 

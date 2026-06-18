@@ -1,0 +1,587 @@
+"""Play a trained ohm expert and collect rollout data with point clouds.
+
+This entry point intentionally keeps the collection loop explicit instead of using
+ohm eval callbacks. Each environment accumulates one rollout buffer until
+that environment terminates or times out; flushed rollout lengths are accumulated
+until ``--collect.config.total-steps`` is reached.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import tyro
+from loguru import logger
+from pydantic.dataclasses import dataclass
+
+from ohm.agents.base_algo.base_algo import BaseAlgo
+from ohm.collect.play_collect_data import CollectionConfig
+from ohm.collect.schema import RawRolloutEpisode, RolloutTarWriter
+from ohm.config_types.experiment import ExperimentConfig
+from ohm.utils.eval_utils import CheckpointConfig, init_eval_logging, load_checkpoint, load_saved_experiment_config
+from ohm.utils.helpers import get_class
+from ohm.utils.sim_utils import close_simulation_app, setup_simulation_environment
+from ohm.utils.tyro_utils import TYRO_CONIFG
+
+try:
+    from pytorch3d.ops import sample_farthest_points
+except ImportError:
+    sample_farthest_points = None
+
+
+@dataclass(frozen=True)
+class PointCloudCollectionConfig:
+    config: CollectionConfig = CollectionConfig()
+    save_ego_camera_first_frame: bool = True
+    collect_ego_camera_timeseries: bool = True
+    collect_observation_pointcloud: bool = True
+    observation_point_count: int = 1024
+
+
+@dataclass(frozen=True)
+class CollectPointCloudConfig:
+    collect: PointCloudCollectionConfig = PointCloudCollectionConfig()
+
+
+def _numpy(value: torch.Tensor) -> np.ndarray:
+    return value.detach().cpu().numpy().copy()
+
+
+def _add_tensor(channels: dict[str, torch.Tensor], name: str, value: Any, num_envs: int) -> None:
+    if isinstance(value, torch.Tensor) and value.ndim >= 1 and value.shape[0] == num_envs:
+        channels[name] = value
+
+
+def _safe_getattr(value: Any, name: str) -> Any | None:
+    try:
+        return getattr(value, name, None)
+    except (IndexError, RuntimeError):
+        return None
+
+
+def _env_origins(env: Any) -> torch.Tensor | None:
+    scene = getattr(getattr(env, 'simulator', None), 'scene', None)
+    origins = getattr(scene, 'env_origins', None)
+    return origins if isinstance(origins, torch.Tensor) else None
+
+
+def _localize_positions(channels: dict[str, torch.Tensor], origins: torch.Tensor | None) -> None:
+    if origins is None:
+        return
+    for name, value in list(channels.items()):
+        if not isinstance(value, torch.Tensor) or value.shape[0] != origins.shape[0]:
+            continue
+        if name == 'robot_root_state' and value.ndim == 2 and value.shape[1] >= 3:
+            localized = value.clone()
+            localized[:, :3] -= origins
+            channels[name] = localized
+            continue
+        if name not in {'ego_pointcloud_world', 'ego_sensor_pos_w'} and not (
+            name.endswith('_pos_w') or name.endswith('_pos_relative_w')
+        ):
+            continue
+        if value.shape[-1] != 3:
+            continue
+        origin = origins
+        while origin.ndim < value.ndim:
+            origin = origin.unsqueeze(1)
+        channels[name] = value - origin
+
+
+def _motion_command(env: Any) -> Any | None:
+    manager = getattr(env, 'command_manager', None)
+    return manager.get_state('motion_command') if manager is not None else None
+
+
+def _collect_observation_terms(env: Any, channels: dict[str, torch.Tensor], group_names: list[str], num_envs: int) -> None:
+    manager = getattr(env, 'observation_manager', None)
+    if manager is None or not hasattr(manager, '_compute_term'):
+        return
+    for group_name in group_names:
+        group_cfg = manager.cfg.groups.get(group_name)
+        if group_cfg is None:
+            continue
+        for term_name, term_cfg in group_cfg.terms.items():
+            value = manager._compute_term(group_name, term_name, term_cfg)
+            value = manager._apply_scale(value, term_cfg.scale)
+            if term_cfg.clip is not None:
+                value = value.clip(term_cfg.clip[0], term_cfg.clip[1])
+            _add_tensor(channels, f'observation_{group_name}_{term_name}', value, num_envs)
+
+
+def _collect_step_channels(
+    env: Any,
+    algo: BaseAlgo,
+    obs: dict[str, torch.Tensor],
+    actions: torch.Tensor,
+    collect_camera: bool,
+    collect_observation_pointcloud: bool,
+    observation_point_count: int,
+) -> dict[str, np.ndarray]:
+    sim = env.simulator
+    num_envs = env.num_envs
+    channels: dict[str, torch.Tensor] = {}
+
+    origins = _env_origins(env)
+    if origins is not None:
+        channels['env_origin'] = origins
+
+    actor_keys = getattr(algo, 'actor_obs_keys', [])
+    critic_keys = getattr(algo, 'critic_obs_keys', [])
+    actor_parts = [obs[key] for key in actor_keys if key in obs]
+    critic_parts = [obs[key] for key in critic_keys if key in obs]
+    if actor_parts:
+        channels['actor_obs'] = torch.cat(actor_parts, dim=1)
+    if critic_parts:
+        channels['critic_obs'] = torch.cat(critic_parts, dim=1)
+    _collect_observation_terms(env, channels, list(dict.fromkeys([*actor_keys, *critic_keys])), num_envs)
+
+    _add_tensor(channels, 'action', actions, num_envs)
+    action_manager = getattr(env, 'action_manager', None)
+    _add_tensor(channels, 'previous_action', getattr(action_manager, 'action', None), num_envs)
+    _add_tensor(channels, 'robot_joint_pos', getattr(sim, 'dof_pos', None), num_envs)
+    _add_tensor(channels, 'robot_joint_vel', getattr(sim, 'dof_vel', None), num_envs)
+    _add_tensor(channels, 'robot_root_state', getattr(sim, 'robot_root_states', None), num_envs)
+    _add_tensor(channels, 'robot_body_pos_w', getattr(sim, '_rigid_body_pos', None), num_envs)
+    _add_tensor(channels, 'robot_body_quat_w', getattr(sim, '_rigid_body_rot', None), num_envs)
+
+    motion = _motion_command(env)
+    if motion is not None:
+        for name in (
+            'command', 'joint_pos', 'joint_vel', 'body_pos_relative_w', 'body_quat_relative_w',
+            'body_pos_w', 'body_quat_w', 'body_lin_vel_w', 'body_ang_vel_w', 'root_pos_w',
+            'root_quat_w', 'root_lin_vel_w', 'root_ang_vel_w', 'robot_joint_pos',
+            'robot_joint_vel', 'robot_body_pos_w', 'robot_body_quat_w',
+        ):
+            _add_tensor(channels, f'reference_{name}', _safe_getattr(motion, name), num_envs)
+        for name in (
+            'simulator_object_pos_w', 'simulator_object_quat_w', 'simulator_object_lin_vel_w',
+            'object_pos_w', 'object_quat_w', 'object_lin_vel_w',
+        ):
+            _add_tensor(channels, f'reference_{name}', _safe_getattr(motion, name), num_envs)
+        _add_tensor(channels, 'motion_id', getattr(motion, 'motion_ids', None), num_envs)
+        _add_tensor(channels, 'motion_timestep', getattr(motion, 'time_steps', None), num_envs)
+        for metric_name, value in getattr(motion, 'metrics', {}).items():
+            if metric_name.startswith('motion/error_'):
+                _add_tensor(channels, f"tracking_error_{metric_name.removeprefix('motion/error_')}", value, num_envs)
+
+    for name, getter in (
+        ('ego_pointcloud_sensor', 'get_ego_pointcloud_sensor'),
+        ('ego_pointcloud_world', 'get_ego_pointcloud_world'),
+        ('ego_pointcloud_mask', 'get_ego_pointcloud_mask'),
+        ('ego_sensor_pos_w', 'get_ego_sensor_pos_w'),
+        ('ego_sensor_quat_w', 'get_ego_sensor_quat_w'),
+    ):
+        value = getattr(env, getter, lambda: None)()
+        _add_tensor(channels, name, value, num_envs)
+
+    if collect_camera:
+        camera_obs = getattr(env, 'get_camera_observations', lambda: None)()
+        if isinstance(camera_obs, dict):
+            for name, value in camera_obs.items():
+                if name == 'depth_valid':
+                    channel_name = 'ego_camera_depth_valid'
+                elif name == 'camera_pose':
+                    channel_name = 'ego_camera_pose'
+                else:
+                    channel_name = f'ego_camera_{name}'
+                _add_tensor(channels, channel_name, value, num_envs)
+            if collect_observation_pointcloud:
+                obs_pc = _build_observation_pointcloud(
+                    depth=camera_obs.get('depth'),
+                    intrinsics=camera_obs.get('intrinsics'),
+                    depth_valid=camera_obs.get('depth_valid', camera_obs.get('mask')),
+                    segmentation_labels=camera_obs.get('segmentation_labels'),
+                    num_points=observation_point_count,
+                )
+                _add_tensor(channels, 'observation_pointcloud', obs_pc, num_envs)
+
+    _localize_positions(channels, origins)
+    return {name: _numpy(value) for name, value in channels.items()}
+
+
+def _fallback_sample_points(points_flat: torch.Tensor, valid_mask: torch.Tensor, num_points: int) -> torch.Tensor:
+    batch_size = points_flat.shape[0]
+    sampled = torch.zeros((batch_size, num_points, 3), device=points_flat.device, dtype=points_flat.dtype)
+    for env_id in range(batch_size):
+        env_points = points_flat[env_id][valid_mask[env_id]]
+        if env_points.numel() == 0:
+            continue
+        if env_points.shape[0] >= num_points:
+            sample_ids = torch.linspace(0, env_points.shape[0] - 1, num_points, device=points_flat.device).round().long()
+            sampled[env_id] = env_points[sample_ids]
+        else:
+            sampled[env_id, : env_points.shape[0]] = env_points
+    return sampled
+
+
+def _build_observation_pointcloud(
+    depth: torch.Tensor | None,
+    intrinsics: torch.Tensor | None,
+    depth_valid: torch.Tensor | None,
+    segmentation_labels: torch.Tensor | None,
+    num_points: int,
+) -> torch.Tensor | None:
+    """Build Vid2Dex-style object point-cloud observations in the camera frame."""
+    if depth is None or intrinsics is None:
+        return None
+    if depth.ndim == 4 and depth.shape[-1] == 1:
+        depth = depth.squeeze(-1)
+    if depth.ndim != 3:
+        return None
+
+    depth = depth.float()
+    intrinsics = intrinsics.float()
+    points = _unproject_depth_x_forward(depth, intrinsics).view(depth.shape[0], -1, 3)
+
+    if segmentation_labels is not None:
+        valid_mask = segmentation_labels.reshape(depth.shape[0], -1) >= 3
+    elif depth_valid is not None:
+        valid_mask = depth_valid.reshape(depth.shape[0], -1).bool()
+    else:
+        valid_mask = torch.isfinite(depth).reshape(depth.shape[0], -1) & (depth.reshape(depth.shape[0], -1) > 0.0)
+    valid_mask = valid_mask & torch.isfinite(points).all(dim=-1)
+
+    lengths = valid_mask.sum(dim=1).long()
+    if int(lengths.max().item()) == 0:
+        return torch.zeros((depth.shape[0], num_points, 3), device=depth.device, dtype=torch.float32)
+
+    if sample_farthest_points is None:
+        return _fallback_sample_points(points, valid_mask, num_points)
+
+    compact_width = max(int(lengths.max().item()), int(num_points))
+    sort_idx = torch.argsort((~valid_mask).int(), dim=1, stable=True)[:, :compact_width]
+    row_idx = torch.arange(depth.shape[0], device=depth.device)[:, None]
+    padded_points = points[row_idx, sort_idx]
+    sampled_points, sampled_indices = sample_farthest_points(
+        padded_points,
+        lengths=torch.clamp(lengths, min=1),
+        K=int(num_points),
+    )
+    valid_sample_mask = (sampled_indices >= 0) & (sampled_indices < lengths[:, None])
+    return torch.where(valid_sample_mask.unsqueeze(-1), sampled_points, torch.zeros_like(sampled_points))
+
+
+def _unproject_depth_x_forward(depth: torch.Tensor, intrinsics: torch.Tensor) -> torch.Tensor:
+    batch_size, height, width = depth.shape
+    rows, cols = torch.meshgrid(
+        torch.arange(height, device=depth.device, dtype=depth.dtype),
+        torch.arange(width, device=depth.device, dtype=depth.dtype),
+        indexing='ij',
+    )
+    fx = intrinsics[:, 0, 0].view(batch_size, 1, 1).clamp_min(1e-6)
+    fy = intrinsics[:, 1, 1].view(batch_size, 1, 1).clamp_min(1e-6)
+    cx = intrinsics[:, 0, 2].view(batch_size, 1, 1)
+    cy = intrinsics[:, 1, 2].view(batch_size, 1, 1)
+    x = depth
+    y = (cx - cols.view(1, height, width)) * depth / fx
+    z = (cy - rows.view(1, height, width)) * depth / fy
+    return torch.stack((x, y, z), dim=-1)
+
+
+def _depth_image_frames(depth: np.ndarray, max_depth: float) -> np.ndarray:
+    valid = np.isfinite(depth) & (depth > 0.0)
+    frames = np.zeros((*depth.shape, 3), dtype=np.uint8)
+    if not valid.any():
+        return frames
+
+    for frame_id in range(depth.shape[0]):
+        frame_valid = valid[frame_id]
+        if not frame_valid.any():
+            continue
+        valid_depth = depth[frame_id][frame_valid]
+        near = float(np.percentile(valid_depth, 2.0))
+        far = float(np.percentile(valid_depth, 98.0))
+        if not np.isfinite(near) or not np.isfinite(far) or far <= near:
+            near = float(valid_depth.min())
+            far = float(min(max_depth, valid_depth.max()))
+        scale = max(far - near, 1e-6)
+        normalized = np.zeros_like(depth[frame_id], dtype=np.float32)
+        normalized[frame_valid] = np.clip((depth[frame_id][frame_valid] - near) / scale, 0.0, 1.0)
+        intensity = (255.0 - 175.0 * normalized).astype(np.uint8)
+        frames[frame_id, ..., 0] = intensity
+        frames[frame_id, ..., 1] = intensity
+        frames[frame_id, ..., 2] = intensity
+        frames[frame_id, ~frame_valid] = 0
+    return frames
+
+
+def _write_image(path: Path, frame: np.ndarray) -> None:
+    import imageio.v2 as imageio
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    imageio.imwrite(path, frame)
+
+
+def _capture_missing_first_depth_frames(
+    env: Any,
+    first_depth_frames: list[np.ndarray | None],
+    max_depth: float,
+) -> None:
+    missing_env_ids = [env_id for env_id, frame in enumerate(first_depth_frames) if frame is None]
+    if not missing_env_ids:
+        return
+    camera_obs = getattr(env, 'get_camera_observations', lambda: None)()
+    if not isinstance(camera_obs, dict):
+        return
+    depth = camera_obs.get('depth')
+    if not isinstance(depth, torch.Tensor):
+        return
+    frames = _depth_image_frames(_numpy(depth), max_depth)
+    for env_id in missing_env_ids:
+        first_depth_frames[env_id] = frames[env_id]
+
+
+def _new_buffers(num_envs: int) -> list[dict[str, list[np.ndarray]]]:
+    return [defaultdict(list) for _ in range(num_envs)]
+
+
+def _append_step_to_buffers(
+    buffers: list[dict[str, list[np.ndarray]]],
+    pending: dict[str, np.ndarray],
+    rewards: np.ndarray,
+    dones: np.ndarray,
+    terminated: np.ndarray,
+    time_outs: np.ndarray,
+) -> None:
+    for env_id, buffer in enumerate(buffers):
+        for name, value in pending.items():
+            buffer[name].append(value[env_id])
+        buffer['reward'].append(np.asarray(rewards[env_id], dtype=np.float32))
+        buffer['done'].append(np.asarray(dones[env_id], dtype=np.bool_))
+        buffer['terminated'].append(np.asarray(terminated[env_id], dtype=np.bool_))
+        buffer['time_out'].append(np.asarray(time_outs[env_id], dtype=np.bool_))
+
+
+def _should_stop_collection(collect_cfg: CollectionConfig, episode_count: int, total_steps_collected: int) -> bool:
+    if collect_cfg.total_steps is not None and total_steps_collected >= collect_cfg.total_steps:
+        return True
+    return collect_cfg.max_episodes is not None and episode_count >= collect_cfg.max_episodes
+
+
+def _flush_episode(
+    writer: RolloutTarWriter,
+    buffers: list[dict[str, list[np.ndarray]]],
+    env_id: int,
+    metadata: dict[str, object],
+    episode_index: int,
+    min_episode_steps: int,
+    allow_short: bool,
+    reason: str,
+    output_dir: Path,
+    pc_cfg: PointCloudCollectionConfig,
+    max_depth: float,
+    first_depth_frame: np.ndarray | None,
+) -> tuple[int, int]:
+    buffer = buffers[env_id]
+    length = len(buffer.get('action', []))
+    if length >= min_episode_steps or (allow_short and length > 0):
+        channels = {name: np.stack(values[:length]) for name, values in buffer.items() if values}
+        if pc_cfg.save_ego_camera_first_frame and 'ego_camera_depth' in channels:
+            image_path = output_dir / 'ego_depth_first_frames' / f'trajectory_{episode_index:06d}_depth.png'
+            first_depth = _depth_image_frames(channels['ego_camera_depth'][:1], max_depth)[0]
+            _write_image(image_path, first_depth)
+        elif pc_cfg.save_ego_camera_first_frame and first_depth_frame is not None:
+            image_path = output_dir / 'ego_depth_first_frames' / f'trajectory_{episode_index:06d}_depth.png'
+            _write_image(image_path, first_depth_frame)
+        writer.write(RawRolloutEpisode(channels, {**metadata, 'source_env_id': env_id, 'episode_index': episode_index, 'termination_reason': reason}))
+        buffers[env_id] = defaultdict(list)
+        return episode_index + 1, length
+    buffers[env_id] = defaultdict(list)
+    return episode_index, 0
+
+
+def main() -> None:
+    init_eval_logging()
+    checkpoint_cfg, remaining_args = tyro.cli(CheckpointConfig, return_unknown_args=True, add_help=False)
+    collect_wrapper_cfg, remaining_args = tyro.cli(
+        CollectPointCloudConfig,
+        return_unknown_args=True,
+        add_help=False,
+        args=remaining_args,
+    )
+    saved_cfg, saved_wandb_path = load_saved_experiment_config(checkpoint_cfg)
+    config = tyro.cli(
+        ExperimentConfig,
+        default=saved_cfg,
+        args=remaining_args,
+        description='Override the saved ohm training config while collecting point-cloud rollout data.',
+        config=TYRO_CONIFG,
+    )
+
+    collect_cfg = collect_wrapper_cfg.collect.config
+    pc_cfg = collect_wrapper_cfg.collect
+    if collect_cfg.total_steps is None and collect_cfg.max_episodes is None:
+        raise ValueError('Set --collect.config.total-steps or --collect.config.max-episodes for finite collection.')
+
+    object.__setattr__(config, 'use_pc', True)
+    ego_depth_max_distance = float(config.simulator.config.scene.ego_pointcloud.max_distance)
+
+    env, device, simulation_app = setup_simulation_environment(config)
+    writer: RolloutTarWriter | None = None
+    try:
+        algo_class = get_class(config.algo._target_)
+        algo: BaseAlgo = algo_class(device=device, env=env, config=config.algo.config, log_dir=None, multi_gpu_cfg=None)
+        algo.setup()
+        algo.attach_checkpoint_metadata(saved_cfg, saved_wandb_path)
+        assert checkpoint_cfg.checkpoint is not None
+        algo.load(str(load_checkpoint(checkpoint_cfg.checkpoint, str(Path(collect_cfg.output_dir)))))
+        algo._eval_mode()
+        env.set_is_evaluating()
+        algo.eval_callbacks = []
+        algo.eval_policy = algo.get_inference_policy()
+
+        output_dir = Path(collect_cfg.output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        writer = RolloutTarWriter(output_dir)
+        buffers = _new_buffers(env.num_envs)
+        first_depth_frames: list[np.ndarray | None] = [None] * env.num_envs
+        sim = env.simulator
+        motion = _motion_command(env)
+        metadata: dict[str, object] = {
+            'format': 'ohm.raw_rollout.v2',
+            'dt': float(env.dt),
+            'num_envs': int(env.num_envs),
+            'position_frame': 'env_local',
+            'actor_obs_keys': list(getattr(algo, 'actor_obs_keys', [])),
+            'critic_obs_keys': list(getattr(algo, 'critic_obs_keys', [])),
+            'dof_names': list(getattr(sim, 'dof_names', [])),
+            'body_names': list(getattr(sim, 'body_names', getattr(sim, '_body_list', []))),
+            'total_steps_target': collect_cfg.total_steps,
+            'channel_groups': {
+                'expert': ['action'],
+                'rollout': ['reward', 'done', 'motion_id', 'motion_timestep'],
+                'observation': ['actor_obs', 'critic_obs', 'observation_*'],
+                'robot': ['previous_action', 'robot_*'],
+                'reference': ['reference_*'],
+                'pointcloud': ['ego_pointcloud_*', 'ego_sensor_*'],
+                'camera': [
+                    'ego_camera_depth',
+                    'ego_camera_depth_valid',
+                    'ego_camera_mask',
+                    'ego_camera_rgb',
+                    'ego_camera_segmentation_labels',
+                    'ego_camera_intrinsics',
+                    'ego_camera_pose',
+                    'observation_pointcloud',
+                ],
+                'termination': ['done', 'terminated', 'time_out', 'tracking_error_*'],
+            },
+        }
+        if motion is not None:
+            metadata['tracked_body_names'] = list(motion.motion_cfg.body_names_to_track)
+
+        logger.info('Collecting expert rollouts with point clouds into {}', output_dir)
+        actor_state = algo._create_actor_state()
+        obs = env.reset_all()
+        init_actions = torch.zeros(env.num_envs, algo.num_act, device=device)
+        actor_state.update({'obs': obs, 'actions': init_actions})
+        episode_count = 0
+        total_steps_collected = 0
+        sim_steps = 0
+
+        while True:
+            if _should_stop_collection(collect_cfg, episode_count, total_steps_collected):
+                break
+
+            try:
+                actor_state['step'] = sim_steps
+                actor_state = algo._pre_eval_env_step(actor_state)
+                if pc_cfg.save_ego_camera_first_frame and not pc_cfg.collect_ego_camera_timeseries:
+                    _capture_missing_first_depth_frames(env, first_depth_frames, ego_depth_max_distance)
+                pending = _collect_step_channels(
+                    env,
+                    algo,
+                    actor_state['obs'],
+                    actor_state['actions'],
+                    collect_camera=pc_cfg.collect_ego_camera_timeseries,
+                    collect_observation_pointcloud=pc_cfg.collect_observation_pointcloud,
+                    observation_point_count=pc_cfg.observation_point_count,
+                )
+                actor_state = algo.env_step(actor_state)
+                actor_state = algo._post_eval_env_step(actor_state)
+            except Exception:
+                logger.exception('Collection loop failed at sim step {}', sim_steps)
+                raise
+
+            rewards = actor_state.get('rewards')
+            dones = actor_state.get('dones')
+            extras = actor_state.get('extras', {})
+
+            rewards_np = _numpy(rewards).reshape(env.num_envs) if isinstance(rewards, torch.Tensor) else np.zeros(env.num_envs)
+            done_np = _numpy(dones).reshape(env.num_envs).astype(bool) if isinstance(dones, torch.Tensor) else np.zeros(env.num_envs, bool)
+            time_outs = extras.get('time_outs') if isinstance(extras, dict) else None
+            timeout_np = _numpy(time_outs).reshape(env.num_envs).astype(bool) if isinstance(time_outs, torch.Tensor) else np.zeros(env.num_envs, bool)
+            terminated_np = done_np & ~timeout_np
+
+            _append_step_to_buffers(buffers, pending, rewards_np, done_np, terminated_np, timeout_np)
+
+            done_envs = np.nonzero(done_np)[0]
+            for env_id in done_envs.tolist():
+                reason = 'terminated' if terminated_np[env_id] else 'time_out' if timeout_np[env_id] else 'done'
+                episode_count, added_steps = _flush_episode(
+                    writer,
+                    buffers,
+                    env_id,
+                    metadata,
+                    episode_count,
+                    collect_cfg.min_episode_steps,
+                    allow_short=False,
+                    reason=reason,
+                    output_dir=output_dir,
+                    pc_cfg=pc_cfg,
+                    max_depth=ego_depth_max_distance,
+                    first_depth_frame=first_depth_frames[env_id],
+                )
+                first_depth_frames[env_id] = None
+                total_steps_collected += added_steps
+                if _should_stop_collection(collect_cfg, episode_count, total_steps_collected):
+                    break
+
+            sim_steps += 1
+
+        if collect_cfg.save_partial_episodes:
+            for env_id in range(env.num_envs):
+                if _should_stop_collection(collect_cfg, episode_count, total_steps_collected):
+                    break
+                episode_count, added_steps = _flush_episode(
+                    writer,
+                    buffers,
+                    env_id,
+                    1,
+                    episode_count,
+                    collect_cfg.min_episode_steps,
+                    allow_short=True,
+                    reason='partial',
+                    output_dir=output_dir,
+                    pc_cfg=pc_cfg,
+                    max_depth=ego_depth_max_distance,
+                    first_depth_frame=first_depth_frames[env_id],
+                )
+                first_depth_frames[env_id] = None
+                total_steps_collected += added_steps
+
+        writer.close({
+            **metadata,
+            'min_episode_steps': collect_cfg.min_episode_steps,
+            'num_trajectories': episode_count,
+            'total_steps_collected': total_steps_collected,
+            'sim_steps': sim_steps,
+        })
+        logger.info('Saved {} trajectories / {} steps to {}', episode_count, total_steps_collected, output_dir / 'data.tar')
+    finally:
+        if writer is not None:
+            try:
+                writer._tar.close()
+            except Exception:
+                pass
+        if simulation_app:
+            close_simulation_app(simulation_app)
+
+
+if __name__ == '__main__':
+    main()

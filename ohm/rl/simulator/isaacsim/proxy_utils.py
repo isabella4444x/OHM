@@ -3,7 +3,7 @@ from __future__ import annotations
 import torch
 from loguru import logger
 
-from ohm.rl.simulator.isaacsim.state_utils import fullstate_wxyz_to_xyzw, fullstate_xyzw_to_wxyz
+from ohm.simulator.isaacsim.state_utils import fullstate_wxyz_to_xyzw, fullstate_xyzw_to_wxyz
 
 
 class AllRootStatesProxy:

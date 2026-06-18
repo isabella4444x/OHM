@@ -14,8 +14,8 @@ objects using consistent APIs across IsaacGym and IsaacSim simulators.
 
 from loguru import logger
 
-from ohm.rl.simulator.shared.object_registry import ObjectType
-from ohm.rl.utils.safe_torch_import import torch
+from ohm.simulator.shared.object_registry import ObjectType
+from ohm.utils.safe_torch_import import torch
 
 
 def register_objects(sim):
@@ -87,7 +87,7 @@ def register_robots(sim):
     - Must be called after sim.play() when robot data is available
     - Applies env_origins to get world coordinates for all environments
     """
-    from ohm.rl.simulator.shared.object_registry import ObjectType
+    from ohm.simulator.shared.object_registry import ObjectType
 
     # Get robot's base pose from config (without env_origins)
     pos = torch.tensor(sim.robot_config.init_state.pos, device=sim.sim_device, dtype=torch.float32)

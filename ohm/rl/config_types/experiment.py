@@ -13,7 +13,7 @@ from typing_extensions import Annotated
 import ohm.rl.config_values.action
 import ohm.rl.config_values.algo
 import ohm.rl.config_values.command
-import ohm.rl.config_values.curriculum
+
 import ohm.rl.config_values.logger
 import ohm.rl.config_values.observation
 import ohm.rl.config_values.randomization
@@ -25,7 +25,6 @@ import ohm.rl.config_values.terrain
 from ohm.rl.config_types.action import ActionManagerCfg
 from ohm.rl.config_types.algo import AlgoConfig
 from ohm.rl.config_types.command import CommandManagerCfg
-from ohm.rl.config_types.curriculum import CurriculumManagerCfg
 from ohm.rl.config_types.logger import LoggerConfig
 from ohm.rl.config_types.observation import ObservationManagerCfg
 from ohm.rl.config_types.randomization import RandomizationManagerCfg
@@ -147,12 +146,7 @@ class ExperimentConfig:
         CommandManagerCfg | None,
         tyro.conf.arg(constructor=tyro.extras.subcommand_type_from_defaults(ohm.rl.config_values.command.DEFAULTS)),
     ] = ohm.rl.config_values.command.none
-    curriculum: Annotated[
-        CurriculumManagerCfg | None,
-        tyro.conf.arg(
-            constructor=tyro.extras.subcommand_type_from_defaults(ohm.rl.config_values.curriculum.DEFAULTS)
-        ),
-    ] = ohm.rl.config_values.curriculum.none
+    
     robot: Annotated[
         RobotConfig,
         tyro.conf.arg(constructor=tyro.extras.subcommand_type_from_defaults(ohm.rl.config_values.robot.DEFAULTS)),

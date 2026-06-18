@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from loguru import logger
 
-from ohm.rl.config_types.video import (
+from ohm.config_types.video import (
     CameraConfig,
     CartesianCameraConfig,
     FixedCameraConfig,
@@ -22,7 +22,7 @@ from ohm.rl.config_types.video import (
 )
 
 if TYPE_CHECKING:
-    from ohm.rl.simulator.base_simulator.base_simulator import BaseSimulator
+    from ohm.simulator.base_simulator.base_simulator import BaseSimulator
 
 
 @dataclass

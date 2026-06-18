@@ -1,4 +1,4 @@
-"""Small DP3-style encoders suitable for humanoid motion conditioning."""
+"""Replaceable baseline models for validating a chosen distillation contract."""
 
 from __future__ import annotations
 
@@ -12,7 +12,11 @@ except ImportError:
 
 if nn is not None:
     class DP3ConditionEncoder(nn.Module):
-        """Shared MLP + max pooling over a future reference-motion window."""
+        """Baseline shared MLP + max pooling over a selected condition window.
+
+        This is not the final OHM encoder and does not prescribe which raw
+        rollout channels become the student condition.
+        """
 
         def __init__(self, condition_dim: int, output_dim: int = 256):
             super().__init__()
@@ -30,7 +34,7 @@ if nn is not None:
 
 
     class HumanoidDistillPolicy(nn.Module):
-        """Behavior-cloning student conditioned on a DP3-encoded motion window."""
+        """Replaceable behavior-cloning baseline for an explicit processed contract."""
 
         def __init__(
             self,

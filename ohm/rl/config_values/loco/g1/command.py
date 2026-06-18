@@ -1,6 +1,6 @@
 """Locomotion command presets for the G1 robot."""
 
-from ohm.rl.config_types.command import CommandManagerCfg, CommandTermCfg
+from rl.config_types.command import CommandManagerCfg, CommandTermCfg
 
 g1_29dof_command = CommandManagerCfg(
     params={
@@ -8,14 +8,14 @@ g1_29dof_command = CommandManagerCfg(
     },
     setup_terms={
         "locomotion_gait": CommandTermCfg(
-            func="ohm.rl.managers.command.terms.locomotion:LocomotionGait",
+            func="holosoma.managers.command.terms.locomotion:LocomotionGait",
             params={
                 "gait_period": 1.0,
                 "gait_period_randomization_width": 0.2,
             },
         ),
         "locomotion_command": CommandTermCfg(
-            func="ohm.rl.managers.command.terms.locomotion:LocomotionCommand",
+            func="holosoma.managers.command.terms.locomotion:LocomotionCommand",
             params={
                 "command_ranges": {
                     "lin_vel_x": [-1.0, 1.0],
@@ -28,12 +28,12 @@ g1_29dof_command = CommandManagerCfg(
         ),
     },
     reset_terms={
-        "locomotion_gait": CommandTermCfg(func="ohm.rl.managers.command.terms.locomotion:LocomotionGait"),
-        "locomotion_command": CommandTermCfg(func="ohm.rl.managers.command.terms.locomotion:LocomotionCommand"),
+        "locomotion_gait": CommandTermCfg(func="holosoma.managers.command.terms.locomotion:LocomotionGait"),
+        "locomotion_command": CommandTermCfg(func="holosoma.managers.command.terms.locomotion:LocomotionCommand"),
     },
     step_terms={
-        "locomotion_gait": CommandTermCfg(func="ohm.rl.managers.command.terms.locomotion:LocomotionGait"),
-        "locomotion_command": CommandTermCfg(func="ohm.rl.managers.command.terms.locomotion:LocomotionCommand"),
+        "locomotion_gait": CommandTermCfg(func="holosoma.managers.command.terms.locomotion:LocomotionGait"),
+        "locomotion_command": CommandTermCfg(func="holosoma.managers.command.terms.locomotion:LocomotionCommand"),
     },
 )
 

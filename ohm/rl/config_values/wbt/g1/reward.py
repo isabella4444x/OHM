@@ -62,36 +62,6 @@ g1_29dof_wbt_reward = RewardManagerCfg(
     }
 )
 
-g1_29dof_wbt_fast_sac_reward = RewardManagerCfg(
-    terms={
-        **g1_29dof_wbt_reward.terms,
-        "action_rate_l2": RewardTermCfg(
-            func="ohm.rl.managers.reward.terms.wbt:penalty_action_rate",
-            weight=-1.0,
-        ),
-        "motion_global_ref_position_error_exp": RewardTermCfg(
-            func="ohm.rl.managers.reward.terms.wbt:motion_global_ref_position_error_exp",
-            params={"sigma": 0.3},
-            weight=1.0,
-        ),
-        "motion_global_ref_orientation_error_exp": RewardTermCfg(
-            func="ohm.rl.managers.reward.terms.wbt:motion_global_ref_orientation_error_exp",
-            params={"sigma": 0.4},
-            weight=0.5,
-        ),
-        # Motion tracking rewards - relative body frame
-        "motion_relative_body_position_error_exp": RewardTermCfg(
-            func="ohm.rl.managers.reward.terms.wbt:motion_relative_body_position_error_exp",
-            params={"sigma": 0.3},
-            weight=2.0,
-        ),
-        "motion_relative_body_orientation_error_exp": RewardTermCfg(
-            func="ohm.rl.managers.reward.terms.wbt:motion_relative_body_orientation_error_exp",
-            params={"sigma": 0.4},
-            weight=1.0,
-        ),
-    }
-)
 
 g1_29dof_wbt_reward_w_object = RewardManagerCfg(
     terms={
@@ -110,4 +80,4 @@ g1_29dof_wbt_reward_w_object = RewardManagerCfg(
     }
 )
 
-__all__ = ["g1_29dof_wbt_fast_sac_reward", "g1_29dof_wbt_reward", "g1_29dof_wbt_reward_w_object"]
+__all__ = ["g1_29dof_wbt_reward", "g1_29dof_wbt_reward_w_object"]

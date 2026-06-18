@@ -1,4 +1,4 @@
-"""Configuration types for the command & curriculum manager."""
+"""Configuration types for the command manager."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from pydantic.dataclasses import dataclass
 
 @dataclass(frozen=True)
 class CommandTermCfg:
-    """Configuration for a single command or curriculum hook."""
+    """Configuration for a single command hook."""
 
     func: str
     """Import path for the command hook (function or callable class)."""

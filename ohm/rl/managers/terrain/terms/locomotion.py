@@ -116,7 +116,7 @@ class TerrainLocomotion(TerrainTermBase):
         self._custom_origins = True
 
         if self._cfg.spawn.randomize_tiles:
-            # Training mode: random terrain tiles for curriculum learning
+            # Training mode: random terrain tiles for robust coverage
             self._env_origins[:] = torch.from_numpy(self.terrain.sample_env_origins()).to(self.device).to(torch.float)
         else:
             # Eval mode: all robots at tile (0,0) for deterministic evaluation

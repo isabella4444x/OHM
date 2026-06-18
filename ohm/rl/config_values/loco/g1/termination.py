@@ -1,18 +1,18 @@
 """Locomotion termination presets for the G1 robot."""
 
-from ohm.rl.config_types.termination import TerminationManagerCfg, TerminationTermCfg
+from rl.config_types.termination import TerminationManagerCfg, TerminationTermCfg
 
 g1_29dof_termination = TerminationManagerCfg(
     terms={
         "contact": TerminationTermCfg(
-            func="ohm.rl.managers.termination.terms.locomotion:contact_forces_exceeded",
+            func="rl_tmp.managers.termination.terms.locomotion:contact_forces_exceeded",
             params={
                 "force_threshold": 1.0,
                 "contact_indices_attr": "termination_contact_indices",
             },
         ),
         "timeout": TerminationTermCfg(
-            func="ohm.rl.managers.termination.terms.common:timeout_exceeded",
+            func="rl_tmp.managers.termination.terms.common:timeout_exceeded",
             is_timeout=True,
         ),
     }

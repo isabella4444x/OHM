@@ -13,53 +13,6 @@ from typing_extensions import Annotated
 from ohm.rl.config_types.viewer import ViewerConfig
 
 
-class MujocoBackend(str, Enum):
-    """MuJoCo physics backend selection.
-
-    Determines which MuJoCo backend to use for physics simulation.
-    """
-
-    CLASSIC = "classic"
-    """CPU-based single environment backend."""
-
-    WARP = "warp"
-    """GPU-accelerated multi-environment backend."""
-
-
-@dataclass(frozen=True)
-class MujocoWarpConfig:
-    """Configuration for MuJoCo Warp backend memory allocation.
-
-    Controls GPU memory allocation for batched parallel simulation.
-    Increase these values if you encounter overflow warnings during training.
-    """
-
-    nconmax_per_env: int = 96
-    """Maximum contacts per environment (default: 96).
-
-    Increase for:
-    - Complex terrains with many contact points
-    - Robots with numerous collision geometries
-    - Multi-contact scenarios (manipulation, climbing)
-
-    Memory scales as: num_envs x nconmax_per_env
-    """
-
-    njmax_per_env: int | None = None
-    """Maximum constraints per environment (default: auto-calculated).
-
-    If None (default), automatically calculated as: max(nconmax * 6, nv * 4)
-    where nv is the model's velocity dimension.
-
-    Constraints include:
-    - Contact constraints (friction cones: ~6 per contact)
-    - Joint limits
-    - Equality constraints
-
-    Only override if you know you need more constraint capacity.
-    """
-
-
 @dataclass(frozen=True)
 class ResetManagerConfig:
     """Configuration for the reset event manager."""
@@ -139,29 +92,6 @@ class SimEngineConfig:
     max_episode_length_s: float = 20.0
     """Maximum episode length in seconds."""
 
-
-@dataclass(frozen=True)
-class IsaacGymPhysicsConfig:
-    """Rigid-shape material properties for the IsaacGym simulator.
-
-    Provides 1:1 mapping to IsaacGym RigidShapeProperties for physics simulation.
-    See PhysicsConfig for common physics parameter descriptions.
-    """
-
-    friction: float = 1.0
-    """Static friction coefficient. Defaults to 1.0."""
-
-    rolling_friction: float = 0.0
-    """Rolling resistance coefficient. Defaults to 0.0."""
-
-    torsion_friction: float = 0.0
-    """Torsion resistance coefficient. Defaults to 0.0."""
-
-    restitution: float = 0.0
-    """Bounce coefficient. Defaults to 0.0."""
-
-    compliance: float = 0.0
-    """Shape compliance. Defaults to 0.0."""
 
 
 @dataclass(frozen=True)
@@ -397,6 +327,68 @@ class SceneConfig:
 
     env_spacing: float = 20.0
     """Distance between parallel environments in the grid layout."""
+
+    ego_pointcloud: EgoPointCloudConfig = field(default_factory=lambda: EgoPointCloudConfig())
+    """Optional robot-mounted ego point-cloud sensor configuration."""
+
+
+@dataclass(frozen=True)
+class EgoPointCloudConfig:
+    """Configuration for a robot-mounted ego point-cloud sensor."""
+
+    enabled: bool = False
+    """Whether to enable the ego point-cloud sensor."""
+
+    attachment_body_names: list[str] = field(
+        default_factory=lambda: [
+            "head_link",
+            "head",
+            "Head",
+            "head_yaw_link",
+            "head_pitch_link",
+            "torso_link",
+            "torso",
+            "Trunk",
+            "pelvis",
+        ]
+    )
+    """Body names to try in order when mounting the sensor."""
+
+    offset_pos: list[float] = field(default_factory=lambda: [0.12, 0.0, 0.18])
+    """Sensor offset [x, y, z] in the attachment body frame."""
+
+    offset_quat_wxyz: list[float] = field(default_factory=lambda: [1.0, 0.0, 0.0, 0.0])
+    """Sensor orientation offset quaternion in [w, x, y, z] format."""
+
+    attach_yaw_only: bool = False
+    """Whether to ignore roll/pitch of the attachment body when casting rays."""
+
+    horizontal_fov_deg: float = 120.0
+    """Horizontal field of view in degrees."""
+
+    vertical_fov_deg: float = 90.0
+    """Vertical field of view in degrees."""
+
+    horizontal_resolution_deg: float = 4.0
+    """Horizontal angular resolution in degrees."""
+
+    vertical_resolution_deg: float = 6.0
+    """Vertical angular resolution in degrees."""
+
+    max_distance: float = 8.0
+    """Maximum ray-cast distance in meters."""
+
+    include_terrain: bool = True
+    """Whether to include terrain/ground geometry in the point cloud."""
+
+    include_scene_files: bool = True
+    """Whether to include loaded scene-file geometry in the point cloud."""
+
+    include_rigid_objects: bool = True
+    """Whether to include per-environment rigid objects in the point cloud."""
+
+    debug_vis: bool = False
+    """Whether to show IsaacLab debug visualization for the sensor."""
 
 
 @dataclass(frozen=True)

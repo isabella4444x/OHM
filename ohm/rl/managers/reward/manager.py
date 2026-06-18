@@ -132,7 +132,7 @@ class RewardManager:
 
         Notes
         -----
-        Curriculum scaling is handled by directly modifying term weights via
+        Adaptive scaling is handled by directly modifying term weights via
         :meth:`set_term_cfg`, rather than through extra scaling parameters.
 
         Parameters

@@ -6,23 +6,23 @@ from typing import TYPE_CHECKING
 
 from loguru import logger
 
-from ohm.rl.config_types.experiment import TrainingConfig
-from ohm.rl.config_types.full_sim import FullSimConfig
-from ohm.rl.config_types.robot import RobotConfig
-from ohm.rl.config_types.simulator import SimulatorInitConfig
-from ohm.rl.managers.terrain import TerrainManager
-from ohm.rl.simulator.shared.object_registry import ObjectRegistry
-from ohm.rl.simulator.shared.scene_types import SceneInterface
-from ohm.rl.simulator.types import ActorIndices, ActorNames, ActorStates, EnvIds
-from ohm.rl.utils.experiment_paths import get_video_dir
-from ohm.rl.utils.safe_torch_import import torch
-from ohm.rl.utils.simulator_config import SimulatorType, get_simulator_type
+from holosoma.config_types.experiment import TrainingConfig
+from holosoma.config_types.full_sim import FullSimConfig
+from holosoma.config_types.robot import RobotConfig
+from holosoma.config_types.simulator import SimulatorInitConfig
+from holosoma.managers.terrain import TerrainManager
+from holosoma.simulator.shared.object_registry import ObjectRegistry
+from holosoma.simulator.shared.scene_types import SceneInterface
+from holosoma.simulator.types import ActorIndices, ActorNames, ActorStates, EnvIds
+from holosoma.utils.experiment_paths import get_video_dir
+from holosoma.utils.safe_torch_import import torch
+from holosoma.utils.simulator_config import SimulatorType, get_simulator_type
 
 if TYPE_CHECKING:
-    from ohm.rl.simulator.shared.camera_controller import CameraController
-    from ohm.rl.simulator.shared.simulator_bridge import SimulatorBridge
-    from ohm.rl.simulator.shared.video_recorder import VideoRecorderInterface
-    from ohm.rl.simulator.shared.virtual_gantry import VirtualGantry
+    from holosoma.simulator.shared.camera_controller import CameraController
+    from holosoma.simulator.shared.simulator_bridge import SimulatorBridge
+    from holosoma.simulator.shared.video_recorder import VideoRecorderInterface
+    from holosoma.simulator.shared.virtual_gantry import VirtualGantry
 
 
 class BaseSimulator:
@@ -445,7 +445,7 @@ class BaseSimulator:
 
         try:
             # Conditional import to avoid circular dependencies
-            from ohm.rl.simulator.shared.camera_controller import CameraController
+            from holosoma.simulator.shared.camera_controller import CameraController
 
             self.camera_controller = CameraController(
                 config=self.simulator_config.viewer.camera,
@@ -476,7 +476,7 @@ class BaseSimulator:
 
         try:
             # Conditional import to avoid SDK dependencies
-            from ohm.rl.simulator.shared.simulator_bridge import SimulatorBridge
+            from holosoma.simulator.shared.simulator_bridge import SimulatorBridge
 
             self.bridge = SimulatorBridge(self, self.simulator_config.bridge)
             logger.info("Bridge system initialized successfully")
@@ -1083,8 +1083,8 @@ class BaseSimulator:
         Examples
         --------
         See simulator-specific implementations for correct tensor format examples:
-        - IsaacSim: `ohm.rl.simulator.isaacsim.IsaacSim.set_dof_state_tensor_robots`
-        - IsaacGym: `ohm.rl.simulator.isaacgym.IsaacGym.set_dof_state_tensor_robots`
+        - IsaacSim: `holosoma.simulator.isaacsim.IsaacSim.set_dof_state_tensor_robots`
+        - IsaacGym: `holosoma.simulator.isaacgym.IsaacGym.set_dof_state_tensor_robots`
 
         Notes
         -----

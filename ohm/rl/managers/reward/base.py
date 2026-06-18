@@ -15,7 +15,7 @@ class RewardTermBase(ABC):
     """Base class for stateful reward terms.
 
     This class provides the interface for reward terms that need to maintain
-    internal state (e.g., tracking metrics over time, curriculum values).
+    internal state (e.g., tracking metrics over time, adaptive scaling values).
     For simple stateless rewards, use plain functions instead.
 
     The reward term is responsible for computing a raw reward value (before

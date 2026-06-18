@@ -1,4 +1,4 @@
-"""Base video recording interface for ohm.rl simulators with threading support.
+"""Base video recording interface for ohm simulators with threading support.
 
 This module provides the abstract base class for video recording functionality
 that can be implemented by different simulators (IsaacGym, MuJoCo, IsaacSim).
@@ -20,12 +20,12 @@ import numpy as np
 import numpy.typing as npt
 from loguru import logger
 
-from ohm.rl.simulator.shared.camera_controller import CameraController, CameraParameters
-from ohm.rl.utils.video_utils import create_video, format_command_labels, overlay_text_on_image
+from ohm.simulator.shared.camera_controller import CameraController, CameraParameters
+from ohm.utils.video_utils import create_video, format_command_labels, overlay_text_on_image
 
 if TYPE_CHECKING:
-    from ohm.rl.config_types.video import VideoConfig
-    from ohm.rl.simulator.base_simulator.base_simulator import BaseSimulator
+    from ohm.config_types.video import VideoConfig
+    from ohm.simulator.base_simulator.base_simulator import BaseSimulator
 
 
 class VideoRecorderInterface(ABC):
@@ -556,7 +556,7 @@ class VideoRecorderInterface(ABC):
         logger.warning("Waiting: episode_complete_event")
         if not self.episode_complete_event.wait(timeout=30.0):
             # ideally we make this async with a buffer and not wait at all, just keeping it the same as
-            # ohm.rl for now...
+            # ohm for now...
             logger.warning("Recording thread did not complete writing within timeout, likely incomplete video!")
 
         # Reset event for next episode

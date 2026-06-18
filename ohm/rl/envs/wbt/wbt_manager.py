@@ -46,8 +46,6 @@ class WholeBodyTrackingManager(BaseTask):
         self.need_to_refresh_envs[env_ids] = True
         self.episode_length_buf[env_ids] = 0
         self.reset_buf[env_ids] = 1
-        # pending_episode_update_mask is only used in curriculum_term::AverageEpisodeLengthTracker.
-        self._pending_episode_update_mask[env_ids] = True
 
     def _get_envs_to_refresh(self):
         return self.need_to_refresh_envs.nonzero(as_tuple=False).flatten()
@@ -60,19 +58,12 @@ class WholeBodyTrackingManager(BaseTask):
         self.simulator.refresh_sim_tensors()
         self._pre_compute_observations_callback()
 
-    def _get_average_episode_tracker(self):
-        tracker = self.curriculum_manager.get_term("average_episode_tracker")
-        if tracker is None:
-            raise RuntimeError("AverageEpisodeLengthTracker is not registered with the curriculum manager.")
-        return tracker
-
     # -------------------------------- terms same with locomotion_manager.py [end]--------------------------------
 
     def _update_log_dict(self):
         # _update_log_dict happens before reset_envs_idx
         # -------------------------------- terms same with locomotion_manager.py [start]--------------------------------
-        avg = self._get_average_episode_tracker().get_average()
-        self.log_dict["average_episode_length"] = avg.detach().cpu()
+        self.log_dict["average_episode_length"] = self.episode_length_buf.float().mean().detach().cpu()
         # -------------------------------- terms same with locomotion_manager.py [end]--------------------------------
         # Add tracking metrics to log_dict
         motion_command = self.command_manager.get_state("motion_command")

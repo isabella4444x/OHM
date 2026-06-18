@@ -106,14 +106,14 @@ def parse_observation(
     obs_scales: dict[str, float],
     noise_scales: dict[str, float],
     noise_levels: dict[str, float],
-    current_noise_curriculum_value: Any = 1.0,
+    current_noise_scale_value: Any = 1.0,
 ) -> None:
     """Parse observations for the legged_robot_base class"""
     noise_level = noise_levels[obs_key]
-    # print(f"current_noise_curriculum_value: {current_noise_curriculum_value}")
+    # print(f"current_noise_scale_value: {current_noise_scale_value}")
     # print(f"noise_level: {noise_level}")
     for key in key_list:
-        obs_noise = noise_scales[key] * current_noise_curriculum_value * noise_level
+        obs_noise = noise_scales[key] * current_noise_scale_value * noise_level
         actor_obs = getattr(cls, f"_get_obs_{key}")().clone()
         obs_scale = obs_scales[key]
         # use rand_like (uniform 0-1) instead of randn_like (N~[0,1])

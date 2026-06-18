@@ -1,4 +1,4 @@
-"""Simulator package for ohm.rl.
+"""Simulator package for ohm.
 
 This module exports shared utilities for all simulator backends.
 """

@@ -11,11 +11,15 @@ Planned components:
 - behavior cloning and policy distillation objectives
 - cross-trajectory generalization evaluation
 
-Current offline data contract:
+The raw collection format intentionally has no fixed student data contract.
+Student observation and condition fields must be selected during processing,
+after comparing deployable observations and approaches such as Human2Humanoid.
 
-- student observation: deployable robot proprioception
-- condition: WBT reference-motion features, sampled as a future window
-- action: RL expert joint-position action
+The current `DistillDataset` and `HumanoidDistillPolicy` are replaceable
+baselines for validating an explicitly processed contract:
 
-Expert rollout collection will connect directly to the real WBT environment
-and its observation manager.
+- `DistillDataset` samples selected condition channels at configurable offsets.
+- `HumanoidDistillPolicy` uses a small pooled motion-condition encoder.
+- training performs offline behavior cloning against the collected expert action.
+
+They do not define the final OHM student observation, condition, or encoder.

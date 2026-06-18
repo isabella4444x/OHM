@@ -1,4 +1,4 @@
-"""Training loop for the baseline OHM student policy."""
+"""Training loop for the replaceable offline behavior-cloning baseline."""
 
 from __future__ import annotations
 

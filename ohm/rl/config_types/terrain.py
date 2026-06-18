@@ -62,7 +62,7 @@ class SpawnCfg:
     """Configuration for robot spawning behavior."""
 
     randomize_tiles: bool = True
-    """Randomize terrain tile selection for curriculum learning.
+    """Randomize terrain tile selection during training.
     When True, robots spawn at random tiles across the terrain grid.
     When False, all robots spawn at tile (0,0) for deterministic evaluation."""
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import mujoco
 import numpy as np
@@ -9,7 +9,9 @@ from ohm.rl.utils.adapters.draw_utils import convert_to_numpy
 from ohm.rl.utils.safe_torch_import import torch
 
 if TYPE_CHECKING:
-    from ohm.rl.simulator.mujoco.mujoco import MuJoCo
+    MuJoCo = Any
+else:
+    MuJoCo = Any
 
 
 def clear_lines(simulator: MuJoCo) -> None:

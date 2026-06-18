@@ -7,7 +7,9 @@ from ohm.distill.train import train_student
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train the baseline OHM student policy")
+    parser = argparse.ArgumentParser(
+        description="Train the replaceable baseline on an explicitly processed data contract"
+    )
     parser.add_argument("data")
     parser.add_argument("--output", default="checkpoints/student.pt")
     parser.add_argument("--horizon", type=int, default=16)

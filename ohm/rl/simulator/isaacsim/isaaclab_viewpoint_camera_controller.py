@@ -203,7 +203,7 @@ class ViewportCameraController:
             return
 
         # Get the camera's transform
-        from ohm.rl.simulator.isaacsim.prim_utils import get_current_stage
+        from ohm.simulator.isaacsim.prim_utils import get_current_stage
 
         stage = get_current_stage()
         camera_prim = stage.GetPrimAtPath(camera_path)

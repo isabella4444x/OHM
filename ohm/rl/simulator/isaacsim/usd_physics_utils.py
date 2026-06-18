@@ -341,7 +341,7 @@ def apply_physics_config_to_usd(
     Returns:
         bool: True if successful, False if failed
     """
-    from ohm.rl.config_types.simulator import PhysicsConfig
+    from ohm.config_types.simulator import PhysicsConfig
 
     if physics_config is None:
         raise RuntimeError(f"Expected PhysicsConfig, got None")

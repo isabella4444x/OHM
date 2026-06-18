@@ -20,6 +20,7 @@ wandb/
 
 # Local datasets
 data/*
+dataset/*
 !data/README.md
 !data/raw/
 data/raw/*
@@ -41,3 +42,5 @@ data/retarget_data/wbt/*
 !data/retarget_data/wbt/README.md
 
 third_party/*
+tmp/*
+third_party/*/.git/

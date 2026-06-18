@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
-from ohm.rl.utils.safe_torch_import import torch
+from ohm.utils.safe_torch_import import torch
 
 
 @runtime_checkable

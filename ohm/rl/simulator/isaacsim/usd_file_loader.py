@@ -13,8 +13,8 @@ from pxr import Usd
 from isaaclab.assets import RigidObject, RigidObjectCfg
 import isaaclab.sim as sim_utils
 
-from ohm.rl.config_types.simulator import SceneConfig, SceneFileConfig, RigidObjectConfig
-from ohm.rl.simulator.isaacsim.prim_utils import (
+from ohm.config_types.simulator import SceneConfig, SceneFileConfig, RigidObjectConfig
+from ohm.simulator.isaacsim.prim_utils import (
     UsdSceneLoaderCfg,
     create_usd_scene_loader,
     apply_rigid_body_properties_to_prim,
@@ -64,7 +64,7 @@ class USDFileLoader:
 
         Parameters
         ----------
-        scene_files : list[ohm.rl.config_types.simulator.SceneFileConfig]
+        scene_files : list[ohm.config_types.simulator.SceneFileConfig]
             List of scene file configurations containing paths, transforms, and filtering rules.
         asset_root : str
             Root directory path for resolving relative asset paths.
@@ -125,7 +125,7 @@ class USDFileLoader:
 
         Parameters
         ----------
-        rigid_objects : list[ohm.rl.config_types.simulator.RigidObjectConfig]
+        rigid_objects : list[ohm.config_types.simulator.RigidObjectConfig]
             List of rigid object configurations containing USD paths, poses, and physics properties.
         asset_root : str
             Root directory path for resolving relative asset paths.
@@ -170,7 +170,7 @@ class USDFileLoader:
         ----------
         usd_path : str
             Path to the USD file to scan for prims.
-        source : ohm.rl.config_types.simulator.SceneFileConfig
+        source : ohm.config_types.simulator.SceneFileConfig
             Scene file configuration containing include_patterns and exclude_patterns.
 
         Returns
@@ -217,7 +217,7 @@ class USDFileLoader:
             List of discovered prim paths from USD file that passed filtering.
         usd_path : str
             Path to the USD file containing the prims.
-        scene_file : ohm.rl.config_types.simulator.SceneFileConfig
+        scene_file : ohm.config_types.simulator.SceneFileConfig
             Scene file configuration with object_configs patterns.
 
         Returns
@@ -254,7 +254,7 @@ class USDFileLoader:
             # Apply some physics properties directly to USD file before spawning (TODO: why)
             temp_stage = Usd.Stage.Open(usd_path)
             if temp_stage and physics_config:
-                from ohm.rl.simulator.isaacsim.usd_physics_utils import apply_physics_config_to_usd
+                from ohm.simulator.isaacsim.usd_physics_utils import apply_physics_config_to_usd
 
                 success = apply_physics_config_to_usd(temp_stage, prim_path, physics_config)
                 if success:
@@ -263,7 +263,7 @@ class USDFileLoader:
                     raise RuntimeError(f"Failed to apply physics config to USD prim: {prim_path}")
 
             # Create RigidObjectCfg with basic properties (physics already applied to USD)
-            from ohm.rl.simulator.isaacsim.spawners.from_files_cfg import CustomUsdFileCfg
+            from ohm.simulator.isaacsim.spawners.from_files_cfg import CustomUsdFileCfg
 
             prim_configs[stripped_name] = RigidObjectCfg(
                 prim_path=target_prim_path,
@@ -349,7 +349,7 @@ class USDFileLoader:
             Specific prim path within USD file for scene objects, None for individual objects.
         target_prim_path : str
             Target prim path in the simulation scene.
-        physics_config : ohm.rl.config_types.simulator.PhysicsConfig
+        physics_config : ohm.config_types.simulator.PhysicsConfig
             Physics configuration to apply.
         init_state : isaaclab.assets.RigidObjectCfg.InitialStateCfg, optional
             Initial state configuration for the object.
@@ -359,8 +359,8 @@ class USDFileLoader:
         isaaclab.assets.RigidObjectCfg
             Configured RigidObjectCfg instance with physics properties.
         """
-        from ohm.rl.simulator.isaacsim.spawners.from_files_cfg import CustomUsdFileCfg
-        from ohm.rl.config_types.simulator import PhysicsConfig
+        from ohm.simulator.isaacsim.spawners.from_files_cfg import CustomUsdFileCfg
+        from ohm.config_types.simulator import PhysicsConfig
 
         # Ensure we have a physics config
         physics_cfg = physics_config or PhysicsConfig()
@@ -392,7 +392,7 @@ class USDFileLoader:
 
         Parameters
         ----------
-        physics_config : ohm.rl.config_types.simulator.PhysicsConfig
+        physics_config : ohm.config_types.simulator.PhysicsConfig
             Physics configuration to convert.
 
         Returns
@@ -400,7 +400,7 @@ class USDFileLoader:
         tuple[isaaclab.sim.RigidBodyPropertiesCfg, isaaclab.sim.MassPropertiesCfg, isaaclab.sim.CollisionPropertiesCfg]
             Tuple containing (rigid_props, mass_props, collision_props).
         """
-        from ohm.rl.simulator.isaacsim.converters import physics_to_rigid_body_props, physics_to_mass_props
+        from ohm.simulator.isaacsim.converters import physics_to_rigid_body_props, physics_to_mass_props
         import isaaclab.sim as sim_utils
 
         rigid_props = physics_to_rigid_body_props(physics_config)
@@ -418,7 +418,7 @@ class USDFileLoader:
             Path to the USD file to modify.
         prim_path : str
             Prim path within the USD file to apply materials to.
-        physics_config : ohm.rl.config_types.simulator.PhysicsConfig
+        physics_config : ohm.config_types.simulator.PhysicsConfig
             Physics configuration containing material properties.
 
         Raises
@@ -428,7 +428,7 @@ class USDFileLoader:
         """
         temp_stage = Usd.Stage.Open(usd_path)
         if temp_stage:
-            from ohm.rl.simulator.isaacsim.usd_physics_utils import apply_physics_config_to_usd
+            from ohm.simulator.isaacsim.usd_physics_utils import apply_physics_config_to_usd
 
             # For individual objects, skip hierarchy conflict check since they're standalone USD files
             success = apply_physics_config_to_usd(
@@ -459,12 +459,12 @@ class USDFileLoader:
         tuple
             Tuple containing (rigid_props, mass_props, collision_props, physics_config).
         """
-        from ohm.rl.simulator.isaacsim.converters import (
+        from ohm.simulator.isaacsim.converters import (
             physics_to_rigid_body_props,
             physics_to_mass_props,
             physics_to_rigid_body_material,
         )
-        from ohm.rl.config_types.simulator import PhysicsConfig
+        from ohm.config_types.simulator import PhysicsConfig
 
         physics_config = pattern_config.physics or PhysicsConfig()
 
@@ -489,8 +489,8 @@ class USDFileLoader:
         sim_utils.RigidBodyPropertiesCfg
             Resolved rigid body properties configuration.
         """
-        from ohm.rl.simulator.isaacsim.converters import physics_to_rigid_body_props
-        from ohm.rl.config_types.simulator import PhysicsConfig
+        from ohm.simulator.isaacsim.converters import physics_to_rigid_body_props
+        from ohm.config_types.simulator import PhysicsConfig
 
         physics_config = object_config.physics or PhysicsConfig()
         return physics_to_rigid_body_props(physics_config)
@@ -598,7 +598,7 @@ class USDFileLoader:
         scene_collection, scene_collection_cfg = create_usd_scene_loader(scene_loader_cfg)
         if scene_collection is not None:
             # Debug: Print prim tree before adding to scene to help diagnose any issues
-            from ohm.rl.simulator.isaacsim.prim_utils import print_prim_tree
+            from ohm.simulator.isaacsim.prim_utils import print_prim_tree
 
             # print_prim_tree("/World/envs/env_0/", max_depth=4)
             logger.info(f"Successfully loaded {len(scene_collection.cfg.rigid_objects)} objects from USD scene")
@@ -738,7 +738,7 @@ class USDFileLoader:
             Path to USD file (relative or absolute).
         pose : list[float]
             Object pose [x, y, z, qx, qy, qz, qw].
-        physics_config : ohm.rl.config_types.simulator.PhysicsConfig or None
+        physics_config : ohm.config_types.simulator.PhysicsConfig or None
             Physics configuration object.
         assets_root : str, optional
             Assets root path for resolving relative paths.
@@ -765,12 +765,12 @@ class USDFileLoader:
         logger.debug(f"🔗 USDFileLoader: Resolved USD path for '{object_name}': '{resolved_usd_path}'")
 
         # Create all physics properties using new converters
-        from ohm.rl.simulator.isaacsim.converters import (
+        from ohm.simulator.isaacsim.converters import (
             physics_to_rigid_body_props,
             physics_to_mass_props,
             physics_to_rigid_body_material,
         )
-        from ohm.rl.config_types.simulator import PhysicsConfig
+        from ohm.config_types.simulator import PhysicsConfig
 
         physics_cfg = physics_config or PhysicsConfig()
 

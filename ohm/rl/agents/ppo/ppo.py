@@ -233,10 +233,6 @@ class PPO(BaseAlgo):
         logger.info("Setting up Storage")
         self._setup_storage()
 
-        # Log curriculum synchronization status for multi-GPU training
-        if self.is_multi_gpu:
-            if self.has_curricula_enabled():
-                logger.info(f"Multi-GPU curriculum synchronization enabled across {self.gpu_world_size} GPUs")
 
     def _setup_models_and_optimizer(self):
         self.actor = setup_ppo_actor_module(
@@ -362,10 +358,6 @@ class PPO(BaseAlgo):
             self.current_learning_iteration + self.config.num_learning_iterations,
         ):
             self.current_learning_iteration = it
-
-            # Synchronize curriculum metrics across GPUs before rollout
-            if self.is_multi_gpu:
-                self._synchronize_curriculum_metrics()
 
             with self.logging_helper.record_collection_time():
                 obs_dict = self._rollout_step(obs_dict)
@@ -867,6 +859,8 @@ class PPO(BaseAlgo):
             actor_state = self._pre_eval_env_step(actor_state)
             actor_state = self.env_step(actor_state)
             actor_state = self._post_eval_env_step(actor_state)
+            if actor_state.get("stop", False):
+                break
 
         self._post_evaluate_policy()
 

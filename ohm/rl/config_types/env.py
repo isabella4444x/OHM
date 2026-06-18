@@ -4,7 +4,6 @@ from pydantic.dataclasses import dataclass
 
 from ohm.rl.config_types.action import ActionManagerCfg
 from ohm.rl.config_types.command import CommandManagerCfg
-from ohm.rl.config_types.curriculum import CurriculumManagerCfg
 from ohm.rl.config_types.experiment import ExperimentConfig, TrainingConfig
 from ohm.rl.config_types.logger import LoggerConfig
 from ohm.rl.config_types.observation import ObservationManagerCfg
@@ -30,7 +29,6 @@ class EnvConfig:
     termination: TerminationManagerCfg | None
     randomization: RandomizationManagerCfg | None
     command: CommandManagerCfg | None
-    curriculum: CurriculumManagerCfg | None
     robot: RobotConfig
     training: TrainingConfig
     logger: LoggerConfig
@@ -60,7 +58,6 @@ def get_tyro_env_config(tyro_config: ExperimentConfig) -> EnvConfig:
         termination=tyro_config.termination,
         randomization=tyro_config.randomization,
         command=tyro_config.command,
-        curriculum=tyro_config.curriculum,
         robot=tyro_config.robot,
         logger=tyro_config.logger,
     )
