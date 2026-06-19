@@ -19,8 +19,12 @@ runs/
 wandb/
 
 # Local datasets
+assets/*
+assets/
+data/
 data/*
-dataset/*
+datasets/
+datasets/*
 !data/README.md
 !data/raw/
 data/raw/*
@@ -40,6 +44,7 @@ data/retarget_data/*
 !data/retarget_data/wbt/
 data/retarget_data/wbt/*
 !data/retarget_data/wbt/README.md
+
 
 third_party/*
 tmp/*
