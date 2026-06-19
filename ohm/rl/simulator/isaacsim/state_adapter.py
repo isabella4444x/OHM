@@ -122,9 +122,9 @@ class IsaacSimStateAdapter:
             # Individual rigid objects - convert to wxyz and apply env origins
             rigid_object = self._scene.rigid_objects[obj_name]
             converted_states = fullstate_xyzw_to_wxyz(states)
-            # For now, do NOT apply env origins as WBT does this itself. We need to update WBT first
-            # before uncommenting this.
-            # converted_states[:, 0:3] += self._scene.env_origins[env_ids]  # Apply environment origins
+            # WBT passes object states in world coordinates, including env origins.
+            # Do not add env_origins again here.
+            # converted_states[:, 0:3] += self._scene.env_origins[env_ids]
             rigid_object.write_root_pose_to_sim(converted_states[:, :7], env_ids)
             rigid_object.write_root_velocity_to_sim(converted_states[:, 7:], env_ids)
 

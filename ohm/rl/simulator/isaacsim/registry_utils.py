@@ -151,7 +151,7 @@ def register_scene_objects(sim):
         object_world_poses = torch.zeros(sim.num_envs, 7, device=sim.sim_device, dtype=torch.float32)
         for env_id in range(sim.num_envs):
             object_world_poses[env_id] = base_pose.clone()
-            # object_world_poses[env_id, :3] += sim.scene.env_origins[env_id]  # Add env_origin to position
+            object_world_poses[env_id, :3] += sim.scene.env_origins[env_id]  # Add env_origin to position
 
         # Register with tensor-based interface (same as IsaacGym)
         sim.object_registry.register_object(
@@ -209,7 +209,7 @@ def register_individual_objects(sim):
         object_world_poses = torch.zeros(sim.num_envs, 7, device=sim.sim_device, dtype=torch.float32)
         for env_id in range(sim.num_envs):
             object_world_poses[env_id] = base_pose.clone()
-            # object_world_poses[env_id, :3] += sim.scene.env_origins[env_id]  # Add env_origin to position
+            object_world_poses[env_id, :3] += sim.scene.env_origins[env_id]  # Add env_origin to position
 
         # Register with tensor-based interface (same as IsaacGym)
         sim.object_registry.register_object(
