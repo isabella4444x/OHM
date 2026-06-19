@@ -145,17 +145,8 @@ def create_video(video_frames, fps, save_dir, output_format="mp4", wandb_logging
     timestamp = int(time.time())
     episode_str = f"episode_{episode_id}_" if episode_id is not None else ""
 
-    if wandb_logging and _is_wandb_available():
-        # Wandb path: use temp files, upload, then cleanup
-        temp_id = str(uuid.uuid4())[:8]
-        temp_raw = save_dir / f"temp_raw_{timestamp}_{temp_id}.mp4"
-        final_video = save_dir / f"temp_{output_format}_{timestamp}_{temp_id}.mp4"
-        cleanup_files = True
-    else:
-        # Local path: create permanent files
-        final_video = save_dir / f"{episode_str}{timestamp}.mp4"
-        temp_raw = save_dir / f"{episode_str}temp_raw_{timestamp}.mp4"
-        cleanup_files = False
+    final_video = save_dir / f"{episode_str}{timestamp}.mp4"
+    temp_raw = save_dir / f"{episode_str}temp_raw_{timestamp}.mp4"
 
     temp_files_to_cleanup = []
 
@@ -210,11 +201,6 @@ def create_video(video_frames, fps, save_dir, output_format="mp4", wandb_logging
         if wandb_logging and _is_wandb_available():
             wandb.log({"Training rollout": wandb.Video(str(final_video), format="mp4")})
 
-        # Step 4: Cleanup temp files if needed
-        if cleanup_files:
-            if final_video.exists():
-                final_video.unlink()
-            return None
         return final_video
 
     except Exception as e:

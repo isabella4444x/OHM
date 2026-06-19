@@ -318,7 +318,7 @@ class VideoRecorderInterface(ABC):
         if not self.config.enabled:
             return False
 
-        return total_episodes % self.config.interval == 0
+        return (total_episodes - 1) % self.config.interval == 0
 
     def on_episode_start(self, env_id: int) -> None:
         """Handle episode start event.

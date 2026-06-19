@@ -668,16 +668,40 @@ class IsaacSim(BaseSimulator):
 
     def create_envs(self, num_envs, env_origins, base_init_state):
         self.num_envs = num_envs
-        self.env_origins = env_origins
         self.base_init_state = base_init_state
         if self.scene.env_origins.shape != env_origins.shape:
             raise ValueError(
                 f"Terrain env origins shape {env_origins.shape} does not match "
                 f"IsaacSim scene env origins shape {self.scene.env_origins.shape}."
             )
-        self.scene.env_origins[:] = env_origins.to(
-            device=self.scene.env_origins.device, dtype=self.scene.env_origins.dtype
-        )
+        terrain_state = self.terrain_manager.get_state("locomotion_terrain")
+        mesh_type = getattr(terrain_state, "mesh_type", None)
+        if mesh_type in {"plane", "fake", "none", None}:
+            # For flat/no terrain, IsaacLab already cloned env prims with env_spacing.
+            # Replacing those origins with terrain tile samples makes many envs share
+            # the same world origin once num_envs exceeds the terrain tile count.
+            target_env_origins = self.scene.env_origins.clone()
+            logger.info(
+                "Using IsaacLab env_spacing origins for flat terrain "
+                f"(env_spacing={self.scene.cfg.env_spacing}, num_envs={num_envs})."
+            )
+        else:
+            target_env_origins = env_origins.to(
+                device=self.scene.env_origins.device, dtype=self.scene.env_origins.dtype
+            )
+            xy_span = target_env_origins[:, :2].amax(dim=0) - target_env_origins[:, :2].amin(dim=0)
+            if num_envs > 1 and torch.all(xy_span < 1.0e-6):
+                logger.warning(
+                    "Terrain env origins collapsed in XY for multiple envs; using IsaacLab env_spacing grid."
+                )
+                target_env_origins = self.scene.env_origins.clone()
+                target_env_origins[:, 2] += env_origins[:, 2].to(
+                    device=target_env_origins.device, dtype=target_env_origins.dtype
+                )
+        self.scene.env_origins[:] = target_env_origins
+        self.env_origins = self.scene.env_origins
+        unique_xy = torch.unique(self.scene.env_origins[:, :2], dim=0).shape[0]
+        logger.info(f"Environment origin XY unique count: {unique_xy}/{num_envs}")
 
         return self.scene, self._robot
 
