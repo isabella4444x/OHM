@@ -13,7 +13,8 @@ from loguru import logger
 
 from ohm.rl.utils.module_utils import get_assets_root
 from ohm.rl.utils.path import resolve_data_file_path
-from ohm.rl.sensors.grouped_ray_caster_camera import GroupedRayCasterCamera, GroupedRayCasterCameraCfg
+from ohm.rl.sensors.noisy_camera import NoisyGroupedRayCasterCamera, NoisyGroupedRayCasterCameraCfg
+from ohm.rl.utils.noise import DepthArtifactNoiseCfg, DepthNormalizationCfg, RangeBasedGaussianNoiseCfg
 from ohm.rl.simulator.isaacsim.isaacsim import IsaacSim as BaseIsaacSim
 
 
@@ -48,7 +49,7 @@ class IsaacSim(BaseIsaacSim):
             return
         self._init_ego_raycaster_camera_gpu(mesh_entries)
 
-    def _init_ego_raycaster_camera_gpu(self, mesh_entries: list[tuple[Path, int | None]]) -> None:
+    def _init_ego_raycaster_camera_gpu(self, mesh_entries: list[tuple[str, int | None, int]]) -> None:
         cfg = self.simulator_config.scene.ego_pointcloud
         body_name, fixed_link_pos, fixed_link_quat = self._resolve_pointcloud_attachment(cfg.attachment_body_names)
         cfg_offset_pos = torch.tensor(cfg.offset_pos, device=self.device, dtype=torch.float32)
@@ -59,17 +60,47 @@ class IsaacSim(BaseIsaacSim):
         self._ego_pointcloud_offset_quat = math_utils.quat_mul(fixed_link_quat.unsqueeze(0), cfg_offset_quat.unsqueeze(0))[0]
 
         mesh_prim_paths = []
+        mesh_semantic_labels = {}
         seen_mesh_directives: set[str] = set()
-        for path, depth in mesh_entries:
-            directive = f'@obj:{path.resolve()}'
+        for source, depth, semantic_label in mesh_entries:
+            directive = source if source.startswith(('@plane:', '/World/')) else f'@obj:{Path(source).resolve()}'
             if directive in seen_mesh_directives:
                 continue
             seen_mesh_directives.add(directive)
             mesh_prim_paths.append((directive, depth))
-        camera_cfg = GroupedRayCasterCameraCfg(
+            mesh_semantic_labels[directive] = semantic_label
+            if directive.startswith('@obj:'):
+                source_mesh = trimesh.load(directive.removeprefix('@obj:'), force='mesh', process=False)
+                logger.info(
+                    'Raycaster object semantic={} uses complete mesh: vertices={}, faces={}, bounds={}, watertight={}',
+                    semantic_label,
+                    len(source_mesh.vertices),
+                    len(source_mesh.faces),
+                    source_mesh.bounds.tolist(),
+                    source_mesh.is_watertight,
+                )
+        noise_pipeline = {
+            'normalize': DepthNormalizationCfg(
+                depth_range=(0.0, float(cfg.max_distance)),
+                normalize=False,
+            ),
+        }
+        if cfg.camera_depth_noise_enabled and cfg.camera_depth_noise_std_m > 0.0:
+            noise_pipeline['range_gaussian'] = RangeBasedGaussianNoiseCfg(
+                min_value=0.0,
+                max_value=float(cfg.max_distance),
+                noise_std=float(cfg.camera_depth_noise_std_m),
+            )
+        if cfg.camera_depth_noise_enabled and cfg.camera_depth_dropout_probability > 0.0:
+            noise_pipeline['dropout_artifacts'] = DepthArtifactNoiseCfg(
+                artifacts_prob=float(cfg.camera_depth_dropout_probability),
+                noise_value=0.0,
+            )
+        camera_cfg = NoisyGroupedRayCasterCameraCfg(
             prim_path=f'/World/envs/env_.*/Robot/{body_name}',
             mesh_prim_paths=mesh_prim_paths,
-            offset=GroupedRayCasterCameraCfg.OffsetCfg(
+            mesh_semantic_labels=mesh_semantic_labels,
+            offset=NoisyGroupedRayCasterCameraCfg.OffsetCfg(
                 pos=tuple(float(v) for v in self._ego_pointcloud_offset_pos.detach().cpu().tolist()),
                 rot=tuple(float(v) for v in self._ego_pointcloud_offset_quat.detach().cpu().tolist()),
                 convention='world',
@@ -83,17 +114,18 @@ class IsaacSim(BaseIsaacSim):
                 width=int(cfg.camera_width),
             ),
             data_types=[cfg.camera_depth_annotator],
+            noise_pipeline=noise_pipeline,
             update_period=0,
             debug_vis=cfg.debug_vis,
             depth_clipping_behavior='none',
-            min_distance=0.0,
+            min_distance=float(cfg.min_distance),
             max_distance=float(cfg.max_distance),
         )
-        self._ego_camera = GroupedRayCasterCamera(camera_cfg)
+        self._ego_camera = NoisyGroupedRayCasterCamera(camera_cfg)
         self.scene.sensors['ego_camera'] = self._ego_camera
         self._ego_camera_uses_gpu_tensor = True
         logger.info(
-            'Created GPU tensor ego ray-caster camera on {} with {} mesh files at {}x{} ({})',
+            'Created noisy GPU tensor ego ray-caster camera on {} with {} mesh files at {}x{} ({})',
             body_name,
             len(mesh_prim_paths),
             cfg.camera_width,
@@ -249,14 +281,21 @@ class IsaacSim(BaseIsaacSim):
                 mesh_entries.append((mesh_path, 3))
         return mesh_entries
 
-    def _base_raycaster_mesh_paths(self) -> list[tuple[Path, int | None]]:
-        return []
-
-    def _build_raycaster_mesh_paths(self) -> list[tuple[Path, int | None]]:
+    def _terrain_raycaster_mesh_entries(self) -> list[tuple[str, int | None, int]]:
         cfg = self.simulator_config.scene.ego_pointcloud
-        mesh_entries = list(self._base_raycaster_mesh_paths())
+        if not cfg.include_terrain:
+            return []
+        terrain_state = self.terrain_manager.get_state('locomotion_terrain')
+        mesh_type = str(terrain_state.mesh_type).lower()
+        if mesh_type.endswith('plane'):
+            return [('@plane:ground', None, 1)]
+        return [('/World/ground/.*', 6, 1)]
+
+    def _build_raycaster_mesh_paths(self) -> list[tuple[str, int | None, int]]:
+        cfg = self.simulator_config.scene.ego_pointcloud
+        mesh_entries = list(self._terrain_raycaster_mesh_entries())
         if cfg.include_rigid_objects:
-            mesh_entries.extend(self._object_mesh_entries())
+            mesh_entries.extend((str(path), depth, 3) for path, depth in self._object_mesh_entries())
         return mesh_entries
 
     def _object_mesh_paths(self) -> list[Path]:
@@ -315,8 +354,8 @@ class IsaacSim(BaseIsaacSim):
             origins = getattr(self.scene, 'env_origins', None)
             if isinstance(origins, torch.Tensor):
                 camera_pos = camera_pos - origins
-            camera_quat = self._ego_camera.data.quat_w_ros
-            return torch.cat([camera_pos.clone(), camera_quat.clone()], dim=-1)
+            camera_quat_xyzw = self._ego_camera.data.quat_w_world[:, [1, 2, 3, 0]]
+            return torch.cat([camera_pos.clone(), camera_quat_xyzw.clone()], dim=-1)
         sensor_pos_w, sensor_quat_wxyz = self._get_ego_sensor_pose_w()
         if sensor_pos_w is None or sensor_quat_wxyz is None:
             return None
@@ -335,11 +374,18 @@ class IsaacSim(BaseIsaacSim):
         depth, _ = self._compute_ego_camera_depth_and_labels()
         return depth
 
+    def get_ego_camera_depth_noised(self):
+        if self._ego_camera is None:
+            return None
+        cfg = self.simulator_config.scene.ego_pointcloud
+        channel = f'{cfg.camera_depth_annotator}_noised'
+        depth = self._ego_camera.data.output.get(channel)
+        return depth.squeeze(-1).clone() if depth is not None else None
+
     def get_ego_camera_depth_and_segmentation_labels(self):
         if self._ego_camera is not None:
             depth = self.get_ego_camera_depth()
-            labels = torch.zeros_like(depth, dtype=torch.long)
-            labels[torch.isfinite(depth) & (depth > 0.0)] = 3
+            labels = self._ego_camera.semantic_labels.view_as(depth).clone()
             return depth, labels
         return self._compute_ego_camera_depth_and_labels()
 
@@ -425,9 +471,7 @@ class IsaacSim(BaseIsaacSim):
             depth = self.get_ego_camera_depth()
             if depth is None:
                 return None
-            labels = torch.zeros_like(depth, dtype=torch.long)
-            labels[torch.isfinite(depth) & (depth > 0.0)] = 3
-            return labels
+            return self._ego_camera.semantic_labels.view_as(depth).clone()
         _, labels = self._compute_ego_camera_depth_and_labels()
         if labels is None:
             return None

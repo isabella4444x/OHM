@@ -37,7 +37,7 @@ def load_intermimic_data(file_path):
 
 def calculate_scale_factor(task_name, robot_height):
     """Calculate scale factor based on human height."""
-    with open("data/raw/omomo/height_dict.pkl", "rb") as f:
+    with open("data/retargeting/demo_data/height_dict.pkl", "rb") as f:
         height_dict = pickle.load(f)
     sub_name = task_name.split("_")[0]
     human_height = height_dict[sub_name]
