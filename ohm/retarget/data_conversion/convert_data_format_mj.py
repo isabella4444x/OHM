@@ -74,7 +74,6 @@ def create_task_constants(
         namespace.OBJECT_URDF_FILE = namespace.ROBOT_URDF_FILE
         namespace.OBJECT_MESH_FILE = ""
         namespace.SCENE_XML_FILE = namespace.ROBOT_URDF_FILE.replace(".urdf", ".xml")
-
     return namespace
 
 def quat_conjugate(q):  # (...,4) [w,x,y,z]
@@ -410,17 +409,17 @@ def run_simulator(args_cli: DataConversionConfig):
 
     viewer = None
 
-    if mjv is not None and os.environ.get("DISPLAY") is not None:
-        viewer = mjv.launch_passive(robot, robot_data, show_left_ui=False, show_right_ui=False)
+    # if mjv is not None and os.environ.get("DISPLAY") is not None:
+    #     viewer = mjv.launch_passive(robot, robot_data, show_left_ui=False, show_right_ui=False)
 
-        viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_PERTFORCE] = 0
-        viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_CONTACTPOINT] = 0
-        viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_TRANSPARENT] = 0
-        viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_COM] = 0
+    #     viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_PERTFORCE] = 0
+    #     viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_CONTACTPOINT] = 0
+    #     viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_TRANSPARENT] = 0
+    #     viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_COM] = 0
 
-        viewer.cam.distance = 2.0
-        viewer.cam.elevation = -20.0
-        viewer.cam.azimuth = 45.0
+    #     viewer.cam.distance = 2.0
+    #     viewer.cam.elevation = -20.0
+    #     viewer.cam.azimuth = 45.0
 
     log: dict[str, Any]
     if has_dynamic_object:

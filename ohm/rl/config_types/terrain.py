@@ -199,6 +199,9 @@ class TerrainTermCfg:
     obj_file_path: str = ""
     """Path to OBJ file for custom terrain mesh."""
 
+    obj_auto_tile_grid: bool = True
+    """Size a loaded OBJ tile grid from num_envs instead of num_rows/num_cols."""
+
     scale_factor: float = 1.0
     """Use for performance to scale border_size, terrain_length, terrain_width, num_ros and num_cols."""
 

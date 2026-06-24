@@ -337,6 +337,15 @@ class EgoPointCloudConfig:
     camera_depth_annotator: str = "distance_to_image_plane"
     """Depth channel emitted by the ray-caster camera."""
 
+    camera_depth_noise_enabled: bool = False
+    """Also emit a noised depth image while keeping the raw metric depth."""
+
+    camera_depth_noise_std_m: float = 0.0
+    """Gaussian standard deviation in meters for the optional noised depth."""
+
+    camera_depth_dropout_probability: float = 0.0
+    """Independent valid-pixel dropout probability for the noised depth."""
+
     attachment_body_names: list[str] = field(
         default_factory=lambda: [
             "head_link",
@@ -372,6 +381,9 @@ class EgoPointCloudConfig:
 
     vertical_resolution_deg: float = 6.0
     """Vertical angular resolution in degrees."""
+
+    min_distance: float = 0.0
+    """Minimum valid ray-cast distance in meters."""
 
     max_distance: float = 8.0
     """Maximum ray-cast distance in meters."""

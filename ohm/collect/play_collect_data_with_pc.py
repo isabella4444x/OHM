@@ -24,6 +24,7 @@ from ohm.rl.agents.base_algo.base_algo import BaseAlgo
 from ohm.collect.play_collect_data import CollectionConfig
 from ohm.collect.schema import RawRolloutEpisode, RolloutTarWriter
 from ohm.rl.config_types.experiment import ExperimentConfig
+from ohm.rl.config_types.video import FixedCameraConfig
 from ohm.rl.utils.eval_utils import CheckpointConfig, init_eval_logging, load_checkpoint, load_saved_experiment_config
 from ohm.rl.utils.helpers import get_class
 from ohm.rl.utils.sim_utils import close_simulation_app, setup_simulation_environment
@@ -41,7 +42,17 @@ class PointCloudCollectionConfig:
     save_ego_camera_first_frame: bool = True
     collect_ego_camera_timeseries: bool = True
     collect_observation_pointcloud: bool = True
-    observation_point_count: int = 1024
+    use_noised_depth_for_observation_pointcloud: bool = False
+    use_terrain: bool = False
+    num_observation_points: int | None = None
+    num_object_observation_points: int | None = None
+    num_terrain_observation_points: int | None = None
+    record_video: bool = True
+    video_interval: int = 1
+    video_width: int = 1280
+    video_height: int = 720
+    video_camera_position: tuple[float, float, float] = (2.5, -2.5, 1.6)
+    video_camera_target: tuple[float, float, float] = (0.0, 0.0, 0.8)
 
 
 @dataclass(frozen=True)
@@ -122,7 +133,9 @@ def _collect_step_channels(
     actions: torch.Tensor,
     collect_camera: bool,
     collect_observation_pointcloud: bool,
-    observation_point_count: int,
+    use_noised_depth_for_observation_pointcloud: bool,
+    num_object_observation_points: int,
+    num_terrain_observation_points: int,
 ) -> dict[str, np.ndarray]:
     sim = env.simulator
     num_envs = env.num_envs
@@ -193,17 +206,50 @@ def _collect_step_channels(
                     channel_name = f'ego_camera_{name}'
                 _add_tensor(channels, channel_name, value, num_envs)
             if collect_observation_pointcloud:
+                pointcloud_depth = camera_obs.get('depth')
+                if use_noised_depth_for_observation_pointcloud:
+                    pointcloud_depth = camera_obs.get('depth_noised', pointcloud_depth)
                 obs_pc = _build_observation_pointcloud(
-                    depth=camera_obs.get('depth'),
+                    depth=pointcloud_depth,
                     intrinsics=camera_obs.get('intrinsics'),
                     depth_valid=camera_obs.get('depth_valid', camera_obs.get('mask')),
                     segmentation_labels=camera_obs.get('segmentation_labels'),
-                    num_points=observation_point_count,
+                    num_object_points=num_object_observation_points,
+                    num_terrain_points=num_terrain_observation_points,
                 )
                 _add_tensor(channels, 'observation_pointcloud', obs_pc, num_envs)
 
     _localize_positions(channels, origins)
     return {name: _numpy(value) for name, value in channels.items()}
+
+
+def _object_mesh_paths(env: Any) -> list[str]:
+    simulator = getattr(env, 'simulator', None)
+    getter = getattr(simulator, '_object_mesh_entries', None)
+    if not callable(getter):
+        return []
+    try:
+        return [str(path) for path, _ in getter()]
+    except Exception:
+        logger.exception('Failed to resolve object mesh paths for collect metadata.')
+        return []
+
+
+def _terrain_metadata(env: Any, output_dir: Path) -> tuple[str, list[str]]:
+    try:
+        state = env.terrain_manager.get_state('locomotion_terrain')
+    except Exception:
+        return 'unknown', []
+    terrain_type = str(getattr(state, 'mesh_type', 'unknown'))
+    terrain_cfg = getattr(state, '_cfg', None)
+    obj_path = getattr(terrain_cfg, 'obj_file_path', None)
+    paths = [str(Path(obj_path).resolve())] if obj_path else []
+    terrain_mesh = getattr(state, 'mesh', None)
+    if not paths and terrain_mesh is not None and 'plane' not in terrain_type.lower():
+        export_path = (output_dir / 'terrain_condition_mesh.obj').resolve()
+        terrain_mesh.export(export_path)
+        paths = [str(export_path)]
+    return terrain_type, paths
 
 
 def _fallback_sample_points(points_flat: torch.Tensor, valid_mask: torch.Tensor, num_points: int) -> torch.Tensor:
@@ -226,7 +272,8 @@ def _build_observation_pointcloud(
     intrinsics: torch.Tensor | None,
     depth_valid: torch.Tensor | None,
     segmentation_labels: torch.Tensor | None,
-    num_points: int,
+    num_object_points: int,
+    num_terrain_points: int,
 ) -> torch.Tensor | None:
     """Build Vid2Dex-style object point-cloud observations in the camera frame."""
     if depth is None or intrinsics is None:
@@ -240,24 +287,55 @@ def _build_observation_pointcloud(
     intrinsics = intrinsics.float()
     points = _unproject_depth_x_forward(depth, intrinsics).view(depth.shape[0], -1, 3)
 
+    # Match Vid2Dex: unprojection validity is always finite AND positive.
+    # A provided mask further restricts this baseline; it never makes zero
+    # depth from noise/dropout valid again.
+    depth_flat = depth.reshape(depth.shape[0], -1)
+    depth_mask = torch.isfinite(points).all(dim=-1)
+    depth_mask &= torch.isfinite(depth_flat) & (depth_flat > 0.0)
+    if depth_valid is not None:
+        depth_mask &= depth_valid.reshape(depth.shape[0], -1).bool()
+
     if segmentation_labels is not None:
-        valid_mask = segmentation_labels.reshape(depth.shape[0], -1) >= 3
-    elif depth_valid is not None:
-        valid_mask = depth_valid.reshape(depth.shape[0], -1).bool()
+        labels = segmentation_labels.reshape(depth.shape[0], -1)
+        object_mask = depth_mask & (labels >= 3)
+        terrain_mask = depth_mask & (labels == 1)
     else:
-        valid_mask = torch.isfinite(depth).reshape(depth.shape[0], -1) & (depth.reshape(depth.shape[0], -1) > 0.0)
-    valid_mask = valid_mask & torch.isfinite(points).all(dim=-1)
+        object_mask = depth_mask
+        terrain_mask = torch.zeros_like(depth_mask)
+
+    object_points = _sample_masked_points(points, object_mask, num_object_points)
+    if num_terrain_points <= 0:
+        return object_points
+    terrain_points = _sample_masked_points(points, terrain_mask, num_terrain_points)
+    return torch.cat([object_points, terrain_points], dim=1)
+
+
+def _sample_masked_points(
+    points: torch.Tensor,
+    valid_mask: torch.Tensor,
+    num_points: int,
+) -> torch.Tensor:
+    if num_points <= 0:
+        return torch.zeros((points.shape[0], 0, 3), device=points.device, dtype=points.dtype)
 
     lengths = valid_mask.sum(dim=1).long()
-    if int(lengths.max().item()) == 0:
-        return torch.zeros((depth.shape[0], num_points, 3), device=depth.device, dtype=torch.float32)
+    max_length = int(lengths.max().item())
+    if max_length == 0:
+        return torch.zeros((points.shape[0], num_points, 3), device=points.device, dtype=torch.float32)
+
+    # FPS cannot add information when every valid set already fits in the
+    # requested output. Compact and zero-pad directly, which is important for
+    # low-resolution terrain cameras (for example 64x36 -> 1024 points).
+    if max_length <= num_points:
+        return _fallback_sample_points(points, valid_mask, num_points)
 
     if sample_farthest_points is None:
         return _fallback_sample_points(points, valid_mask, num_points)
 
-    compact_width = max(int(lengths.max().item()), int(num_points))
+    compact_width = max(max_length, int(num_points))
     sort_idx = torch.argsort((~valid_mask).int(), dim=1, stable=True)[:, :compact_width]
-    row_idx = torch.arange(depth.shape[0], device=depth.device)[:, None]
+    row_idx = torch.arange(points.shape[0], device=points.device)[:, None]
     padded_points = points[row_idx, sort_idx]
     sampled_points, sampled_indices = sample_farthest_points(
         padded_points,
@@ -269,6 +347,11 @@ def _build_observation_pointcloud(
 
 
 def _unproject_depth_x_forward(depth: torch.Tensor, intrinsics: torch.Tensor) -> torch.Tensor:
+    """Vid2Dex pinhole unprojection converted to OHM's x-forward camera frame.
+
+    Vid2Dex/OpenCV emits [right, down, forward]. OHM stores camera poses in
+    IsaacLab's world convention, so this returns [forward, left, up].
+    """
     batch_size, height, width = depth.shape
     rows, cols = torch.meshgrid(
         torch.arange(height, device=depth.device, dtype=depth.dtype),
@@ -415,14 +498,54 @@ def main() -> None:
         config=TYRO_CONIFG,
     )
 
-    config = replace(config, logger=logger_values.disabled)
-
     collect_cfg = collect_wrapper_cfg.collect.config
     pc_cfg = collect_wrapper_cfg.collect
+    if pc_cfg.use_terrain:
+        num_observation_points = pc_cfg.num_observation_points or 2048
+        num_object_observation_points = pc_cfg.num_object_observation_points or 1024
+        num_terrain_observation_points = pc_cfg.num_terrain_observation_points or (
+            num_observation_points - num_object_observation_points
+        )
+    else:
+        num_observation_points = pc_cfg.num_observation_points or 1024
+        num_object_observation_points = pc_cfg.num_object_observation_points or num_observation_points
+        num_terrain_observation_points = 0
+    if num_object_observation_points < 0 or num_terrain_observation_points < 0:
+        raise ValueError('Observation point counts must be non-negative.')
+    num_observation_points = num_object_observation_points + num_terrain_observation_points
+    logger_cfg = logger_values.disabled
+    if pc_cfg.record_video:
+        logger_cfg = replace(
+            logger_cfg,
+            video=replace(
+                logger_cfg.video,
+                enabled=True,
+                interval=pc_cfg.video_interval,
+                width=pc_cfg.video_width,
+                height=pc_cfg.video_height,
+                upload_to_wandb=False,
+                save_dir=str(Path(collect_cfg.output_dir) / 'videos'),
+                camera=FixedCameraConfig(
+                    position=list(pc_cfg.video_camera_position),
+                    target=list(pc_cfg.video_camera_target),
+                ),
+            ),
+        )
+    config = replace(config, logger=logger_cfg)
     if collect_cfg.total_steps is None and collect_cfg.max_episodes is None:
         raise ValueError('Set --collect.config.total-steps or --collect.config.max-episodes for finite collection.')
 
     object.__setattr__(config, 'use_pc', True)
+    scene_cfg = config.simulator.config.scene
+    scene_cfg = replace(
+        scene_cfg,
+        ego_pointcloud=replace(scene_cfg.ego_pointcloud, include_terrain=pc_cfg.use_terrain),
+    )
+    object.__setattr__(
+        config,
+        'simulator',
+        replace(config.simulator, config=replace(config.simulator.config, scene=scene_cfg)),
+    )
     ego_depth_max_distance = float(config.simulator.config.scene.ego_pointcloud.max_distance)
 
     env, device, simulation_app = setup_simulation_environment(config, allow_pc=True)
@@ -456,6 +579,13 @@ def main() -> None:
             'dof_names': list(getattr(sim, 'dof_names', [])),
             'body_names': list(getattr(sim, 'body_names', getattr(sim, '_body_list', []))),
             'total_steps_target': collect_cfg.total_steps,
+            'use_terrain': pc_cfg.use_terrain,
+            'num_observation_points': num_observation_points,
+            'num_object_observation_points': num_object_observation_points,
+            'num_terrain_observation_points': num_terrain_observation_points,
+            'observation_pointcloud_depth_source': (
+                'noised' if pc_cfg.use_noised_depth_for_observation_pointcloud else 'raw'
+            ),
             'channel_groups': {
                 'expert': ['action'],
                 'rollout': ['reward', 'done', 'motion_id', 'motion_timestep'],
@@ -465,6 +595,7 @@ def main() -> None:
                 'pointcloud': ['ego_pointcloud_*', 'ego_sensor_*'],
                 'camera': [
                     'ego_camera_depth',
+                    'ego_camera_depth_noised',
                     'ego_camera_depth_valid',
                     'ego_camera_mask',
                     'ego_camera_rgb',
@@ -476,6 +607,10 @@ def main() -> None:
                 'termination': ['done', 'terminated', 'time_out', 'tracking_error_*'],
             },
         }
+        metadata['object_mesh_paths'] = _object_mesh_paths(env)
+        terrain_type, terrain_mesh_paths = _terrain_metadata(env, output_dir)
+        metadata['terrain_type'] = terrain_type
+        metadata['terrain_mesh_paths'] = terrain_mesh_paths
         if motion is not None:
             metadata['tracked_body_names'] = list(motion.motion_cfg.body_names_to_track)
 
@@ -504,7 +639,9 @@ def main() -> None:
                     actor_state['actions'],
                     collect_camera=pc_cfg.collect_ego_camera_timeseries,
                     collect_observation_pointcloud=pc_cfg.collect_observation_pointcloud,
-                    observation_point_count=pc_cfg.observation_point_count,
+                    use_noised_depth_for_observation_pointcloud=pc_cfg.use_noised_depth_for_observation_pointcloud,
+                    num_object_observation_points=num_object_observation_points,
+                    num_terrain_observation_points=num_terrain_observation_points,
                 )
                 actor_state = algo.env_step(actor_state)
                 actor_state = algo._post_eval_env_step(actor_state)
