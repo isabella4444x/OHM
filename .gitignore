@@ -19,6 +19,9 @@ runs/
 wandb/
 
 # Local datasets
+assets/
+data/
+datasets/
 assets/*
 data/*
 dataset/*
