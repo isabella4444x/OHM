@@ -12,11 +12,12 @@ init_pose_config = NoiseToInitialPoseConfig(
     root_lin_vel=[0.5, 0.5, 0.2],
     root_ang_vel=[0.52, 0.52, 0.78],
     object_pos=[0.05, 0.05, 0.0],
+    object_rot=[0.0, 0.0, 0.0],
 )
 
 motion_config = MotionConfig(
-    motion_file="data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj.npz",
-    motion_dir="",
+    motion_file="",
+    motion_dir="data/retarget_data/wbt/g1/general",
     body_names_to_track=[
         "pelvis",
         "left_hip_roll_link",
@@ -40,7 +41,7 @@ motion_config = MotionConfig(
 
 motion_config_w_object = replace(
     motion_config,
-    motion_file="data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz",
+    motion_file="data/retarget_data/wbt/g1/object/reference_with_object.npz",
     motion_dir="",
 )
 

@@ -63,6 +63,9 @@ class NoiseToInitialPoseConfig:
     object_pos: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     """noise scale for object position x, y, z."""
 
+    object_rot: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    """noise scale for object rotation roll, pitch, yaw."""
+
 
 @dataclass(frozen=True)
 class MotionConfig:

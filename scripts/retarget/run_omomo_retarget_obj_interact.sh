@@ -6,13 +6,13 @@ PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/../.." >/dev/null && pwd)"
 cd "$PROJECT_ROOT"
 
 # Retarget one OMOMO sequence to G1, then convert it to RL-ready WBT data.
-TASK_NAME="${TASK_NAME:-sub1_plasticbox_030}"
+TASK_NAME="${TASK_NAME:-sub6_woodchair_002}"
 RAW_DATA_DIR="${RAW_DATA_DIR:-data/retargeting/demo_data/OMOMO_new}"
 QPOS_DIR="${QPOS_DIR:-data/retargeting/demo_results/g1/object_interaction}"
 WBT_DIR="${WBT_DIR:-data/retargeting/converted_res/object_interaction}"
 
 OBJECT_DIR="${OBJECT_DIR:-data/retargeting/models}"
-OBJECT_NAME="${OBJECT_NAME:-plasticbox}"
+OBJECT_NAME="${OBJECT_NAME:-woodchair}"
 mkdir -p "$QPOS_DIR" "$WBT_DIR"
 
 python -m ohm.retarget.examples.robot_retarget \

@@ -734,9 +734,20 @@ class MotionCommand(CommandTermBase):
             obj_pos_noise = obj_pos_noise * self.init_pose_cfg.overall_noise_scale  # (3,)
             target_obj_pos = obj_pos + (torch.rand(obj_pos.shape, device=self.device) - 0.5) * 2 * obj_pos_noise
 
+            obj_rot_noise_rpy = torch.tensor(
+                self.init_pose_cfg.object_rot,
+                device=self.device,
+            )
+            obj_rot_noise_rpy = obj_rot_noise_rpy * self.init_pose_cfg.overall_noise_scale  # (3,)
+            rand_obj_rpy = (torch.rand((len(env_ids), 3), device=self.device) - 0.5) * 2 * obj_rot_noise_rpy
+            obj_orientations_delta = quat_from_euler_xyz(
+                rand_obj_rpy[:, 0], rand_obj_rpy[:, 1], rand_obj_rpy[:, 2]
+            )  # (num_envs, 4), xyzw
+            target_obj_ori = quat_mul(obj_orientations_delta, obj_ori, w_last=True)  # (num_envs, 4), xyzw
+
             object_states = torch.cat(
-                [target_obj_pos, obj_ori, obj_lin_vel, torch.zeros_like(obj_lin_vel)], dim=-1
-            )  # (num_envs, 7)
+                [target_obj_pos, target_obj_ori, obj_lin_vel, torch.zeros_like(obj_lin_vel)], dim=-1
+            )  # (num_envs, 13)
             # 4.3 set the object states in simulator
             self._env.simulator.set_actor_states([self.object_name], env_ids, object_states)
 
