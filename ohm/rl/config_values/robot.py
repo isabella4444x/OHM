@@ -1,5 +1,6 @@
 from dataclasses import replace
 
+from ohm.contact_mapping import CONTACT_PART_NAMES, contact_sensor_body_names
 from ohm.rl.config_types.robot import (
     RobotAssetConfig,
     RobotBridgeConfig,
@@ -7,6 +8,10 @@ from ohm.rl.config_types.robot import (
     RobotControlConfig,
     RobotInitState,
 )
+
+G1_CONTACT_PART_NAMES = list(CONTACT_PART_NAMES)
+G1_CONTACT_SENSOR_BODY_NAMES = list(contact_sensor_body_names)
+G1_CONTACT_LINK_REGION_MAPPING = list(range(len(G1_CONTACT_SENSOR_BODY_NAMES)))
 
 g1_29dof = RobotConfig(
     num_bodies=32,
@@ -16,6 +21,9 @@ g1_29dof = RobotConfig(
     critic_obs_dim=-1,
     algo_obs_dim_dict={},
     key_bodies=["left_foot_contact_point", "right_foot_contact_point"],
+    contact_part_names=G1_CONTACT_PART_NAMES,
+    contact_sensor_body_names=G1_CONTACT_SENSOR_BODY_NAMES,
+    contact_link_region_mapping=G1_CONTACT_LINK_REGION_MAPPING,
     num_feet=2,
     foot_body_name="ankle_roll_link",
     foot_height_name="foot_contact_point",

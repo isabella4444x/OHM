@@ -77,6 +77,8 @@ class VideoRecorderInterface(ABC):
         self._is_recording = False
         self._current_episode = 0
         self._total_episodes = 0
+        self._continuous_recording_started = False
+        self._continuous_recording_finished = False
 
         # Shared frame buffer for all simulators
         self.video_frames: list[npt.NDArray[np.uint8]] = []
@@ -168,6 +170,7 @@ class VideoRecorderInterface(ABC):
             If recording cannot be started due to system issues.
         """
         # Set recording state - this method now owns the recording flag
+        self._current_episode = episode_id
         self._is_recording = True
         self._start_recording(episode_id)
 
@@ -208,6 +211,7 @@ class VideoRecorderInterface(ABC):
             self._capture_frame_impl()
             elapsed_ms = (time.perf_counter() - start_time) * 1000
             self._frame_times.append(elapsed_ms)
+            self._stop_at_video_length()
 
     @abstractmethod
     def _capture_frame_impl(self) -> None:
@@ -250,6 +254,7 @@ class VideoRecorderInterface(ABC):
                         self._capture_frame_impl()
                         elapsed_ms = (time.perf_counter() - start_time) * 1000
                         self._frame_times.append(elapsed_ms)
+                        self._stop_at_video_length()
 
         except Exception as e:
             # Log exceptions from the threads, don't break main thread though
@@ -277,7 +282,19 @@ class VideoRecorderInterface(ABC):
 
         # Clear recording state - this method now owns the recording flag
         self._is_recording = False
+        if self.config.continuous:
+            self._continuous_recording_finished = True
         self._stop_recording()
+
+    def _stop_at_video_length(self) -> None:
+        """Finalize a continuous recording once its frame limit is reached."""
+        if (
+            self.config.continuous
+            and self.config.video_length > 0
+            and self._get_frame_count() >= self.config.video_length
+        ):
+            logger.info(f"Continuous video reached {self.config.video_length} frames")
+            self.stop_recording()
 
     def cleanup(self) -> None:
         """Clean up video recording resources.
@@ -336,8 +353,18 @@ class VideoRecorderInterface(ABC):
         if env_id != self.config.record_env_id:
             return
 
+        if not self.config.auto_start:
+            return
+
         # Increment total episode count (across all environments)
         self._total_episodes += 1
+
+        if self.config.continuous:
+            if not self._continuous_recording_started and not self._continuous_recording_finished:
+                self._current_episode = 1
+                self._continuous_recording_started = True
+                self.start_recording(episode_id=1)
+            return
 
         if self.should_record_episode(self._total_episodes):
             self._current_episode = self._total_episodes
@@ -351,6 +378,10 @@ class VideoRecorderInterface(ABC):
         """
         # Only stop for the specified environment
         if env_id != self.config.record_env_id:
+            return
+
+        # Evaluation resets must not split a continuous recording into clips.
+        if self.config.continuous:
             return
 
         # Let stop_recording() handle the recording state check

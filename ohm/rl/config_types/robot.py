@@ -141,5 +141,14 @@ class RobotConfig:
     knee_joint_min_threshold: float = 0.2
     lidar_height_offset: float = 0.5
 
+    contact_part_names: list[str] = field(default_factory=list)
+    """Semantic contact regions used by reference contact labels."""
+
+    contact_sensor_body_names: list[str] = field(default_factory=list)
+    """Rigid robot links that receive one filtered ContactSensor each."""
+
+    contact_link_region_mapping: list[int] = field(default_factory=list)
+    """Semantic region index for each entry in ``contact_sensor_body_names``."""
+
     soft_dof_pos_limit: float = 0.95
     termination_close_to_dof_pos_limit: float = 0.98

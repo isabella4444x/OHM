@@ -59,6 +59,21 @@ g1_29dof_wbt_reward = RewardManagerCfg(
             },
             weight=-0.1,
         ),
+        # Disabled by default. Enable with a negative weight together with
+        # simulator.config.use_contact_match=True.
+        "contact_mismatch": RewardTermCfg(
+            func="ohm.rl.managers.reward.terms.wbt:contact_mismatch",
+            params={"force_thresholds": {"object": 1.0, "terrain": 1.0}},
+            weight=0.0,
+        ),
+        # Formula: sum(1[desired == actual]) over desired-positive region/target pairs.
+        # A 0.1 weight keeps four simultaneous correct contacts below roughly 10%
+        # of the measured baseline per-step reward; the manager also multiplies by dt.
+        "contact_correctness": RewardTermCfg(
+            func="ohm.rl.managers.reward.terms.wbt:contact_correctness",
+            params={"force_thresholds": {"object": 1.0, "terrain": 1.0}},
+            weight=0.1,
+        ),
     }
 )
 

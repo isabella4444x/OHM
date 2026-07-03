@@ -36,6 +36,7 @@ class MotionLoader:
         motion_file: str,
         robot_body_names: list[str],
         robot_joint_names: list[str],
+        contact_file: str | None = None,
         device: str = "cpu",
     ):
         # Resolve the motion file path using importlib.resources
@@ -43,12 +44,14 @@ class MotionLoader:
 
         logger.info(f"Loading motion file: {motion_file}")
         body_names_in_motion_data, joint_names_in_motion_data = self._load_data_from_motion_npz(motion_file, device)
+        self.time_step_total = self._joint_pos.shape[0]
+        contact_path = resolve_data_file_path(contact_file) if contact_file else motion_file
+        self._load_contact_npz(contact_path, device, required=contact_file is not None)
         body_indexes = self._get_index_of_a_in_b(robot_body_names, body_names_in_motion_data, device)
         joint_indexes = self._get_index_of_a_in_b(robot_joint_names, joint_names_in_motion_data, device)
 
         self._joint_indexes = joint_indexes
         self._body_indexes = body_indexes
-        self.time_step_total = self._joint_pos.shape[0]
 
     def _get_index_of_a_in_b(self, a_names: List[str], b_names: List[str], device: str = "cpu") -> torch.Tensor:
         indexes = []
@@ -152,7 +155,35 @@ class MotionLoader:
                 self._object_pos_w = torch.zeros(0, 3, device=device)
                 self._object_quat_w = torch.zeros(0, 4, device=device)
                 self._object_lin_vel_w = torch.zeros(0, 3, device=device)
+
         return body_names, joint_names
+
+    def _load_contact_npz(self, contact_file: str, device: str, *, required: bool) -> None:
+        with cached_open(contact_file, "rb") as f, np.load(f) as data:
+            self.has_contact = "contact" in data
+            if not self.has_contact:
+                if required:
+                    raise ValueError(f"Contact NPZ has no 'contact' array: {contact_file}")
+                self._contact = torch.zeros(self.time_step_total, 0, 0, dtype=torch.bool, device=device)
+                self.contact_part_names = []
+                self.contact_target_names = []
+                self.contact_point_names = []
+                return
+
+            contact = np.asarray(data["contact"], dtype=np.bool_)
+            if contact.ndim != 3 or contact.shape[0] != self.time_step_total:
+                raise ValueError(
+                    f"contact must have shape [T, part, target] with T={self.time_step_total}, "
+                    f"got {contact.shape} in {contact_file}"
+                )
+            self._contact = torch.tensor(contact, dtype=torch.bool, device=device)
+            self.contact_part_names = data["contact_part_names"].tolist()
+            self.contact_target_names = data["contact_target_names"].tolist()
+            self.contact_point_names = (
+                data["contact_keypoint_names"].tolist()
+                if "contact_keypoint_names" in data
+                else []
+            )
 
     @property
     def joint_pos(self) -> torch.Tensor:
@@ -191,6 +222,10 @@ class MotionLoader:
         return self._object_lin_vel_w[:]
 
     @property
+    def contact(self) -> torch.Tensor:
+        return self._contact[:]
+
+    @property
     def num_motions(self) -> int:
         return 1
 
@@ -225,6 +260,15 @@ class MotionLoader:
             existing = getattr(self, attr_name)
             tensors = (segments[seg_key], existing) if prepend else (existing, segments[seg_key])
             setattr(self, attr_name, torch.cat(tensors, dim=0))
+
+        segment_frames = next(iter(segments.values())).shape[0]
+        contact_padding = torch.zeros(
+            segment_frames, *self._contact.shape[1:], dtype=torch.bool, device=self._contact.device
+        )
+        contact_tensors = (
+            (contact_padding, self._contact) if prepend else (self._contact, contact_padding)
+        )
+        self._contact = torch.cat(contact_tensors, dim=0)
 
         self.time_step_total = self._joint_pos.shape[0]
         return self
@@ -302,6 +346,25 @@ class MultiMotionLoader:
             self._object_quat_w = torch.zeros(0, 4, device=device)
             self._object_lin_vel_w = torch.zeros(0, 3, device=device)
 
+        compatible_contacts = all(
+            ld.has_contact
+            and ld.contact_part_names == loaders[0].contact_part_names
+            and ld.contact_target_names == loaders[0].contact_target_names
+            and ld.contact_point_names == loaders[0].contact_point_names
+            for ld in loaders
+        )
+        self.has_contact = compatible_contacts
+        if compatible_contacts:
+            self._contact = torch.cat([ld._contact for ld in loaders], dim=0)
+            self.contact_part_names = loaders[0].contact_part_names
+            self.contact_target_names = loaders[0].contact_target_names
+            self.contact_point_names = loaders[0].contact_point_names
+        else:
+            self._contact = torch.zeros(self.time_step_total, 0, 0, dtype=torch.bool, device=device)
+            self.contact_part_names = []
+            self.contact_target_names = []
+            self.contact_point_names = []
+
         logger.info(f"MultiMotionLoader: {self._num_motions} motions, {self.time_step_total} total frames")
 
     @property
@@ -352,6 +415,10 @@ class MultiMotionLoader:
     def object_lin_vel_w(self) -> torch.Tensor:
         return self._object_lin_vel_w[:]
 
+    @property
+    def contact(self) -> torch.Tensor:
+        return self._contact[:]
+
     def extend_with_segments(self, segments: dict[str, torch.Tensor], prepend: bool) -> MultiMotionLoader:
         """Merge interpolated segments with motion data, mutating this MultiMotionLoader."""
         concat_targets = [
@@ -378,6 +445,14 @@ class MultiMotionLoader:
             setattr(self, attr_name, torch.cat(tensors, dim=0))
             if added_frames == 0:
                 added_frames = segments[seg_key].shape[0]
+
+        contact_padding = torch.zeros(
+            added_frames, *self._contact.shape[1:], dtype=torch.bool, device=self._contact.device
+        )
+        contact_tensors = (
+            (contact_padding, self._contact) if prepend else (self._contact, contact_padding)
+        )
+        self._contact = torch.cat(contact_tensors, dim=0)
 
         # Update boundaries — shift all motion boundaries if prepending
         if prepend:
@@ -536,6 +611,8 @@ class MotionCommand(CommandTermBase):
         )
         self.motion: MotionLoader | MultiMotionLoader
         if self.motion_cfg.motion_dir:
+            if self.motion_cfg.contact_file:
+                raise ValueError("contact_file is only supported with a single motion_file")
             self.motion = MultiMotionLoader(
                 self.motion_cfg.motion_dir,
                 robot_body_names_alias,
@@ -547,6 +624,7 @@ class MotionCommand(CommandTermBase):
                 self.motion_cfg.motion_file,
                 robot_body_names_alias,
                 robot_joint_names,
+                contact_file=self.motion_cfg.contact_file or None,
                 device=self.device,
             )
 
@@ -711,6 +789,51 @@ class MotionCommand(CommandTermBase):
             torch.rand(root_ang_vel.shape, device=self.device) - 0.5
         ) * 2 * root_ang_vel_noise_rpy.unsqueeze(0)  # (num_envs, 3)
 
+        if self.init_pose_cfg.randomize_robot_initial_pose:
+            # Keep joints and velocities exactly on the reference. Only root XYZ
+            # and yaw receive clipped Gaussian augmentation.
+            target_dof_pos = dof_pos
+            target_root_lin_vel = root_lin_vel
+            target_root_ang_vel = root_ang_vel
+
+            position_std = torch.tensor(
+                self.init_pose_cfg.robot_position_noise,
+                dtype=root_pos.dtype,
+                device=self.device,
+            )
+            position_limit = torch.tensor(
+                self.init_pose_cfg.robot_position_noise_limit,
+                dtype=root_pos.dtype,
+                device=self.device,
+            )
+            position_delta = torch.randn_like(root_pos) * position_std
+            for axis in range(3):
+                if position_limit[axis] >= 0:
+                    position_delta[:, axis].clamp_(
+                        -position_limit[axis], position_limit[axis]
+                    )
+            target_root_pos = root_pos + position_delta
+
+            yaw_delta = torch.randn(len(env_ids), device=self.device) * float(
+                self.init_pose_cfg.robot_rotation_noise
+            )
+            yaw_limit = float(self.init_pose_cfg.robot_rotation_noise_limit)
+            if yaw_limit >= 0:
+                yaw_delta.clamp_(-yaw_limit, yaw_limit)
+            zero = torch.zeros_like(yaw_delta)
+            orientations_delta = quat_from_euler_xyz(zero, zero, yaw_delta)
+            target_root_rot = quat_mul(orientations_delta, root_rot, w_last=True)
+            if not getattr(self, "_logged_robot_initial_pose_randomization", False):
+                logger.info(
+                    "Robot initial-pose augmentation: position_delta_min={} "
+                    "position_delta_max={} yaw_min={:.4f} yaw_max={:.4f}",
+                    position_delta.amin(dim=0).tolist(),
+                    position_delta.amax(dim=0).tolist(),
+                    float(yaw_delta.min()),
+                    float(yaw_delta.max()),
+                )
+                self._logged_robot_initial_pose_randomization = True
+
         # 3. Set the robot states in simulator
         self._env.simulator.dof_pos[env_ids] = target_dof_pos
         self._env.simulator.dof_vel[env_ids] = target_dof_vel
@@ -739,11 +862,15 @@ class MotionCommand(CommandTermBase):
                 device=self.device,
             )
             obj_rot_noise_rpy = obj_rot_noise_rpy * self.init_pose_cfg.overall_noise_scale  # (3,)
-            rand_obj_rpy = (torch.rand((len(env_ids), 3), device=self.device) - 0.5) * 2 * obj_rot_noise_rpy
-            obj_orientations_delta = quat_from_euler_xyz(
-                rand_obj_rpy[:, 0], rand_obj_rpy[:, 1], rand_obj_rpy[:, 2]
-            )  # (num_envs, 4), xyzw
-            target_obj_ori = quat_mul(obj_orientations_delta, obj_ori, w_last=True)  # (num_envs, 4), xyzw
+            if torch.any(obj_rot_noise_rpy != 0):
+                rand_obj_rpy = (torch.rand((len(env_ids), 3), device=self.device) - 0.5) * 2 * obj_rot_noise_rpy
+                obj_orientations_delta = quat_from_euler_xyz(
+                    rand_obj_rpy[:, 0], rand_obj_rpy[:, 1], rand_obj_rpy[:, 2]
+                )  # (num_envs, 4), xyzw
+                target_obj_ori = quat_mul(obj_orientations_delta, obj_ori, w_last=True)  # (num_envs, 4), xyzw
+            else:
+                # Preserve the pre-object-rotation-noise RNG sequence for old checkpoints.
+                target_obj_ori = obj_ori
 
             object_states = torch.cat(
                 [target_obj_pos, target_obj_ori, obj_lin_vel, torch.zeros_like(obj_lin_vel)], dim=-1
@@ -899,6 +1026,11 @@ class MotionCommand(CommandTermBase):
     @property
     def root_ang_vel_w(self) -> torch.Tensor:
         return self.motion.body_ang_vel_w[self.time_steps, 0]
+
+    @property
+    def contact(self) -> torch.Tensor:
+        """Reference contact labels at the current motion timestep."""
+        return self.motion.contact[self.time_steps]
 
     #########################################################################################
     ## Robot from simulator

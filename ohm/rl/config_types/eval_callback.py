@@ -99,6 +99,25 @@ class PayloadCallbackConfig:
 
 
 @dataclass(frozen=True)
+class ContactDiagnosticsConfig:
+    """Settings for contact-force threshold diagnostics during evaluation."""
+
+    enabled: bool = False
+    output_path: str = "contact_force_diagnostics.npz"
+    phase_start: float = 0.1
+    phase_end: float = 0.95
+    thresholds: tuple[float, ...] = (0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 40.0)
+
+
+@dataclass(frozen=True)
+class ContactDiagnosticsCallbackConfig:
+    """Instantiation config for EvalContactDiagnosticsCallback."""
+
+    _target_: str = "ohm.rl.agents.callbacks.contact_diagnostics.EvalContactDiagnosticsCallback"
+    config: ContactDiagnosticsConfig = ContactDiagnosticsConfig()
+
+
+@dataclass(frozen=True)
 class EvalCallbacksConfig:
     """Container for all eval callback configs.
 
@@ -114,6 +133,9 @@ class EvalCallbacksConfig:
 
     payload: PayloadCallbackConfig = PayloadCallbackConfig()
     """Wrist payload simulation callback."""
+
+    contact_diagnostics: ContactDiagnosticsCallbackConfig = ContactDiagnosticsCallbackConfig()
+    """Contact-force threshold diagnostics callback."""
 
     def collect_active_callbacks(self) -> dict:
         """Collect callback configs where config.enabled is True."""

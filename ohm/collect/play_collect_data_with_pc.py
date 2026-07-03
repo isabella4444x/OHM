@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import replace
+import math
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ import torch
 import tyro
 from loguru import logger
 from pydantic.dataclasses import dataclass
+from tqdm import tqdm
 
 import ohm.rl.config_values.logger as logger_values
 from ohm.rl.agents.base_algo.base_algo import BaseAlgo
@@ -48,7 +50,8 @@ class PointCloudCollectionConfig:
     num_object_observation_points: int | None = None
     num_terrain_observation_points: int | None = None
     record_video: bool = True
-    video_interval: int = 1
+    video_length: int = 150
+    video_interval: int = 2000
     video_width: int = 1280
     video_height: int = 720
     video_camera_position: tuple[float, float, float] = (2.5, -2.5, 1.6)
@@ -180,6 +183,7 @@ def _collect_step_channels(
             _add_tensor(channels, f'reference_{name}', _safe_getattr(motion, name), num_envs)
         _add_tensor(channels, 'motion_id', getattr(motion, 'motion_ids', None), num_envs)
         _add_tensor(channels, 'motion_timestep', getattr(motion, 'time_steps', None), num_envs)
+        _add_tensor(channels, 'contact', _safe_getattr(motion, 'contact'), num_envs)
         for metric_name, value in getattr(motion, 'metrics', {}).items():
             if metric_name.startswith('motion/error_'):
                 _add_tensor(channels, f"tracking_error_{metric_name.removeprefix('motion/error_')}", value, num_envs)
@@ -432,6 +436,7 @@ def _append_step_to_buffers(
     dones: np.ndarray,
     terminated: np.ndarray,
     time_outs: np.ndarray,
+    motion_ended: np.ndarray,
 ) -> None:
     for env_id, buffer in enumerate(buffers):
         for name, value in pending.items():
@@ -440,6 +445,7 @@ def _append_step_to_buffers(
         buffer['done'].append(np.asarray(dones[env_id], dtype=np.bool_))
         buffer['terminated'].append(np.asarray(terminated[env_id], dtype=np.bool_))
         buffer['time_out'].append(np.asarray(time_outs[env_id], dtype=np.bool_))
+        buffer['motion_end'].append(np.asarray(motion_ended[env_id], dtype=np.bool_))
 
 
 def _should_stop_collection(collect_cfg: CollectionConfig, episode_count: int, total_steps_collected: int) -> bool:
@@ -461,6 +467,7 @@ def _flush_episode(
     pc_cfg: PointCloudCollectionConfig,
     max_depth: float,
     first_depth_frame: np.ndarray | None,
+    reference_motion_length: int | None = None,
 ) -> tuple[int, int]:
     buffer = buffers[env_id]
     length = len(buffer.get('action', []))
@@ -473,7 +480,15 @@ def _flush_episode(
         elif pc_cfg.save_ego_camera_first_frame and first_depth_frame is not None:
             image_path = output_dir / 'ego_depth_first_frames' / f'trajectory_{episode_index:06d}_depth.png'
             _write_image(image_path, first_depth_frame)
-        writer.write(RawRolloutEpisode(channels, {**metadata, 'source_env_id': env_id, 'episode_index': episode_index, 'termination_reason': reason}))
+        episode_metadata = {
+            **metadata,
+            'source_env_id': env_id,
+            'episode_index': episode_index,
+            'termination_reason': reason,
+        }
+        if reference_motion_length is not None:
+            episode_metadata['reference_motion_length'] = reference_motion_length
+        writer.write(RawRolloutEpisode(channels, episode_metadata))
         buffers[env_id] = defaultdict(list)
         return episode_index + 1, length
     buffers[env_id] = defaultdict(list)
@@ -512,6 +527,8 @@ def main() -> None:
         num_terrain_observation_points = 0
     if num_object_observation_points < 0 or num_terrain_observation_points < 0:
         raise ValueError('Observation point counts must be non-negative.')
+    if pc_cfg.video_length <= 0 or pc_cfg.video_interval <= 0:
+        raise ValueError('Video length and interval must be positive step counts.')
     num_observation_points = num_object_observation_points + num_terrain_observation_points
     logger_cfg = logger_values.disabled
     if pc_cfg.record_video:
@@ -520,7 +537,10 @@ def main() -> None:
             video=replace(
                 logger_cfg.video,
                 enabled=True,
-                interval=pc_cfg.video_interval,
+                interval=1,
+                continuous=True,
+                auto_start=False,
+                video_length=pc_cfg.video_length,
                 width=pc_cfg.video_width,
                 height=pc_cfg.video_height,
                 upload_to_wandb=False,
@@ -534,6 +554,8 @@ def main() -> None:
     config = replace(config, logger=logger_cfg)
     if collect_cfg.total_steps is None and collect_cfg.max_episodes is None:
         raise ValueError('Set --collect.config.total-steps or --collect.config.max-episodes for finite collection.')
+    if collect_cfg.max_sim_steps is not None and collect_cfg.max_sim_steps <= 0:
+        raise ValueError('--collect.config.max-sim-steps must be positive when set.')
 
     object.__setattr__(config, 'use_pc', True)
     scene_cfg = config.simulator.config.scene
@@ -550,6 +572,8 @@ def main() -> None:
 
     env, device, simulation_app = setup_simulation_environment(config, allow_pc=True)
     writer: RolloutTarWriter | None = None
+    pbar_step = None
+    pbar_collect = None
     try:
         algo_class = get_class(config.algo._target_)
         algo: BaseAlgo = algo_class(device=device, env=env, config=config.algo.config, log_dir=None, multi_gpu_cfg=None)
@@ -604,7 +628,7 @@ def main() -> None:
                     'ego_camera_pose',
                     'observation_pointcloud',
                 ],
-                'termination': ['done', 'terminated', 'time_out', 'tracking_error_*'],
+                'termination': ['done', 'terminated', 'time_out', 'motion_end', 'tracking_error_*'],
             },
         }
         metadata['object_mesh_paths'] = _object_mesh_paths(env)
@@ -613,21 +637,103 @@ def main() -> None:
         metadata['terrain_mesh_paths'] = terrain_mesh_paths
         if motion is not None:
             metadata['tracked_body_names'] = list(motion.motion_cfg.body_names_to_track)
+            metadata['contact_part_names'] = list(getattr(motion.motion, 'contact_part_names', []))
+            metadata['contact_target_names'] = list(getattr(motion.motion, 'contact_target_names', []))
 
         logger.info('Collecting expert rollouts with point clouds into {}', output_dir)
         actor_state = algo._create_actor_state()
         obs = env.reset_all()
+        camera_obs_check = getattr(env, 'get_camera_observations', lambda: None)()
+        if not isinstance(camera_obs_check, dict):
+            raise RuntimeError(
+                f'PC collection selected {type(env).__name__}, but no camera observations are available.'
+            )
+        required_camera_channels = {'depth', 'depth_valid', 'intrinsics', 'camera_pose'}
+        missing_camera_channels = sorted(required_camera_channels - set(camera_obs_check))
+        if missing_camera_channels:
+            raise RuntimeError(f'PC camera is missing required channels: {missing_camera_channels}')
+        depth_check = camera_obs_check['depth']
+        if depth_check.shape[0] != env.num_envs:
+            raise RuntimeError(
+                f'PC camera batch mismatch: depth batch={depth_check.shape[0]}, num_envs={env.num_envs}'
+            )
+        segmentation_check = camera_obs_check.get('segmentation_labels')
+        segmentation_labels = (
+            torch.unique(segmentation_check).detach().cpu().tolist()
+            if isinstance(segmentation_check, torch.Tensor)
+            else []
+        )
+        termination_terms = list(getattr(getattr(env, 'termination_manager', None), 'cfg', {}).terms) \
+            if hasattr(getattr(getattr(env, 'termination_manager', None), 'cfg', None), 'terms') else []
+        logger.info(
+            'PC env check: env={}, simulator={}, depth_shape={}, labels={}, termination_terms={}',
+            type(env).__name__,
+            type(env.simulator).__name__,
+            tuple(depth_check.shape),
+            segmentation_labels,
+            termination_terms,
+        )
         init_actions = torch.zeros(env.num_envs, algo.num_act, device=device)
         actor_state.update({'obs': obs, 'actions': init_actions})
         episode_count = 0
         total_steps_collected = 0
         sim_steps = 0
 
-        while True:
+        def motion_snapshot():
+            motion_command = _motion_command(env)
+            if motion_command is None:
+                return None
+            motion_ids = motion_command.motion_ids
+            starts = motion_command.motion.motion_start_idx[motion_ids]
+            ends = motion_command.motion.motion_end_idx[motion_ids]
+            return motion_command.time_steps.clone(), ends.clone(), (ends - starts).clone()
+
+        initial_motion = motion_snapshot()
+        if initial_motion is None:
+            max_sequence_length = int(env.max_episode_length)
+            env_sequence_lengths = torch.full(
+                (env.num_envs,), max_sequence_length, dtype=torch.long, device=device
+            )
+        else:
+            env_sequence_lengths = initial_motion[2]
+            max_sequence_length = int(env_sequence_lengths.max().item())
+
+        if collect_cfg.max_sim_steps is not None:
+            max_steps_limit = collect_cfg.max_sim_steps
+        elif collect_cfg.total_steps is not None:
+            steps_per_round = 0.5 * float(env_sequence_lengths.sum().item())
+            num_rounds = math.ceil(collect_cfg.total_steps / steps_per_round) if steps_per_round > 0 else 1
+            max_steps_limit = max(1, num_rounds * max_sequence_length)
+        else:
+            assert collect_cfg.max_episodes is not None
+            num_rounds = math.ceil(collect_cfg.max_episodes / max(env.num_envs, 1))
+            max_steps_limit = max(1, num_rounds * max_sequence_length)
+
+        logger.info(
+            'Collection limits: target_steps={}, max_episodes={}, max_sim_steps={}, motion_lengths={}',
+            collect_cfg.total_steps,
+            collect_cfg.max_episodes,
+            max_steps_limit,
+            env_sequence_lengths.tolist(),
+        )
+        pbar_step = tqdm(total=max_steps_limit, desc='Sim steps', unit='step')
+        pbar_collect = tqdm(total=collect_cfg.total_steps, desc='Collected steps', unit='step')
+        video_recorder = getattr(env.simulator, 'video_recorder', None)
+
+        while sim_steps < max_steps_limit and (simulation_app is None or simulation_app.is_running()):
             if _should_stop_collection(collect_cfg, episode_count, total_steps_collected):
                 break
 
             try:
+                if (
+                    pc_cfg.record_video
+                    and video_recorder is not None
+                    and sim_steps % pc_cfg.video_interval == 0
+                    and not video_recorder.is_recording
+                ):
+                    video_recorder.start_recording(episode_id=sim_steps)
+
+                pre_step_motion = motion_snapshot()
                 actor_state['step'] = sim_steps
                 actor_state = algo._pre_eval_env_step(actor_state)
                 if pc_cfg.save_ego_camera_first_frame and not pc_cfg.collect_ego_camera_timeseries:
@@ -659,11 +765,36 @@ def main() -> None:
             timeout_np = _numpy(time_outs).reshape(env.num_envs).astype(bool) if isinstance(time_outs, torch.Tensor) else np.zeros(env.num_envs, bool)
             terminated_np = done_np & ~timeout_np
 
-            _append_step_to_buffers(buffers, pending, rewards_np, done_np, terminated_np, timeout_np)
+            motion_end_np = np.zeros(env.num_envs, dtype=bool)
+            reference_lengths_np = np.full(env.num_envs, max_sequence_length, dtype=np.int64)
+            if pre_step_motion is not None:
+                pre_time_steps, pre_motion_ends, reference_lengths = pre_step_motion
+                motion_end_np = _numpy(pre_time_steps + 1 >= pre_motion_ends).reshape(env.num_envs).astype(bool)
+                reference_lengths_np = _numpy(reference_lengths).reshape(env.num_envs).astype(np.int64)
 
-            done_envs = np.nonzero(done_np)[0]
+            rollout_done_np = done_np | motion_end_np
+
+            _append_step_to_buffers(
+                buffers,
+                pending,
+                rewards_np,
+                rollout_done_np,
+                terminated_np,
+                timeout_np,
+                motion_end_np,
+            )
+
+            done_envs = np.nonzero(rollout_done_np)[0]
             for env_id in done_envs.tolist():
-                reason = 'terminated' if terminated_np[env_id] else 'time_out' if timeout_np[env_id] else 'done'
+                reason = (
+                    'terminated'
+                    if terminated_np[env_id]
+                    else 'time_out'
+                    if timeout_np[env_id]
+                    else 'motion_end'
+                    if motion_end_np[env_id]
+                    else 'done'
+                )
                 episode_count, added_steps = _flush_episode(
                     writer,
                     buffers,
@@ -677,13 +808,20 @@ def main() -> None:
                     pc_cfg=pc_cfg,
                     max_depth=ego_depth_max_distance,
                     first_depth_frame=first_depth_frames[env_id],
+                    reference_motion_length=int(reference_lengths_np[env_id]),
                 )
                 first_depth_frames[env_id] = None
                 total_steps_collected += added_steps
+                if added_steps:
+                    pbar_collect.update(added_steps)
                 if _should_stop_collection(collect_cfg, episode_count, total_steps_collected):
                     break
 
             sim_steps += 1
+            pbar_step.update(1)
+
+        pbar_step.close()
+        pbar_collect.close()
 
         if collect_cfg.save_partial_episodes:
             for env_id in range(env.num_envs):
@@ -693,7 +831,7 @@ def main() -> None:
                     writer,
                     buffers,
                     env_id,
-                    1,
+                    metadata,
                     episode_count,
                     collect_cfg.min_episode_steps,
                     allow_short=True,
@@ -705,6 +843,13 @@ def main() -> None:
                 )
                 first_depth_frames[env_id] = None
                 total_steps_collected += added_steps
+                if added_steps:
+                    pbar_collect.update(added_steps)
+
+        success = (
+            collect_cfg.total_steps is None or total_steps_collected >= collect_cfg.total_steps
+        ) and (collect_cfg.max_episodes is None or episode_count >= collect_cfg.max_episodes)
+        failure_reason = None if success else 'max_steps_exceeded'
 
         writer.close({
             **metadata,
@@ -712,14 +857,34 @@ def main() -> None:
             'num_trajectories': episode_count,
             'total_steps_collected': total_steps_collected,
             'sim_steps': sim_steps,
+            'max_steps_limit': max_steps_limit,
+            'success': success,
+            'failure_reason': failure_reason,
+            'video_length': pc_cfg.video_length,
+            'video_interval': pc_cfg.video_interval,
         })
+        if not success:
+            logger.warning(
+                'Collection stopped at max_sim_steps={} with {}/{} collected steps.',
+                max_steps_limit,
+                total_steps_collected,
+                collect_cfg.total_steps,
+            )
         logger.info('Saved {} trajectories / {} steps to {}', episode_count, total_steps_collected, output_dir / 'data.tar')
     finally:
+        if pbar_step is not None:
+            pbar_step.close()
+        if pbar_collect is not None:
+            pbar_collect.close()
+        video_recorder = getattr(locals().get('env', None), 'simulator', None)
+        video_recorder = getattr(video_recorder, 'video_recorder', None)
+        if video_recorder is not None:
+            video_recorder.cleanup()
         if writer is not None:
             try:
-                writer._tar.close()
+                writer.abort()
             except Exception:
-                pass
+                logger.exception('Failed to discard incomplete rollout archive')
         if simulation_app:
             close_simulation_app(simulation_app)
 

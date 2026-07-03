@@ -1017,6 +1017,76 @@ def randomize_object_rigid_body_mass_startup(
     )
 
 
+def scale_object_rigid_body_mass_startup(
+    env,
+    env_ids: Sequence[int] | torch.Tensor | None = None,
+    *,
+    object_mass_scale_range: Sequence[float],
+    **_,
+) -> None:
+    """Scale object mass relative to its authored default value."""
+    idx = _ensure_env_ids_tensor(env, env_ids)
+    if idx.numel() == 0:
+        return
+    if env.simulator.__class__.__name__ != "IsaacSim":
+        raise RandomizerNotSupportedError("Object mass scaling currently requires IsaacSim")
+
+    from isaaclab.managers import SceneEntityCfg
+
+    asset_cfg = SceneEntityCfg("object", body_names=".*")
+    asset_cfg.resolve(env.simulator.scene)
+    _isaacsim_randomize_rigid_body_mass(
+        env.simulator,
+        idx.to(device="cpu", dtype=torch.long),
+        asset_cfg,
+        (object_mass_scale_range[0], object_mass_scale_range[1]),
+        operation="scale",
+    )
+    object_asset = env.simulator.scene["object"]
+    env_ids_cpu = idx.to("cpu")
+    ratios = (
+        object_asset.root_physx_view.get_masses()[env_ids_cpu]
+        / object_asset.data.default_mass[env_ids_cpu]
+    )
+    logger.info(
+        "[Randomization] Object mass scales: min={:.3f}, max={:.3f}",
+        float(ratios.min()),
+        float(ratios.max()),
+    )
+
+
+def scale_object_rigid_body_friction_startup(
+    env,
+    env_ids: Sequence[int] | torch.Tensor | None = None,
+    *,
+    object_friction_scale_range: Sequence[float],
+    **_,
+) -> None:
+    """Scale static and dynamic object friction by one shared per-environment factor."""
+    idx = _ensure_env_ids_tensor(env, env_ids)
+    if idx.numel() == 0:
+        return
+    simulator = env.simulator
+    if simulator.__class__.__name__ != "IsaacSim":
+        raise RandomizerNotSupportedError("Object friction scaling currently requires IsaacSim")
+
+    object_asset = simulator.scene["object"]
+    env_ids_cpu = idx.to(device="cpu", dtype=torch.long)
+    materials = object_asset.root_physx_view.get_material_properties()
+    scales = torch.empty((env_ids_cpu.numel(), 1, 1), device="cpu").uniform_(
+        float(object_friction_scale_range[0]),
+        float(object_friction_scale_range[1]),
+    )
+    materials[env_ids_cpu, :, :2] *= scales
+    object_asset.root_physx_view.set_material_properties(materials, env_ids_cpu)
+    env.object_friction_scales = scales[:, 0, 0].to(env.device)
+    logger.info(
+        "[Randomization] Object friction scales: min={:.3f}, max={:.3f}",
+        float(scales.min()),
+        float(scales.max()),
+    )
+
+
 def randomize_object_rigid_body_inertia_startup(
     env,
     env_ids: Sequence[int] | torch.Tensor | None = None,

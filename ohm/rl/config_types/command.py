@@ -66,6 +66,21 @@ class NoiseToInitialPoseConfig:
     object_rot: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     """noise scale for object rotation roll, pitch, yaw."""
 
+    randomize_robot_initial_pose: bool = False
+    """Use truncated Gaussian root-position and yaw augmentation."""
+
+    robot_position_noise: list[float] = field(default_factory=lambda: [0.01, 0.01, 0.01])
+    """Root-position Gaussian standard deviation in x, y, z (meters)."""
+
+    robot_position_noise_limit: list[float] = field(default_factory=lambda: [0.03, 0.03, 0.03])
+    """Absolute root-position noise limits; negative values disable clipping."""
+
+    robot_rotation_noise: float = 0.03
+    """Yaw Gaussian standard deviation in radians."""
+
+    robot_rotation_noise_limit: float = 0.1
+    """Absolute yaw-noise limit; a negative value disables clipping."""
+
 
 @dataclass(frozen=True)
 class MotionConfig:
@@ -103,6 +118,9 @@ class MotionConfig:
     motion_dir: str = ""
     """Directory (or comma-separated directories) of .npz motion files.
     When non-empty, takes precedence over motion_file."""
+
+    contact_file: str = ""
+    """Optional contact-only NPZ aligned frame-by-frame with ``motion_file``."""
 
     # motion sampling related
     use_adaptive_timesteps_sampler: bool = False

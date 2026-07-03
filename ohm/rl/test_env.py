@@ -98,6 +98,49 @@ def main() -> None:
                 _summarize_obs(obs),
             )
 
+        logger.info(
+            "contact match sensors: enabled={} parts={} targets={} force_shape={} bool_shape={} "
+            "max_force={:.3f} target_max_forces={} active_count={}",
+            config.simulator.config.use_contact_match,
+            getattr(env.simulator, "contact_part_names", []),
+            getattr(env.simulator, "contact_target_names", []),
+            tuple(getattr(env.simulator, "contact_part_force_magnitude").shape),
+            tuple(getattr(env.simulator, "contact_part").shape),
+            float(getattr(env.simulator, "contact_part_force_magnitude").max().detach().cpu()),
+            getattr(env.simulator, "contact_part_force_magnitude")
+            .amax(dim=(0, 1))
+            .detach()
+            .cpu()
+            .tolist(),
+            int(getattr(env.simulator, "contact_part").sum().detach().cpu()),
+        )
+        logger.info(
+            "contact link regions: sensor_count={} mapping={}",
+            len(getattr(env.simulator, "contact_link_names", [])),
+            getattr(env.simulator, "contact_part_body_names", {}),
+        )
+        logger.info(
+            "canonical contact points: count={} names={} bool_shape={}",
+            len(getattr(env.simulator, "contact_point_names", [])),
+            getattr(env.simulator, "contact_point_names", []),
+            tuple(getattr(env.simulator, "contact_point").shape),
+        )
+
+        from ohm.rl.managers.reward.terms.wbt import contact_correctness, contact_mismatch
+
+        mismatch = contact_mismatch(env)
+        logger.info(
+            "contact mismatch: mean={:.4f} values={}",
+            float(mismatch.mean().detach().cpu()),
+            mismatch.detach().cpu().tolist(),
+        )
+        correctness = contact_correctness(env)
+        logger.info(
+            "contact correctness: mean={:.4f} values={}",
+            float(correctness.mean().detach().cpu()),
+            correctness.detach().cpu().tolist(),
+        )
+
         camera_obs_getter = getattr(env, "get_camera_observations", None)
         if callable(camera_obs_getter):
             camera_obs = camera_obs_getter()

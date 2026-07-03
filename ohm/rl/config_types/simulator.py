@@ -553,6 +553,29 @@ class SimulatorInitConfig:
     contact_sensor_history_length: int = 3
     """Number of frames of contact data retained for sensors."""
 
+    use_contact_match: bool = False
+    """Create per-link sensors used by reference contact rewards and diagnostics."""
+
+    randomize_object_scale: bool = False
+    """Apply independent per-environment XYZ object scaling before PhysX starts."""
+
+    object_scale_range: dict[str, tuple[float, float]] = field(
+        default_factory=lambda: {
+            "x": (0.9, 1.1),
+            "y": (0.9, 1.1),
+            "z": (0.9, 1.1),
+        }
+    )
+    """Per-axis object scale factors relative to the authored object size."""
+
+    contact_sensor_force_threshold: float = 1.0
+    """Fallback force threshold in newtons for targets without an explicit threshold."""
+
+    contact_sensor_force_thresholds: dict[str, float] = field(
+        default_factory=lambda: {"object": 1.0, "terrain": 1.0}
+    )
+    """Per-target force thresholds used to convert online force magnitudes to contacts."""
+
     robot_mjcf_filter: MujocoXMLFilterCfg = field(default_factory=MujocoXMLFilterCfg)
     """MuJoCo-specific XML filtering configuration for robot MJCF files."""
 

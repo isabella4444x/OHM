@@ -16,6 +16,9 @@ class ViserConfig:
     qpos_npz: str = "data/retarget_data/qpos/g1/object_interaction/sub8_largebox_051_original.npz"
     """Path to .npz file with qpos data."""
 
+    contact_npz: str | None = None
+    """Optional processed .npz containing human/robot contact annotations."""
+
     robot_urdf: str = "assets/robots/g1/g1_29dof.urdf"
     """Path to robot URDF file."""
 
@@ -33,6 +36,9 @@ class ViserConfig:
 
     show_meshes: bool = True
     """Whether to show mesh visualizations."""
+
+    vis_contact: bool = False
+    """Whether contact states override the normal tracked-point colors."""
 
     grid_width: float = 8.0
     """Grid width for visualization."""

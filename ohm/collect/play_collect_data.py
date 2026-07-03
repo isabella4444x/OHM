@@ -33,6 +33,7 @@ class CollectionConfig:
     min_episode_steps: int = 16
     max_episodes: int | None = None
     total_steps: int | None = None
+    max_sim_steps: int | None = None
     save_partial_episodes: bool = True
 
 

@@ -46,6 +46,8 @@ def _sensor_pose_for_frame(channels: dict[str, np.ndarray], frame: int) -> np.nd
     # Prefer the pose reported by the ray-caster itself. The ego_sensor_* pair
     # is retained as a fallback for older collections.
     camera_pose = channels.get("ego_camera_pose")
+    if camera_pose is None:
+        camera_pose = channels.get("camera_pose")
     if camera_pose is not None:
         return camera_pose[frame]
     sensor_pos = channels.get("ego_sensor_pos_w")

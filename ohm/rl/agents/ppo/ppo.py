@@ -839,7 +839,7 @@ class PPO(BaseAlgo):
         }
 
     @torch.no_grad()
-    def evaluate_policy(self, max_eval_steps: int | None = None):
+    def evaluate_policy(self, max_eval_steps: int | None = None, progress_interval: int = 0):
         self._create_eval_callbacks()
         self._pre_evaluate_policy()
         actor_state = self._create_actor_state()
@@ -854,13 +854,118 @@ class PPO(BaseAlgo):
 
         actor_state = self._pre_eval_env_step(actor_state)
 
+        def get_motion_snapshot():
+            command_manager = getattr(self.env, "command_manager", None)
+            motion_command = command_manager.get_state("motion_command") if command_manager is not None else None
+            if motion_command is None:
+                return None
+            motion_ids = motion_command.motion_ids
+            motion_start = motion_command.motion.motion_start_idx[motion_ids]
+            motion_end = motion_command.motion.motion_end_idx[motion_ids]
+            return motion_command.time_steps.clone(), motion_end.clone(), (motion_end - motion_start).clone()
+
+        motion_snapshot = get_motion_snapshot()
+        if max_eval_steps is None:
+            if motion_snapshot is None:
+                max_eval_steps = 1000
+                logger.warning("Motion lengths are unavailable; using 1000 evaluation steps")
+            else:
+                max_eval_steps = int(motion_snapshot[2].max().item())
+                logger.info(f"Using reference motion length as evaluation horizon: {max_eval_steps} steps")
+
+        current_rewards = torch.zeros(self.env.num_envs, device=self.device)
+        current_lengths = torch.zeros(self.env.num_envs, dtype=torch.long, device=self.device)
+        episode_rewards: list[float] = []
+        episode_lengths: list[int] = []
+        episode_motion_lengths: list[int] = []
+        episode_counts = torch.zeros(self.env.num_envs, dtype=torch.long, device=self.device)
+        motion_completed_envs = torch.zeros(self.env.num_envs, dtype=torch.bool, device=self.device)
+        termination_counts: dict[str, int] = {"bad_tracking": 0, "timeout": 0, "motion_end": 0}
+
+        completed_steps = 0
+        last_logged_step = 0
+        total_steps_label = str(max_eval_steps)
         for step in itertools.islice(itertools.count(), max_eval_steps):
+            pre_step_motion = get_motion_snapshot()
             actor_state["step"] = step
             actor_state = self._pre_eval_env_step(actor_state)
             actor_state = self.env_step(actor_state)
             actor_state = self._post_eval_env_step(actor_state)
+
+            rewards = actor_state["rewards"].view(-1)
+            dones = actor_state["dones"].view(-1).bool()
+            active_envs = ~motion_completed_envs
+            current_rewards[active_envs] += rewards[active_envs]
+            current_lengths[active_envs] += 1
+
+            motion_ended = torch.zeros_like(dones)
+            reference_lengths = torch.full_like(current_lengths, max_eval_steps)
+            if pre_step_motion is not None:
+                pre_time_steps, pre_motion_end, reference_lengths = pre_step_motion
+                motion_ended = pre_time_steps + 1 >= pre_motion_end
+
+            completed_envs = torch.where((dones | motion_ended) & active_envs)[0]
+            time_outs = actor_state["extras"].get("time_outs")
+            for env_id_tensor in completed_envs:
+                env_id = int(env_id_tensor.item())
+                reward = float(current_rewards[env_id].item())
+                length = int(current_lengths[env_id].item())
+                reference_length = int(reference_lengths[env_id].item())
+                if bool(dones[env_id]):
+                    is_timeout = time_outs is not None and bool(time_outs[env_id].item())
+                    reason = "timeout" if is_timeout else "bad_tracking"
+                else:
+                    reason = "motion_end"
+                    motion_completed_envs[env_id] = True
+
+                episode_rewards.append(reward)
+                episode_lengths.append(length)
+                episode_motion_lengths.append(reference_length)
+                episode_counts[env_id] += 1
+                termination_counts[reason] += 1
+                ratio = length / max(reference_length, 1)
+                logger.info(
+                    f"Episode {len(episode_rewards):3d}: Env {env_id}, Reward = {reward:8.3f}, "
+                    f"Length = {length:4d}/{reference_length} ({ratio:.1%}), End = {reason}"
+                )
+
+            if completed_envs.numel() > 0:
+                current_rewards[completed_envs] = 0
+                current_lengths[completed_envs] = 0
+
+            completed_steps = step + 1
+            if progress_interval > 0 and completed_steps % progress_interval == 0:
+                logger.info(f"Eval progress: {completed_steps}/{total_steps_label}")
+                last_logged_step = completed_steps
             if actor_state.get("stop", False):
                 break
+
+        if progress_interval > 0 and completed_steps > 0 and completed_steps != last_logged_step:
+            logger.info(f"Eval progress: {completed_steps}/{total_steps_label}")
+
+        logger.info("Evaluation summary:")
+        logger.info(f"  Total completed episodes: {len(episode_rewards)}")
+        logger.info(f"  Episodes per env: {episode_counts.tolist()}")
+        if episode_rewards:
+            mean_reward = sum(episode_rewards) / len(episode_rewards)
+            mean_length = sum(episode_lengths) / len(episode_lengths)
+            max_length = max(episode_lengths)
+            mean_reference_length = sum(episode_motion_lengths) / len(episode_motion_lengths)
+            mean_completion = sum(
+                length / max(reference_length, 1)
+                for length, reference_length in zip(episode_lengths, episode_motion_lengths, strict=True)
+            ) / len(episode_lengths)
+            logger.info(f"  Mean episode reward: {mean_reward:.3f}")
+            logger.info(f"  Best/Worst episode reward: {max(episode_rewards):.3f}/{min(episode_rewards):.3f}")
+            logger.info(f"  Mean/Max episode length: {mean_length:.1f}/{max_length}")
+            logger.info(f"  Mean reference motion length: {mean_reference_length:.1f}")
+            logger.info(f"  Mean length/reference ratio: {mean_completion:.1%}")
+            logger.info(f"  End reasons: {termination_counts}")
+        else:
+            logger.warning("  No rollout reached a termination or motion end during evaluation")
+        unfinished = int(((current_lengths > 0) & ~motion_completed_envs).sum().item())
+        if unfinished:
+            logger.info(f"  Unfinished rollouts excluded from summary: {unfinished}")
 
         self._post_evaluate_policy()
 

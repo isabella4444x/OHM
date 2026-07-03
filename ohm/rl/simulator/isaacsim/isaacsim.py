@@ -196,6 +196,11 @@ class IsaacSim(BaseSimulator):
     def _setup_scene(self) -> None:
         self._load_scene_config()
 
+        # Contact reporting and the legacy all-body sensor remain enabled for
+        # undesired-contact rewards. Only the finer contact-match sensors are optional.
+        self.activate_contact_sensors = True
+        self.use_contact_match = self.simulator_config.use_contact_match
+
         robot_asset_cfg = self.robot_config.asset
 
         asset_root = robot_asset_cfg.asset_root
@@ -246,7 +251,7 @@ class IsaacSim(BaseSimulator):
                     ),
                     target_type="none",
                 ),
-                activate_contact_sensors=True,
+                activate_contact_sensors=self.activate_contact_sensors,
                 rigid_props=robot_rigid_props,
                 articulation_props=robot_articulation_props,
             )
@@ -254,7 +259,7 @@ class IsaacSim(BaseSimulator):
             asset_path = robot_asset_cfg.usd_file
             spawn = sim_utils.UsdFileCfg(
                 usd_path=os.path.abspath(os.path.join(asset_root, asset_path)),
-                activate_contact_sensors=True,
+                activate_contact_sensors=self.activate_contact_sensors,
                 rigid_props=robot_rigid_props,
                 articulation_props=robot_articulation_props,
             )
@@ -311,14 +316,68 @@ class IsaacSim(BaseSimulator):
             prim_path="/World/envs/env_.*/Robot", spawn=spawn, init_state=init_state, actuators=actuators
         )
 
-        contact_sensor_config: ContactSensorCfg = ContactSensorCfg(
+        self.contact_part_names = list(self.robot_config.contact_part_names)
+        self.contact_link_names = list(self.robot_config.contact_sensor_body_names)
+        contact_link_region_mapping = list(self.robot_config.contact_link_region_mapping)
+        if self.use_contact_match and not self.contact_link_names:
+            if not self.robot_config.asset.robot_type.startswith("g1"):
+                raise ValueError(
+                    "Old checkpoint has no contact mapping and automatic fallback is only defined for G1"
+                )
+            from ohm.contact_mapping import CONTACT_PART_NAMES, contact_sensor_body_names
+
+            self.contact_part_names = list(CONTACT_PART_NAMES)
+            self.contact_link_names = list(contact_sensor_body_names)
+            contact_link_region_mapping = list(range(len(self.contact_link_names)))
+            logger.warning("Loaded canonical G1 contact mapping missing from an older checkpoint config")
+        self.contact_point_names = self.contact_part_names
+        if len(self.contact_link_names) != len(contact_link_region_mapping):
+            raise ValueError(
+                "contact_sensor_body_names and contact_link_region_mapping must have equal length"
+            )
+        missing_contact_bodies = set(self.contact_link_names) - set(self.robot_config.body_names)
+        if missing_contact_bodies:
+            raise ValueError(f"Contact sensor bodies are not robot bodies: {sorted(missing_contact_bodies)}")
+        if contact_link_region_mapping and (
+            min(contact_link_region_mapping) < 0
+            or max(contact_link_region_mapping) >= len(self.contact_part_names)
+        ):
+            raise ValueError("contact_link_region_mapping contains an invalid contact region index")
+        self._contact_link_region_mapping = contact_link_region_mapping
+        self.contact_part_body_names = {name: [] for name in self.contact_part_names}
+        for body_name, region_index in zip(self.contact_link_names, contact_link_region_mapping):
+            self.contact_part_body_names[self.contact_part_names[region_index]].append(body_name)
+
+        self.contact_target_names = []
+        self._contact_filter_prim_paths = []
+        if self.robot_config.object.object_urdf_path:
+            self.contact_target_names.append("object")
+            # URDF objects are spawned below an Xform root; PhysX filtering must
+            # target the rigid link rather than the non-rigid /Object container.
+            self._contact_filter_prim_paths.append("/World/envs/env_.*/Object/.*_link")
+        self.contact_target_names.append("terrain")
+
+        global_contact_sensor_config = ContactSensorCfg(
             prim_path="/World/envs/env_.*/Robot/.*",
             history_length=self.simulator_config.contact_sensor_history_length,
             update_period=0.005,
             track_air_time=True,
-            force_threshold=10.0,
-            debug_vis=True,
+            force_threshold=self.simulator_config.contact_sensor_force_threshold,
+            debug_vis=False,
         )
+        part_contact_sensor_configs = {
+            body_name: ContactSensorCfg(
+                prim_path=f"/World/envs/env_.*/Robot/{body_name}",
+                history_length=1,
+                update_period=0.005,
+                track_air_time=False,
+                track_contact_points=False,
+                force_threshold=self.simulator_config.contact_sensor_force_threshold,
+                filter_prim_paths_expr=self._contact_filter_prim_paths,
+                debug_vis=False,
+            )
+            for body_name in self.contact_link_names
+        }
 
         terrain_prim_path = "/World/ground"
         height_scanner_config = None
@@ -383,8 +442,14 @@ class IsaacSim(BaseSimulator):
 
         self.scene.articulations["robot"] = self._robot
 
-        self.contact_sensor = ContactSensor(contact_sensor_config)
+        self.contact_sensor: ContactSensor | None = ContactSensor(global_contact_sensor_config)
+        self.part_contact_sensors: dict[str, ContactSensor] = {}
         self.scene.sensors["contact_sensor"] = self.contact_sensor
+        if self.use_contact_match:
+            for sensor_index, body_name in enumerate(self.contact_link_names):
+                sensor = ContactSensor(part_contact_sensor_configs[body_name])
+                self.part_contact_sensors[body_name] = sensor
+                self.scene.sensors[f"humanoid_contact_{sensor_index}"] = sensor
 
         if height_scanner_config:
             self._height_scanner = RayCaster(height_scanner_config)
@@ -410,7 +475,7 @@ class IsaacSim(BaseSimulator):
                     fix_base=False,
                     replace_cylinders_with_capsules=True,
                     asset_path=object_asset_urdf_path,
-                    activate_contact_sensors=True,
+                    activate_contact_sensors=self.activate_contact_sensors,
                     rigid_props=sim_utils.RigidBodyPropertiesCfg(
                         disable_gravity=False,
                         retain_accelerations=False,
@@ -435,6 +500,55 @@ class IsaacSim(BaseSimulator):
             )
             self._object = RigidObject(object_cfg)
             self.scene.rigid_objects[object_name] = self._object
+            if self.simulator_config.randomize_object_scale:
+                if self.simulator_config.scene.replicate_physics:
+                    raise ValueError(
+                        "Object scale randomization requires "
+                        "simulator.config.scene.replicate_physics=False"
+                    )
+                from isaaclab.envs import mdp
+
+                scale_range = {
+                    axis: tuple(self.simulator_config.object_scale_range[axis])
+                    for axis in ("x", "y", "z")
+                }
+                from isaacsim.core.utils.stage import get_current_stage
+                from pxr import Gf, UsdGeom
+
+                stage = get_current_stage()
+                object_paths = sim_utils.find_matching_prim_paths(self._object.cfg.prim_path)
+                bounds = torch.tensor(
+                    [scale_range[axis] for axis in ("x", "y", "z")], dtype=torch.float32
+                )
+                samples = bounds[:, 0] + torch.rand((len(object_paths), 3)) * (
+                    bounds[:, 1] - bounds[:, 0]
+                )
+                realized_scales = []
+                for path, sample in zip(object_paths, samples.tolist(), strict=True):
+                    xformable = UsdGeom.Xformable(stage.GetPrimAtPath(path))
+                    scale_ops = [
+                        op for op in xformable.GetOrderedXformOps()
+                        if op.GetOpType() == UsdGeom.XformOp.TypeScale
+                    ]
+                    scale_op = scale_ops[-1] if scale_ops else xformable.AddScaleOp()
+                    authored_scale = scale_op.Get() or Gf.Vec3d(1.0, 1.0, 1.0)
+                    value = [float(authored_scale[i]) * sample[i] for i in range(3)]
+                    if scale_op.GetPrecision() == UsdGeom.XformOp.PrecisionFloat:
+                        scale_op.Set(Gf.Vec3f(*value))
+                    else:
+                        scale_op.Set(Gf.Vec3d(*value))
+                    realized_scales.append(value)
+                self.object_scale_factors = torch.tensor(
+                    realized_scales,
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                logger.info(
+                    "Applied per-environment object XYZ scales: min={} max={} samples={}",
+                    self.object_scale_factors.amin(dim=0).tolist(),
+                    self.object_scale_factors.amax(dim=0).tolist(),
+                    self.object_scale_factors[: min(4, len(object_paths))].tolist(),
+                )
 
         # add lights
         # light_config = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.98, 0.95, 0.88))
@@ -659,10 +773,31 @@ class IsaacSim(BaseSimulator):
         assert self.dof_names == self.robot_config.dof_names, "DOF names must match the config"
         assert self.body_names == self.robot_config.body_names, "Body names must match the config"
 
+        assert self.contact_sensor is not None
         self._contact_to_robot_body_ids = torch.tensor(
             [self.contact_sensor.body_names.index(body_name) for body_name in self.body_names],
             device=self.sim_device,
         )
+
+        self._contact_link_to_part_ids = torch.tensor(
+            self._contact_link_region_mapping,
+            dtype=torch.long,
+            device=self.sim_device,
+        )
+        per_target_thresholds = getattr(
+            self.simulator_config, "contact_sensor_force_thresholds", {}
+        )
+        self._contact_target_force_thresholds = torch.tensor(
+            [
+                per_target_thresholds.get(
+                    target_name,
+                    self.simulator_config.contact_sensor_force_threshold,
+                )
+                for target_name in self.contact_target_names
+            ],
+            dtype=torch.float32,
+            device=self.sim_device,
+        ).view(1, 1, -1)
 
         # return self.num_dof, self.num_bodies, self.dof_names, self.body_names
 
@@ -770,6 +905,60 @@ class IsaacSim(BaseSimulator):
         self.contact_forces_history = torch.zeros(
             self.num_envs, self.simulator_config.contact_sensor_history_length, self.num_bodies, 3, device=self.device
         )
+        self.contact_forces = torch.zeros(self.num_envs, self.num_bodies, 3, device=self.device)
+        self.contact_link_force_matrix_w = torch.zeros(
+            self.num_envs,
+            len(self.contact_link_names),
+            len(self.contact_target_names),
+            3,
+            device=self.device,
+        )
+        self.contact_link_force_magnitude = torch.zeros(
+            self.num_envs,
+            len(self.contact_link_names),
+            len(self.contact_target_names),
+            device=self.device,
+        )
+        self.contact_point_force_matrix_w = torch.zeros(
+            self.num_envs,
+            len(self.contact_point_names),
+            len(self.contact_target_names),
+            3,
+            device=self.device,
+        )
+        self.contact_point_force_magnitude = torch.zeros(
+            self.num_envs,
+            len(self.contact_point_names),
+            len(self.contact_target_names),
+            device=self.device,
+        )
+        self.contact_point = torch.zeros(
+            self.num_envs,
+            len(self.contact_point_names),
+            len(self.contact_target_names),
+            dtype=torch.bool,
+            device=self.device,
+        )
+        self.contact_part_force_matrix_w = torch.zeros(
+            self.num_envs,
+            len(self.contact_part_names),
+            len(self.contact_target_names),
+            3,
+            device=self.device,
+        )
+        self.contact_part_force_magnitude = torch.zeros(
+            self.num_envs,
+            len(self.contact_part_names),
+            len(self.contact_target_names),
+            device=self.device,
+        )
+        self.contact_part = torch.zeros(
+            self.num_envs,
+            len(self.contact_part_names),
+            len(self.contact_target_names),
+            dtype=torch.bool,
+            device=self.device,
+        )
 
         # Initialize virtual gantry system after object registry setup
         # Initialize virtual gantry using config
@@ -814,18 +1003,74 @@ class IsaacSim(BaseSimulator):
         self.dof_pos = self._robot.data.joint_pos[:, self.dof_ids]  # (num_envs, num_dof)
         self.dof_vel = self._robot.data.joint_vel[:, self.dof_ids]
 
+        assert self.contact_sensor is not None
         # The body ordering of contact_sensor is different from the body ordering of the robot.
-        self.contact_forces = self.contact_sensor.data.net_forces_w[
+        self.contact_forces[:] = self.contact_sensor.data.net_forces_w[
             :, self._contact_to_robot_body_ids
-        ]  # (num_envs, num_bodies, 3)
+        ]
 
-        # Issue: data.net_forces_w_history is not cleared after a reset.
-        # Solution: We only read the most recent decimation_factor steps.
+        # data.net_forces_w_history is not cleared after reset; only copy recent control steps.
         control_decimation = self.simulator_config.sim.control_decimation
         effective_history_length = min(control_decimation, self.simulator_config.contact_sensor_history_length)
-        self.contact_forces_history[:, :effective_history_length, :, :] = self.contact_sensor.data.net_forces_w_history[
-            :, :effective_history_length, self._contact_to_robot_body_ids
-        ]  # (num_envs, history_length, num_bodies, 3), the first index is the most recent
+        self.contact_forces_history[:, :effective_history_length] = (
+            self.contact_sensor.data.net_forces_w_history[
+                :, :effective_history_length, self._contact_to_robot_body_ids
+            ]
+        )
+
+        if self.use_contact_match:
+            link_net_forces = torch.cat(
+                [self.part_contact_sensors[name].data.net_forces_w for name in self.contact_link_names],
+                dim=1,
+            )
+            if "object" in self.contact_target_names:
+                object_forces = torch.cat(
+                    [
+                        self.part_contact_sensors[name].data.force_matrix_w
+                        for name in self.contact_link_names
+                    ],
+                    dim=1,
+                )
+                if object_forces.shape[2] != 1:
+                    raise RuntimeError(
+                        "Expected one object contact filter, got "
+                        f"{object_forces.shape[2]} filtered targets"
+                    )
+                terrain_forces = link_net_forces.unsqueeze(2) - object_forces
+                link_forces = torch.cat([object_forces, terrain_forces], dim=2)
+            else:
+                link_forces = link_net_forces.unsqueeze(2)
+            self.contact_link_force_matrix_w[:] = link_forces
+            self.contact_link_force_magnitude[:] = torch.norm(link_forces, dim=-1)
+            self.contact_part_force_matrix_w.zero_()
+            self.contact_part_force_matrix_w.index_add_(
+                1,
+                self._contact_link_to_part_ids,
+                self.contact_link_force_matrix_w,
+            )
+            self.contact_part_force_magnitude.zero_()
+            for part_index in range(len(self.contact_part_names)):
+                link_mask = self._contact_link_to_part_ids == part_index
+                if torch.any(link_mask):
+                    self.contact_part_force_magnitude[:, part_index] = (
+                        self.contact_link_force_magnitude[:, link_mask].amax(dim=1)
+                    )
+            self.contact_part[:] = (
+                self.contact_part_force_magnitude
+                > self._contact_target_force_thresholds
+            )
+            self.contact_point_force_matrix_w[:] = self.contact_part_force_matrix_w
+            self.contact_point_force_magnitude[:] = self.contact_part_force_magnitude
+            self.contact_point[:] = self.contact_part
+        else:
+            self.contact_link_force_matrix_w.zero_()
+            self.contact_link_force_magnitude.zero_()
+            self.contact_point_force_matrix_w.zero_()
+            self.contact_point_force_magnitude.zero_()
+            self.contact_point.zero_()
+            self.contact_part_force_matrix_w.zero_()
+            self.contact_part_force_magnitude.zero_()
+            self.contact_part.zero_()
 
         self._rigid_body_pos = self._robot.data.body_pos_w[:, self.body_ids, :]
         self._rigid_body_rot = self._robot.data.body_quat_w[:, self.body_ids][

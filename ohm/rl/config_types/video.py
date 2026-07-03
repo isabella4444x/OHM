@@ -95,6 +95,15 @@ class VideoConfig:
     interval: int = 10
     """Record video every N episodes. Set to 1 to record every episode."""
 
+    continuous: bool = False
+    """Record one continuous video across episode resets."""
+
+    auto_start: bool = True
+    """Start from episode callbacks. Disable for explicit step-trigger recording."""
+
+    video_length: int = 0
+    """Maximum frames in a continuous video. Zero means no frame limit."""
+
     width: int = 640
     """Video frame width in pixels."""
 

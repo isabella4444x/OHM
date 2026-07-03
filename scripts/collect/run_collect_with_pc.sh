@@ -24,13 +24,16 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
 
-CHECKPOINT="${CHECKPOINT:-logs/rl/largebox/model_12000.pt}"
-MOTION_FILE="${MOTION_FILE:-data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz}"
-OUTPUT_DIR="${OUTPUT_DIR:-data/collect/raw/largebox_pc_smoke}"
-TOTAL_STEPS="${TOTAL_STEPS:-300}"
+CHECKPOINT="${CHECKPOINT:-logs/experts/sub3_woodchair_002_mj_w_obj/model_29999.pt}"
+MOTION_FILE="${MOTION_FILE:-}"
+OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-}"
+
+OUTPUT_DIR="${OUTPUT_DIR:-data/collect/raw/woodchair_002}"
+TOTAL_STEPS="${TOTAL_STEPS:-10000}"
+MAX_SIM_STEPS="${MAX_SIM_STEPS:-}"
 NUM_ENVS="${NUM_ENVS:-4}"
 HEADLESS="${HEADLESS:-True}"
-ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-2.5}"
+ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-}"
 COLLECT_CAMERA_TIMESERIES="${COLLECT_CAMERA_TIMESERIES:-True}"
 COLLECT_OBSERVATION_POINTCLOUD="${COLLECT_OBSERVATION_POINTCLOUD:-True}"
 SAVE_EGO_CAMERA_FIRST_FRAME="${SAVE_EGO_CAMERA_FIRST_FRAME:-True}"
@@ -43,7 +46,8 @@ case "${USE_TERRAIN,,}" in
   *) echo "USE_TERRAIN must be true/false or 1/0" >&2; exit 2 ;;
 esac
 VIDEO_ENABLED="${VIDEO_ENABLED:-True}"
-VIDEO_INTERVAL="${VIDEO_INTERVAL:-1}"
+VIDEO_LENGTH="${VIDEO_LENGTH:-150}"
+VIDEO_INTERVAL="${VIDEO_INTERVAL:-2000}"
 VIDEO_WIDTH="${VIDEO_WIDTH:-1280}"
 VIDEO_HEIGHT="${VIDEO_HEIGHT:-720}"
 VIDEO_CAMERA_POS="${VIDEO_CAMERA_POS:-2.5,-2.5,1.6}"
@@ -54,6 +58,18 @@ case "${HEADLESS,,}" in
   false|0) HEADLESS_TYRO=False; export HEADLESS=0 ;;
   *) echo "HEADLESS must be true/false or 1/0" >&2; exit 2 ;;
 esac
+
+for value_name in TOTAL_STEPS VIDEO_LENGTH VIDEO_INTERVAL; do
+  value="${!value_name}"
+  if ! [[ "$value" =~ ^[1-9][0-9]*$ ]]; then
+    echo "$value_name must be a positive integer, got '$value'" >&2
+    exit 2
+  fi
+done
+if [[ -n "$MAX_SIM_STEPS" ]] && ! [[ "$MAX_SIM_STEPS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "MAX_SIM_STEPS must be empty or a positive integer" >&2
+  exit 2
+fi
 
 bool_flag() {
   local value="${1,,}"
@@ -73,11 +89,19 @@ while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$VIDEO_ENABLED" "--collect.record-video" "--collect.no-record-video")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$USE_TERRAIN" "--collect.use-terrain" "--collect.no-use-terrain")
 
+ENV_OVERRIDE_ARGS=()
+[[ -n "$MOTION_FILE" ]] && ENV_OVERRIDE_ARGS+=(--command.setup-terms.motion-command.params.motion-config.motion-file "$MOTION_FILE")
+[[ -n "$OBJECT_URDF_FILE" ]] && ENV_OVERRIDE_ARGS+=(--robot.object.object_urdf_path "$OBJECT_URDF_FILE")
+[[ -n "$ISAAC_ENV_SPACING" ]] && ENV_OVERRIDE_ARGS+=(--simulator.config.scene.env-spacing "$ISAAC_ENV_SPACING")
+[[ -n "$MAX_SIM_STEPS" ]] && ENV_OVERRIDE_ARGS+=(--collect.config.max-sim-steps "$MAX_SIM_STEPS")
+
 echo "Collecting PC rollouts..."
 echo "Checkpoint: $CHECKPOINT"
-echo "Motion file: $MOTION_FILE"
+echo "Motion file: ${MOTION_FILE:-from checkpoint config}"
+echo "Object URDF: ${OBJECT_URDF_FILE:-from checkpoint config}"
 echo "Output dir: $OUTPUT_DIR"
 echo "Total steps: $TOTAL_STEPS"
+echo "Max sim steps: ${MAX_SIM_STEPS:-auto from total target and motion lengths}"
 echo "Num envs: $NUM_ENVS"
 echo "Headless: $HEADLESS_TYRO"
 echo "Camera timeseries: $COLLECT_CAMERA_TIMESERIES"
@@ -85,6 +109,7 @@ echo "Observation pointcloud: $COLLECT_OBSERVATION_POINTCLOUD"
 echo "Use terrain: $USE_TERRAIN"
 echo "Observation points: total=$NUM_OBSERVATION_POINTS object=$NUM_OBJECT_OBSERVATION_POINTS terrain=$NUM_TERRAIN_OBSERVATION_POINTS"
 echo "Video enabled: $VIDEO_ENABLED"
+echo "Video length/interval: $VIDEO_LENGTH/$VIDEO_INTERVAL steps"
 
 IFS=',' read -r -a video_camera_pos <<< "$VIDEO_CAMERA_POS"
 IFS=',' read -r -a video_camera_target <<< "$VIDEO_CAMERA_TARGET"
@@ -95,13 +120,13 @@ fi
 
 python -m ohm.collect.play_collect_data_with_pc \
   --checkpoint "$CHECKPOINT" \
-  --command.setup-terms.motion-command.params.motion-config.motion-file "$MOTION_FILE" \
   --collect.config.output-dir "$OUTPUT_DIR" \
   --collect.config.total-steps "$TOTAL_STEPS" \
   "${COLLECT_FLAGS[@]}" \
   --collect.num-observation-points "$NUM_OBSERVATION_POINTS" \
   --collect.num-object-observation-points "$NUM_OBJECT_OBSERVATION_POINTS" \
   --collect.num-terrain-observation-points "$NUM_TERRAIN_OBSERVATION_POINTS" \
+  --collect.video-length "$VIDEO_LENGTH" \
   --collect.video-interval "$VIDEO_INTERVAL" \
   --collect.video-width "$VIDEO_WIDTH" \
   --collect.video-height "$VIDEO_HEIGHT" \
@@ -110,5 +135,5 @@ python -m ohm.collect.play_collect_data_with_pc \
   --training.num-envs "$NUM_ENVS" \
   --training.headless "$HEADLESS_TYRO" \
   --training.export-onnx False \
-  --simulator.config.scene.env-spacing "$ISAAC_ENV_SPACING" \
+  "${ENV_OVERRIDE_ARGS[@]}" \
   "$@"

@@ -34,12 +34,14 @@ object_state_dr_at_setup = {
             "static_friction_range": [0.1, 0.6],
             "dynamic_friction_range": [0.1, 0.6],
             "restitution_range": [0.0, 1.0],
+            "enabled": True,
         },
     ),
     "randomize_object_rigid_body_mass_startup": RandomizationTermCfg(
         func="ohm.rl.managers.randomization.terms.locomotion:randomize_object_rigid_body_mass_startup",
         params={
             "mass_distribution_params": [1.0, 4.0],
+            "enabled": True,
         },
     ),
     "randomize_object_rigid_body_inertia_startup": RandomizationTermCfg(
@@ -54,8 +56,24 @@ object_state_dr_at_setup = {
                 "Ixy": [1.0, 1.0],
                 "Iyz": [1.0, 1.0],
                 "Ixz": [1.0, 1.0],
-            }
+            },
+            "enabled": True,
         },
+    ),
+}
+
+simple_object_scale_dr_at_setup = {
+    "setup_action_delay_buffers": RandomizationTermCfg(
+        func="ohm.rl.managers.randomization.terms.locomotion:setup_action_delay_buffers",
+        params={"ctrl_delay_step_range": [0, 0], "enabled": False},
+    ),
+    "scale_object_rigid_body_mass_startup": RandomizationTermCfg(
+        func="ohm.rl.managers.randomization.terms.locomotion:scale_object_rigid_body_mass_startup",
+        params={"object_mass_scale_range": [0.9, 1.1]},
+    ),
+    "scale_object_rigid_body_friction_startup": RandomizationTermCfg(
+        func="ohm.rl.managers.randomization.terms.locomotion:scale_object_rigid_body_friction_startup",
+        params={"object_friction_scale_range": [0.8, 1.2]},
     ),
 }
 
@@ -140,4 +158,21 @@ g1_29dof_wbt_randomization_w_object = RandomizationManagerCfg(
     },
 )
 
-__all__ = ["g1_29dof_wbt_randomization", "g1_29dof_wbt_randomization_w_object"]
+g1_29dof_wbt_simple_randomization_w_object = RandomizationManagerCfg(
+    setup_terms={**simple_object_scale_dr_at_setup},
+    reset_terms={},
+    step_terms={},
+)
+
+g1_29dof_wbt_minimal_randomization = RandomizationManagerCfg(
+    setup_terms={},
+    reset_terms={},
+    step_terms={},
+)
+
+__all__ = [
+    "g1_29dof_wbt_randomization",
+    "g1_29dof_wbt_randomization_w_object",
+    "g1_29dof_wbt_simple_randomization_w_object",
+    "g1_29dof_wbt_minimal_randomization",
+]

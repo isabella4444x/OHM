@@ -79,13 +79,19 @@ def run_eval_with_tyro(
         algo.export(onnx_file_path=exported_onnx_path)  # type: ignore[attr-defined]
         logger.info(f"Exported policy as onnx to: {exported_onnx_path}")
 
-    algo.evaluate_policy(
-        max_eval_steps=tyro_config.training.max_eval_steps,
-    )
+    try:
+        algo.evaluate_policy(
+            max_eval_steps=tyro_config.training.max_eval_steps,
+            progress_interval=tyro_config.training.eval_progress_interval,
+        )
+    finally:
+        # Flush a continuous recording even when evaluation ends before its frame limit.
+        video_recorder = getattr(env.simulator, "video_recorder", None)
+        if video_recorder is not None:
+            video_recorder.cleanup()
 
-    # Cleanup simulation app
-    if simulation_app:
-        close_simulation_app(simulation_app)
+        if simulation_app:
+            close_simulation_app(simulation_app)
 
 
 def main() -> None:

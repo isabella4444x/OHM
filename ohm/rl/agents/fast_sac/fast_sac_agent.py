@@ -1008,12 +1008,15 @@ class FastSACAgent(BaseAlgo):
                 self.obs_normalizer.train()
 
     @torch.no_grad()
-    def evaluate_policy(self, max_eval_steps: int | None = None):
+    def evaluate_policy(self, max_eval_steps: int | None = None, progress_interval: int = 0):
         self._create_eval_callbacks()
         self._pre_evaluate_policy()
 
         obs = self.env.reset()
 
+        completed_steps = 0
+        last_logged_step = 0
+        total_steps_label = str(max_eval_steps) if max_eval_steps is not None else "?"
         for step in itertools.islice(itertools.count(), max_eval_steps):
             if self.obs_normalization:
                 normalized_obs = self.obs_normalizer(obs, update=False)
@@ -1028,8 +1031,15 @@ class FastSACAgent(BaseAlgo):
             obs, _, _, _ = self.env.step(actor_state["actions"])
             actor_state["obs"] = obs
             actor_state = self._post_eval_env_step(actor_state)
+            completed_steps = step + 1
+            if progress_interval > 0 and completed_steps % progress_interval == 0:
+                logger.info(f"Eval progress: {completed_steps}/{total_steps_label}")
+                last_logged_step = completed_steps
             if actor_state.get("stop", False):
                 break
+
+        if progress_interval > 0 and completed_steps > 0 and completed_steps != last_logged_step:
+            logger.info(f"Eval progress: {completed_steps}/{total_steps_label}")
 
         self._post_evaluate_policy()
 

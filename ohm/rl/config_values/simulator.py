@@ -28,6 +28,9 @@ isaacsim = SimulatorConfig(
             render_interval=4,
         ),
         contact_sensor_history_length=3,
+        use_contact_match=False,
+        contact_sensor_force_threshold=10.0,
+        contact_sensor_force_thresholds={"object": 5.0, "terrain": 10.0},
     ),
 )
 

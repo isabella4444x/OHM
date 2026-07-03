@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import io
+import os
 import tarfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -87,13 +88,18 @@ class ProcessedDistillEpisode:
 
 
 class RolloutTarWriter:
-    """Write multiple rollout episodes into one uncompressed data.tar."""
+    """Atomically write multiple rollout episodes into one uncompressed data.tar."""
 
     def __init__(self, output_dir: str | Path):
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.tar_path = self.output_dir / "data.tar"
-        self._tar = tarfile.open(self.tar_path, mode="w")
+        self.incomplete_tar_path = self.output_dir / "data.tar.incomplete"
+        self.tar_path.unlink(missing_ok=True)
+        (self.output_dir / "metadata.json").unlink(missing_ok=True)
+        self.incomplete_tar_path.unlink(missing_ok=True)
+        self._tar = tarfile.open(self.incomplete_tar_path, mode="w")
+        self._committed = False
         self.episode_lengths: list[int] = []
         self.channel_specs: dict[str, dict[str, object]] = {}
 
@@ -119,7 +125,13 @@ class RolloutTarWriter:
         )
 
     def close(self, metadata: dict[str, object] | None = None) -> Path:
+        if self._committed:
+            return self.tar_path
         self._tar.close()
+        with self.incomplete_tar_path.open("rb") as archive_file:
+            os.fsync(archive_file.fileno())
+        os.replace(self.incomplete_tar_path, self.tar_path)
+        self._committed = True
         summary = {
             "format": "ohm.rollout_tar.v2",
             "data_file": "data.tar",
@@ -129,8 +141,21 @@ class RolloutTarWriter:
             "channels": self.channel_specs,
             **(metadata or {}),
         }
-        (self.output_dir / "metadata.json").write_text(json.dumps(summary, indent=2))
+        metadata_path = self.output_dir / "metadata.json"
+        incomplete_metadata_path = self.output_dir / "metadata.json.incomplete"
+        incomplete_metadata_path.write_text(json.dumps(summary, indent=2))
+        os.replace(incomplete_metadata_path, metadata_path)
         return self.tar_path
+
+    def abort(self) -> None:
+        """Close and discard an archive that was not committed successfully."""
+        if self._committed:
+            return
+        try:
+            self._tar.close()
+        finally:
+            self.incomplete_tar_path.unlink(missing_ok=True)
+            (self.output_dir / "metadata.json.incomplete").unlink(missing_ok=True)
 
     def _add_bytes(self, name: str, value: bytes) -> None:
         info = tarfile.TarInfo(name=name)
@@ -139,13 +164,18 @@ class RolloutTarWriter:
 
 
 def iter_rollout_tar(path: str | Path) -> Iterator[RawRolloutEpisode]:
-    """Iterate rollout episodes from a data.tar file."""
+    """Iterate raw directory-style or processed WebDataset-style tar samples."""
     with tarfile.open(path, mode="r") as archive:
         grouped: dict[str, dict[str, tarfile.TarInfo]] = {}
         for member in archive.getmembers():
-            if not member.isfile() or "/" not in member.name:
+            if not member.isfile():
                 continue
-            key, name = member.name.split("/", 1)
+            if "/" in member.name:
+                key, name = member.name.split("/", 1)
+            elif "." in member.name and not member.name.startswith("_"):
+                key, name = member.name.split(".", 1)
+            else:
+                continue
             grouped.setdefault(key, {})[name] = member
         for key in sorted(grouped):
             members = grouped[key]

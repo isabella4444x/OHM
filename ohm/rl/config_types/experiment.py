@@ -81,6 +81,9 @@ class TrainingConfig:
     max_eval_steps: int | None = None
     """Maximum number of evaluation steps (None for unlimited)."""
 
+    eval_progress_interval: int = 0
+    """Print evaluation progress every N steps. Zero disables progress logging."""
+
     export_onnx: bool = True
     """Export policy as ONNX model."""
 
@@ -178,38 +181,24 @@ class ExperimentConfig:
         )
 
     def get_eval_config(self) -> ExperimentConfig:
-        # Create eval spawn config with overrides
-        eval_spawn_cfg = dataclasses.replace(
-            self.terrain.terrain_term.spawn,
-            randomize_tiles=self.eval_overrides.randomize_tiles,
-            xy_offset_range=self.eval_overrides.xy_offset_range,
-        )
+        # Keep the training simulator, terrain, task, and manager configs intact.
+        # Evaluation may change execution-only settings, but policy dynamics must
+        # continue to come from the checkpoint's embedded experiment config.
+        eval_logger = self.logger
+        if self.eval_overrides.disable_logger:
+            eval_logger = dataclasses.replace(
+                ohm.rl.config_values.logger.disabled,
+                video=self.logger.video,
+            )
 
         return dataclasses.replace(
             self,
-            terrain=dataclasses.replace(
-                self.terrain,
-                terrain_term=dataclasses.replace(
-                    self.terrain.terrain_term,
-                    spawn=eval_spawn_cfg,
-                ),
-            ),
-            simulator=dataclasses.replace(
-                self.simulator,
-                config=dataclasses.replace(
-                    self.simulator.config,
-                    sim=dataclasses.replace(
-                        self.simulator.config.sim,
-                        max_episode_length_s=self.eval_overrides.max_episode_length_s,
-                    ),
-                ),
-            ),
             training=dataclasses.replace(
                 self.training,
                 headless=self.eval_overrides.headless,
                 num_envs=self.eval_overrides.num_envs,
             ),
-            logger=ohm.rl.config_values.logger.disabled if self.eval_overrides.disable_logger else self.logger,
+            logger=eval_logger,
         )
 
     def save_config(self, path: str) -> None:

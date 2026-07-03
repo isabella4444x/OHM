@@ -125,6 +125,123 @@ def object_global_ref_orientation_error_exp(env: WholeBodyTrackingManager, sigma
     return torch.exp(-error / sigma**2)
 
 
+def _aligned_binary_contacts(
+    env: WholeBodyTrackingManager,
+    force_threshold: float | None = None,
+    force_thresholds: dict[str, float] | None = None,
+    part_names: list[str] | None = None,
+    target_names: list[str] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return aligned ``(desired, actual)`` binary contact tensors."""
+    simulator = env.simulator
+    if not getattr(simulator, "use_contact_match", False):
+        return None
+
+    motion_command = _get_motion_command_and_assert_type(env)
+    target_contact = motion_command.contact
+    motion_part_names = list(getattr(motion_command.motion, "contact_part_names", []))
+    motion_target_names = list(getattr(motion_command.motion, "contact_target_names", []))
+    motion_point_names = list(getattr(motion_command.motion, "contact_point_names", []))
+    if target_contact.numel() == 0 or not motion_part_names or not motion_target_names:
+        return None
+
+    simulator_part_names = list(getattr(simulator, "contact_part_names", []))
+    simulator_target_names = list(getattr(simulator, "contact_target_names", []))
+    simulator_point_names = list(getattr(simulator, "contact_point_names", []))
+    if motion_point_names != simulator_point_names:
+        raise RuntimeError(
+            "Contact annotation points do not match the simulator canonical points. "
+            "Re-run scripts/retarget/run_process_contact.sh for this motion. "
+            f"motion={motion_point_names}, simulator={simulator_point_names}"
+        )
+    selected_parts = part_names or [name for name in motion_part_names if name in simulator_part_names]
+    selected_targets = target_names or [name for name in motion_target_names if name in simulator_target_names]
+    if not selected_parts or not selected_targets:
+        return None
+
+    simulator_part_ids = torch.tensor(
+        [simulator_part_names.index(name) for name in selected_parts],
+        dtype=torch.long,
+        device=env.device,
+    )
+    motion_part_ids = torch.tensor(
+        [motion_part_names.index(name) for name in selected_parts],
+        dtype=torch.long,
+        device=env.device,
+    )
+    simulator_target_ids = torch.tensor(
+        [simulator_target_names.index(name) for name in selected_targets],
+        dtype=torch.long,
+        device=env.device,
+    )
+    motion_target_ids = torch.tensor(
+        [motion_target_names.index(name) for name in selected_targets],
+        dtype=torch.long,
+        device=env.device,
+    )
+
+    fallback_threshold = (
+        simulator.simulator_config.contact_sensor_force_threshold
+        if force_threshold is None else force_threshold
+    )
+    if force_thresholds is not None:
+        configured_thresholds = force_thresholds
+    elif force_threshold is not None:
+        configured_thresholds = {}
+    else:
+        configured_thresholds = simulator.simulator_config.contact_sensor_force_thresholds
+    threshold = torch.tensor(
+        [configured_thresholds.get(name, fallback_threshold) for name in selected_targets],
+        dtype=simulator.contact_part_force_magnitude.dtype,
+        device=env.device,
+    ).view(1, 1, -1)
+    actual_contact = simulator.contact_part_force_magnitude.index_select(
+        1, simulator_part_ids
+    ).index_select(2, simulator_target_ids) > threshold
+    desired_contact = target_contact.index_select(1, motion_part_ids).index_select(
+        2, motion_target_ids
+    )
+    return desired_contact, actual_contact
+
+
+def contact_mismatch(
+    env: WholeBodyTrackingManager,
+    force_threshold: float | None = None,
+    force_thresholds: dict[str, float] | None = None,
+    part_names: list[str] | None = None,
+    target_names: list[str] | None = None,
+) -> torch.Tensor:
+    """Return the fraction of actual contacts that mismatch the desired labels."""
+    contacts = _aligned_binary_contacts(
+        env, force_threshold, force_thresholds, part_names, target_names
+    )
+    if contacts is None:
+        return torch.zeros(env.num_envs, dtype=torch.float32, device=env.device)
+    desired_contact, actual_contact = contacts
+    return (actual_contact != desired_contact).float().mean(dim=(1, 2))
+
+
+def contact_correctness(
+    env: WholeBodyTrackingManager,
+    force_threshold: float | None = None,
+    force_thresholds: dict[str, float] | None = None,
+    part_names: list[str] | None = None,
+    target_names: list[str] | None = None,
+) -> torch.Tensor:
+    """Reward desired-positive contacts that are present in simulation.
+
+    This implements ``sum(desired == actual)`` only where ``desired == 1``.
+    The reward manager applies the configured term weight and environment dt.
+    """
+    contacts = _aligned_binary_contacts(
+        env, force_threshold, force_thresholds, part_names, target_names
+    )
+    if contacts is None:
+        return torch.zeros(env.num_envs, dtype=torch.float32, device=env.device)
+    desired_contact, actual_contact = contacts
+    return (desired_contact & actual_contact).float().sum(dim=(1, 2))
+
+
 # ================================================================================================
 # Undesired Contacts Rewards
 # ================================================================================================

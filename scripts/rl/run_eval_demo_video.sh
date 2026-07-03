@@ -13,8 +13,10 @@ done
 SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." >/dev/null && pwd)"
 
-CHECKPOINT="${CHECKPOINT:-logs/rl/largebox/model_12000.pt}"
-MOTION_FILE="${MOTION_FILE:-data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz}"
+CHECKPOINT="${CHECKPOINT:-logs/experts/sub2_trashcan_010_mj_w_obj/model_12000.pt}"
+MOTION_FILE="${MOTION_FILE:-data/retargeting/converted_res/object_interaction/sub2_trashcan_010_mj_w_obj.npz}"
+OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/objects/trashcan/trashcan.urdf}"
+
 NUM_ENVS="${NUM_ENVS:-4}"
 MAX_EVAL_STEPS="${MAX_EVAL_STEPS:-2000}"
 HEADLESS="${HEADLESS:-True}"
@@ -87,6 +89,7 @@ python -m ohm.rl.eval_agent \
   logger:"$LOGGER_PRESET" \
   simulator.config.viewer.camera:fixed-camera-config \
   logger.video.camera:fixed-camera-config \
+  --robot.object.object_urdf_path "$OBJECT_URDF_FILE" \
   --training.headless "$HEADLESS_TYRO" \
   --training.num-envs "$NUM_ENVS" \
   --training.max-eval-steps "$MAX_EVAL_STEPS" \

@@ -101,7 +101,7 @@ class BaseAlgo:
         raise NotImplementedError
 
     @torch.no_grad()
-    def evaluate_policy(self, max_eval_steps: int | None = None):
+    def evaluate_policy(self, max_eval_steps: int | None = None, progress_interval: int = 0):
         raise NotImplementedError
 
     def save(self, path=None, name="last.ckpt"):
