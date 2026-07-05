@@ -13,7 +13,7 @@ done
 SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." >/dev/null && pwd)"
 
-CHECKPOINT="${CHECKPOINT:-logs/experts/sub2_trashcan_010_mj_w_obj/model_12000.pt}"
+CHECKPOINT="${CHECKPOINT:-logs/rl/WholeBodyTracking/20260703_101928-g1_29dof_wbt_trashcan_interaction_contact_dr_both-locomotion/model_12000.pt}"
 MOTION_FILE="${MOTION_FILE:-data/retargeting/converted_res/object_interaction/sub2_trashcan_010_mj_w_obj.npz}"
 OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/objects/trashcan/trashcan.urdf}"
 

@@ -665,10 +665,6 @@ class MotionCommand(CommandTermBase):
 
         self.init_buffers()
 
-        # 6. visualization markers for isaacsim
-        if self._env.viewer and self._env.simulator.get_simulator_type() == SimulatorType.ISAACSIM:
-            self._setup_visualization_markers_for_isaacsim()
-
     def reset(self, env_ids: torch.Tensor | None) -> None:
         """called per reset_idx, reset timesteps and robot/object poses."""
         env_ids = self._ensure_index_tensor(env_ids)
@@ -1516,49 +1512,52 @@ class MotionCommand(CommandTermBase):
         segments = self._build_transition_segments(start_state, target_state, alphas, alphas_joint, alphas_body)
         self._apply_transition_segments(segments, prepend=prepend)
 
-    def _setup_visualization_markers_for_isaacsim(self):
+    def _visualize_trajectories(self):
+        if getattr(self, "_traj_visualizer", None) is not None:
+            return
+
+        import isaaclab.sim as sim_utils
         from isaaclab.markers import VisualizationMarkers
-        from isaaclab.markers.config import FRAME_MARKER_CFG, RAY_CASTER_MARKER_CFG
+        from isaaclab.markers import VisualizationMarkersCfg
 
-        visualization_markers_cfg = FRAME_MARKER_CFG.replace(
-            prim_path="/Visuals/Command/real_robot",
+        trajectory_bodies = (
+            "left_wrist_yaw_link",
+            "right_wrist_yaw_link",
+            "left_ankle_roll_link",
+            "right_ankle_roll_link",
         )
-        visualization_markers_cfg.markers["frame"].scale = (0.2, 0.2, 0.2)
-        real_robot_visualizer = VisualizationMarkers(visualization_markers_cfg)
+        robot_body_names = self._env.simulator._body_list  # type: ignore[attr-defined]
+        missing_bodies = [name for name in trajectory_bodies if name not in robot_body_names]
+        if missing_bodies:
+            logger.warning("Skipping trajectory visualization; missing robot bodies: {}", missing_bodies)
+            self._traj_visualizer = None
+            return
 
-        visualization_markers_cfg = FRAME_MARKER_CFG.replace(
-            prim_path="/Visuals/Command/motion_robot",
+        traj_marker_cfg = VisualizationMarkersCfg(
+            prim_path="/Visuals/ReferenceTrajectories",
+            markers={
+                "hand": sim_utils.SphereCfg(
+                    radius=0.008,
+                    visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(1.0, 1.0, 0.0)),
+                ),
+                "ankle": sim_utils.SphereCfg(
+                    radius=0.008,
+                    visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.0, 1.0, 0.0)),
+                ),
+            },
         )
-        visualization_markers_cfg.markers["frame"].scale = (0.2, 0.2, 0.2)
-        motion_robot_visualizer = VisualizationMarkers(visualization_markers_cfg)
-        self.visualization_markers = {
-            "real_robot": real_robot_visualizer,
-            "motion_robot": motion_robot_visualizer,
-        }
-
-        for body_names in self.motion_cfg.body_names_to_track:
-            visualization_markers_cfg = RAY_CASTER_MARKER_CFG.replace(
-                prim_path=f"/Visuals/Command/motion_robot_body/motion_{body_names}",
-            )
-            visualization_markers_cfg.markers["hit"].radius = 0.03
-            visualization_markers_cfg.markers["hit"].visual_material.diffuse_color = (0.0, 1.0, 0.0)
-            self.visualization_markers[f"motion_{body_names}"] = VisualizationMarkers(visualization_markers_cfg)
-
-        if self.motion.has_object:
-            visualization_markers_cfg = FRAME_MARKER_CFG.replace(
-                prim_path="/Visuals/Command/real_object",
-            )
-            visualization_markers_cfg.markers["frame"].scale = (0.2, 0.2, 0.2)
-            real_object_visualizer = VisualizationMarkers(visualization_markers_cfg)
-
-            visualization_markers_cfg = FRAME_MARKER_CFG.replace(
-                prim_path="/Visuals/Command/motion_object",
-            )
-            visualization_markers_cfg.markers["frame"].scale = (0.2, 0.2, 0.2)
-            motion_object_visualizer = VisualizationMarkers(visualization_markers_cfg)
-
-            self.visualization_markers["real_object"] = real_object_visualizer
-            self.visualization_markers["motion_object"] = motion_object_visualizer
+        self._traj_visualizer = VisualizationMarkers(traj_marker_cfg)
+        body_indices = torch.tensor(
+            [robot_body_names.index(name) for name in trajectory_bodies],
+            dtype=torch.long,
+            device=self.device,
+        )
+        traj_pos_w = self.motion.body_pos_w[:, body_indices].unsqueeze(0)
+        traj_pos_w = traj_pos_w + self._env.simulator.scene.env_origins[:, None, None, :]
+        marker_indices = torch.tensor([0, 0, 1, 1], device=self.device).repeat(
+            self.num_envs * self.motion.time_step_total
+        )
+        self._traj_visualizer.visualize(traj_pos_w.reshape(-1, 3), marker_indices=marker_indices)
 
     def _ensure_index_tensor(self, env_ids: torch.Tensor | None) -> torch.Tensor:
         if env_ids is None:
