@@ -354,7 +354,21 @@ class IsaacSim(BaseSimulator):
             self.contact_target_names.append("object")
             # URDF objects are spawned below an Xform root; PhysX filtering must
             # target the rigid link rather than the non-rigid /Object container.
-            self._contact_filter_prim_paths.append("/World/envs/env_.*/Object/.*_link")
+            if self.robot_config.object.is_terrain:
+                object_urdf = resolve_data_file_path(self.robot_config.object.object_urdf_path)
+                root = ET.parse(object_urdf).getroot()
+                terrain_links = [
+                    link.get("name")
+                    for link in root.findall("link")
+                    if link.get("name") and link.find("collision") is not None
+                ]
+                if not terrain_links:
+                    raise ValueError(f"Terrain URDF has no collidable links: {object_urdf}")
+                self._contact_filter_prim_paths.extend(
+                    f"/World/envs/env_.*/Object/{link_name}" for link_name in terrain_links
+                )
+            else:
+                self._contact_filter_prim_paths.append("/World/envs/env_.*/Object/.*_link")
         self.contact_target_names.append("terrain")
 
         global_contact_sensor_config = ContactSensorCfg(
@@ -469,15 +483,18 @@ class IsaacSim(BaseSimulator):
             # Resolve the object asset urdf path using importlib.resources
             object_asset_urdf_path = resolve_data_file_path(self.robot_config.object.object_urdf_path)
             object_name = "object"  # hardcoded object name
-            object_cfg = RigidObjectCfg(
+            object_is_terrain = self.robot_config.object.is_terrain
+            asset_cfg_cls = ArticulationCfg if object_is_terrain else RigidObjectCfg
+            object_cfg = asset_cfg_cls(
                 prim_path=f"/World/envs/env_.*/Object",
                 spawn=sim_utils.UrdfFileCfg(
-                    fix_base=False,
+                    fix_base=object_is_terrain,
+                    merge_fixed_joints=not object_is_terrain,
                     replace_cylinders_with_capsules=True,
                     asset_path=object_asset_urdf_path,
                     activate_contact_sensors=self.activate_contact_sensors,
                     rigid_props=sim_utils.RigidBodyPropertiesCfg(
-                        disable_gravity=False,
+                        disable_gravity=object_is_terrain,
                         retain_accelerations=False,
                         linear_damping=0.01,
                         angular_damping=0.01,
@@ -494,12 +511,21 @@ class IsaacSim(BaseSimulator):
                         gains=sim_utils.UrdfConverterCfg.JointDriveCfg.PDGainsCfg(stiffness=0, damping=0)
                     ),
                 ),
-                init_state=RigidObjectCfg.InitialStateCfg(
-                    pos=(0.0, 0.0, 0.5),
+                init_state=asset_cfg_cls.InitialStateCfg(
+                    # Movable interaction objects historically start at z=0.5.
+                    # Terrain meshes are authored in world coordinates with their
+                    # lowest surface at z=0 and must not inherit that offset.
+                    pos=(0.0, 0.0, 0.0 if object_is_terrain else 0.5),
+                    **({"joint_pos": {}, "joint_vel": {}} if object_is_terrain else {}),
                 ),
+                **({"actuators": {}} if object_is_terrain else {}),
             )
-            self._object = RigidObject(object_cfg)
-            self.scene.rigid_objects[object_name] = self._object
+            if object_is_terrain:
+                self._object = Articulation(object_cfg)
+                self.scene.articulations[object_name] = self._object
+            else:
+                self._object = RigidObject(object_cfg)
+                self.scene.rigid_objects[object_name] = self._object
             if self.simulator_config.randomize_object_scale:
                 if self.simulator_config.scene.replicate_physics:
                     raise ValueError(
@@ -513,10 +539,22 @@ class IsaacSim(BaseSimulator):
                     for axis in ("x", "y", "z")
                 }
                 from isaacsim.core.utils.stage import get_current_stage
-                from pxr import Gf, UsdGeom
+                from pxr import Gf, Usd, UsdGeom
 
                 stage = get_current_stage()
                 object_paths = sim_utils.find_matching_prim_paths(self._object.cfg.prim_path)
+                if object_is_terrain:
+                    from pxr import UsdPhysics
+
+                    # Preserve the URDF links as separate rigid bodies and give every
+                    # terrain element in every environment its own XYZ sample.
+                    object_paths = [
+                        str(prim.GetPath())
+                        for root_path in object_paths
+                        for prim in Usd.PrimRange(stage.GetPrimAtPath(root_path))
+                        if prim.HasAPI(UsdPhysics.RigidBodyAPI)
+                        and prim.GetName() != "world"
+                    ]
                 bounds = torch.tensor(
                     [scale_range[axis] for axis in ("x", "y", "z")], dtype=torch.float32
                 )
@@ -544,7 +582,7 @@ class IsaacSim(BaseSimulator):
                     device=self.device,
                 )
                 logger.info(
-                    "Applied per-environment object XYZ scales: min={} max={} samples={}",
+                    "Applied per-body object/terrain XYZ scales: min={} max={} samples={}",
                     self.object_scale_factors.amin(dim=0).tolist(),
                     self.object_scale_factors.amax(dim=0).tolist(),
                     self.object_scale_factors[: min(4, len(object_paths))].tolist(),
@@ -1031,11 +1069,10 @@ class IsaacSim(BaseSimulator):
                     ],
                     dim=1,
                 )
+                # A terrain object can contain several rigid links. They are one
+                # semantic contact target, so add their force vectors together.
                 if object_forces.shape[2] != 1:
-                    raise RuntimeError(
-                        "Expected one object contact filter, got "
-                        f"{object_forces.shape[2]} filtered targets"
-                    )
+                    object_forces = object_forces.sum(dim=2, keepdim=True)
                 terrain_forces = link_net_forces.unsqueeze(2) - object_forces
                 link_forces = torch.cat([object_forces, terrain_forces], dim=2)
             else:

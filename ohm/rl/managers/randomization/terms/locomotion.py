@@ -1073,13 +1073,18 @@ def scale_object_rigid_body_friction_startup(
     object_asset = simulator.scene["object"]
     env_ids_cpu = idx.to(device="cpu", dtype=torch.long)
     materials = object_asset.root_physx_view.get_material_properties()
-    scales = torch.empty((env_ids_cpu.numel(), 1, 1), device="cpu").uniform_(
+    # Sample every collider/body independently. For a conventional single-body
+    # object the middle dimension is one; multi-link terrain gets one factor per
+    # material slot instead of sharing one factor across all boxes.
+    scales = torch.empty(
+        (env_ids_cpu.numel(), materials.shape[1], 1), device="cpu"
+    ).uniform_(
         float(object_friction_scale_range[0]),
         float(object_friction_scale_range[1]),
     )
     materials[env_ids_cpu, :, :2] *= scales
     object_asset.root_physx_view.set_material_properties(materials, env_ids_cpu)
-    env.object_friction_scales = scales[:, 0, 0].to(env.device)
+    env.object_friction_scales = scales[..., 0].to(env.device)
     logger.info(
         "[Randomization] Object friction scales: min={:.3f}, max={:.3f}",
         float(scales.min()),

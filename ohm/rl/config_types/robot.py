@@ -74,6 +74,8 @@ class RobotForceControlConfig:
 @dataclass(frozen=True)
 class ObjectConfig:
     object_urdf_path: str | None = None
+    is_terrain: bool = False
+    """Treat a multi-link URDF as fixed terrain instead of one movable rigid object."""
 
 
 @dataclass(frozen=True)
