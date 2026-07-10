@@ -1,0 +1,241 @@
+from __future__ import annotations
+
+import copy
+import glob
+import hashlib
+import io
+import json
+from pathlib import Path
+import tarfile
+from typing import Sequence
+
+from filelock import FileLock
+import numpy as np
+from omegaconf import ListConfig
+import torch
+
+from ohm.distill.dp3.common.pytorch_util import dict_apply
+from ohm.distill.dp3.dataset.base_dataset import BaseDataset
+from ohm.distill.dp3.model.common.normalizer import LinearNormalizer, SingleFieldLinearNormalizer
+
+
+REQUIRED_FIELDS = (
+    "proprio",
+    "motion_condition",
+    "actions",
+    "observation_pointcloud",
+    "condition_pointcloud",
+)
+OPTIONAL_FIELDS = ("action_loss_mask", "synthetic_robot_pointcloud")
+CACHE_VERSION = 2
+
+
+def _resolve_shards(patterns: str | Sequence[str] | ListConfig) -> list[Path]:
+    values = [patterns] if isinstance(patterns, str) else list(patterns)
+    paths: list[Path] = []
+    for pattern in values:
+        paths.extend(Path(path) for path in glob.glob(str(Path(str(pattern)).expanduser())))
+    paths = sorted(set(path.resolve() for path in paths))
+    if not paths:
+        raise FileNotFoundError(f"No OHM processed data tar matched {values}")
+    return paths
+
+
+class OHMDP3Dataset(BaseDataset):
+    """Windowed DP3 dataset backed by mmap arrays extracted from OHM processed tars."""
+
+    def __init__(
+        self,
+        shard_pattern: str | Sequence[str] | ListConfig,
+        horizon: int,
+        pad_before: int,
+        pad_after: int,
+        future_cond_offsets: Sequence[int] | None = None,
+        n_obs_steps: int = 2,
+        seed: int = 42,
+        val_ratio: float = 0.1,
+        max_episodes: int | None = None,
+        action_clip: Sequence[float] | None = None,
+        cache_dir: str | None = None,
+        use_synthetic_robot_pointcloud: bool = True,
+    ) -> None:
+        self.horizon = int(horizon)
+        self.pad_before = int(pad_before)
+        self.pad_after = int(pad_after)
+        self.n_obs_steps = int(n_obs_steps)
+        self.future_cond_offsets = tuple(sorted({int(v) for v in (future_cond_offsets or [])}))
+        self.sample_horizon = max(self.horizon, max(self.future_cond_offsets, default=-1) + 1)
+        if self.horizon < 1 or self.n_obs_steps < 1:
+            raise ValueError("horizon and n_obs_steps must be positive")
+        if any(v < 0 for v in self.future_cond_offsets):
+            raise ValueError("future_cond_offsets must be non-negative")
+        self._action_clip = tuple(float(v) for v in action_clip) if action_clip is not None else None
+        self.use_synthetic_robot_pointcloud = bool(use_synthetic_robot_pointcloud)
+
+        shards = _resolve_shards(shard_pattern)
+        cache_base = Path(cache_dir).expanduser() if cache_dir else shards[0].parent / ".ohm_dp3_cache"
+        signature = json.dumps(
+            [(str(path), path.stat().st_size, path.stat().st_mtime_ns) for path in shards],
+            separators=(",", ":"),
+        )
+        cache_key = hashlib.sha256(f"{CACHE_VERSION}:{signature}".encode()).hexdigest()[:16]
+        self.cache_path = cache_base / cache_key
+        self._prepare_cache(shards, self.cache_path)
+
+        manifest = json.loads((self.cache_path / "manifest.json").read_text())
+        records = manifest["episodes"][:max_episodes]
+        self.episodes = [
+            {field: np.load(self.cache_path / record[field], mmap_mode="r") for field in record if field != "key"}
+            for record in records
+        ]
+        self.episode_keys = [record["key"] for record in records]
+        if not self.episodes:
+            raise RuntimeError("No episodes found in processed OHM data")
+        self.contract = self._validate_contract()
+        if self.use_synthetic_robot_pointcloud and "synthetic_robot_pointcloud" not in self.contract:
+            raise KeyError("Dataset config enables synthetic robot PC, but the processed tar has none")
+
+        rng = np.random.default_rng(seed)
+        episode_ids = np.arange(len(self.episodes))
+        rng.shuffle(episode_ids)
+        n_val = int(round(len(episode_ids) * float(val_ratio)))
+        if val_ratio > 0 and len(episode_ids) > 1:
+            n_val = min(max(n_val, 1), len(episode_ids) - 1)
+        else:
+            n_val = 0
+        self._val_episode_ids = set(int(v) for v in episode_ids[:n_val])
+        self._train_episode_ids = set(int(v) for v in episode_ids[n_val:])
+        self._is_validation = False
+        self.index = self._build_index(self._train_episode_ids)
+
+    @staticmethod
+    def _prepare_cache(shards: list[Path], cache_path: Path) -> None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(cache_path) + ".lock", timeout=1800):
+            manifest_path = cache_path / "manifest.json"
+            if manifest_path.is_file():
+                return
+            cache_path.mkdir(parents=True, exist_ok=True)
+            records: list[dict[str, str]] = []
+            for shard_idx, shard in enumerate(shards):
+                with tarfile.open(shard, "r:*") as archive:
+                    members: dict[str, dict[str, tarfile.TarInfo]] = {}
+                    for member in archive.getmembers():
+                        if not member.isfile() or "." not in member.name:
+                            continue
+                        key, suffix = member.name.split(".", 1)
+                        if key.startswith("trajectory_"):
+                            members.setdefault(key, {})[suffix] = member
+                    for key in sorted(members):
+                        available = members[key]
+                        missing = [field for field in REQUIRED_FIELDS if f"{field}.npy" not in available]
+                        if missing:
+                            raise KeyError(f"{shard}:{key} is missing fields {missing}")
+                        record: dict[str, str] = {"key": f"{shard_idx}:{key}"}
+                        for field in (*REQUIRED_FIELDS, *OPTIONAL_FIELDS):
+                            member = available.get(f"{field}.npy")
+                            if member is None:
+                                continue
+                            relative = f"shard_{shard_idx:04d}_{key}.{field}.npy"
+                            source = archive.extractfile(member)
+                            if source is None:
+                                raise IOError(f"Could not read {member.name} from {shard}")
+                            with source, (cache_path / relative).open("wb") as target:
+                                while chunk := source.read(8 * 1024 * 1024):
+                                    target.write(chunk)
+                            record[field] = relative
+                        records.append(record)
+            tmp = cache_path / "manifest.json.tmp"
+            tmp.write_text(json.dumps({"version": CACHE_VERSION, "episodes": records}, indent=2))
+            tmp.replace(manifest_path)
+
+    def _validate_contract(self) -> dict[str, tuple[int, ...]]:
+        expected = {
+            field: tuple(array.shape[1:])
+            for field, array in self.episodes[0].items()
+        }
+        for key, episode in zip(self.episode_keys, self.episodes, strict=True):
+            lengths = {array.shape[0] for array in episode.values()}
+            if len(lengths) != 1:
+                raise ValueError(f"{key} has inconsistent temporal lengths: {lengths}")
+            shapes = {field: tuple(array.shape[1:]) for field, array in episode.items()}
+            for field, shape in expected.items():
+                if field not in shapes or shapes[field] != shape:
+                    raise ValueError(f"{key} field {field} has shape {shapes.get(field)}, expected {shape}")
+        return expected
+
+    def _build_index(self, episode_ids: set[int]) -> list[tuple[int, int]]:
+        index: list[tuple[int, int]] = []
+        for episode_id in sorted(episode_ids):
+            length = self.episodes[episode_id]["actions"].shape[0]
+            max_start = max(length - self.sample_horizon, 0)
+            index.extend((episode_id, start) for start in range(max_start + 1))
+        return index
+
+    def __len__(self) -> int:
+        return len(self.index)
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        episode_id, start = self.index[idx]
+        episode = self.episodes[episode_id]
+        length = episode["actions"].shape[0]
+        seq_idx = np.clip(start + np.arange(self.horizon), 0, length - 1)
+        obs_idx = seq_idx[: self.n_obs_steps]
+        data: dict = {
+            "obs": {
+                "proprio": np.asarray(episode["proprio"][obs_idx], dtype=np.float32),
+                "observation_pointcloud": np.asarray(
+                    episode["observation_pointcloud"][obs_idx], dtype=np.float32
+                ),
+            },
+            "cond": {
+                "motion_condition": np.asarray(episode["motion_condition"][seq_idx], dtype=np.float32),
+                "condition_pointcloud": np.asarray(
+                    episode["condition_pointcloud"][seq_idx], dtype=np.float32
+                ),
+            },
+            "action": self._clip(np.asarray(episode["actions"][seq_idx], dtype=np.float32)),
+        }
+        if self.use_synthetic_robot_pointcloud:
+            data["obs"]["synthetic_robot_pointcloud"] = np.asarray(
+                episode["synthetic_robot_pointcloud"][obs_idx], dtype=np.float32
+            )
+        if self.future_cond_offsets:
+            future_idx = np.clip(start + np.asarray(self.future_cond_offsets), 0, length - 1)
+            data["future_cond"] = {
+                "motion_condition": np.asarray(episode["motion_condition"][future_idx], dtype=np.float32),
+                "condition_pointcloud": np.asarray(
+                    episode["condition_pointcloud"][future_idx], dtype=np.float32
+                ),
+            }
+        if "action_loss_mask" in episode:
+            data["action_loss_mask"] = np.asarray(episode["action_loss_mask"][seq_idx], dtype=np.float32)
+        return dict_apply(data, torch.from_numpy)
+
+    def _clip(self, action: np.ndarray) -> np.ndarray:
+        if self._action_clip is None:
+            return action
+        return np.clip(action, self._action_clip[0], self._action_clip[1]).astype(np.float32)
+
+    def get_validation_dataset(self) -> "OHMDP3Dataset":
+        result = copy.copy(self)
+        result._is_validation = True
+        result.index = result._build_index(result._val_episode_ids)
+        return result
+
+    def get_normalizer(self, **kwargs) -> LinearNormalizer:
+        data = {
+            "action": np.concatenate([self._clip(np.asarray(ep["actions"])) for ep in self.episodes]),
+            "proprio": np.concatenate([np.asarray(ep["proprio"]) for ep in self.episodes]),
+            "motion_condition": np.concatenate([np.asarray(ep["motion_condition"]) for ep in self.episodes]),
+        }
+        normalizer = LinearNormalizer()
+        normalizer.fit(data=data, last_n_dims=1, mode="limits", **kwargs)
+        normalizer["observation_pointcloud"] = SingleFieldLinearNormalizer.create_identity()
+        if self.use_synthetic_robot_pointcloud:
+            normalizer["synthetic_robot_pointcloud"] = SingleFieldLinearNormalizer.create_identity()
+        normalizer["condition_pointcloud"] = SingleFieldLinearNormalizer.create_identity()
+        return normalizer
+
+    def get_all_actions(self) -> torch.Tensor:
+        return torch.from_numpy(np.concatenate([self._clip(np.asarray(ep["actions"])) for ep in self.episodes]))

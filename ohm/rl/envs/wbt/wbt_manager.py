@@ -15,11 +15,6 @@ class WholeBodyTrackingManager(BaseTask):
         super().__init__(tyro_config, device=device)
         assert not hasattr(self.simulator, "gym"), "WBT requires IsaacSim — IsaacGym is not supported."
 
-    def set_is_evaluating(self) -> None:
-        super().set_is_evaluating()
-        motion_command = self.command_manager.get_state("motion_command")
-        motion_command._visualize_trajectories()
-
     def _init_buffers(self):
         """Initialize torch tensors which will contain simulation states and processed quantities"""
         super()._init_buffers()

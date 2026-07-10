@@ -7,7 +7,7 @@ scripts call implementation modules under `ohm/` directly.
 bash scripts/retarget/run_omomo_retarget.sh
 bash scripts/rl/run_train.sh
 bash scripts/rl/run_eval.sh
-bash scripts/distill/run_distill_train.sh
+bash scripts/distill/train_ddp.sh
 bash scripts/play/run_play.sh
 ```
 

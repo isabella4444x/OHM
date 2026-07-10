@@ -15,6 +15,28 @@ class EgoRayCasterCameraSettings:
     mesh_prim_paths: list[tuple[str, int | None]] = field(
         default_factory=lambda: [('/World/envs/env_.*/Object/.*', 3)]
     )
+    hand_mesh_prim_paths: list[tuple[str, int | None]] = field(
+        default_factory=lambda: [
+            ('/World/envs/env_.*/Robot/left_elbow_link', 1),
+            ('/World/envs/env_.*/Robot/left_wrist_roll_link', 1),
+            ('/World/envs/env_.*/Robot/left_wrist_pitch_link', 1),
+            ('/World/envs/env_.*/Robot/left_wrist_yaw_link', 1),
+            ('/World/envs/env_.*/Robot/right_elbow_link', 1),
+            ('/World/envs/env_.*/Robot/right_wrist_roll_link', 1),
+            ('/World/envs/env_.*/Robot/right_wrist_pitch_link', 1),
+            ('/World/envs/env_.*/Robot/right_wrist_yaw_link', 1),
+        ]
+    )
+    foot_mesh_prim_paths: list[tuple[str, int | None]] = field(
+        default_factory=lambda: [
+            ('/World/envs/env_.*/Robot/left_knee_link', 1),
+            ('/World/envs/env_.*/Robot/left_ankle_pitch_link', 1),
+            ('/World/envs/env_.*/Robot/left_ankle_roll_link', 1),
+            ('/World/envs/env_.*/Robot/right_knee_link', 1),
+            ('/World/envs/env_.*/Robot/right_ankle_pitch_link', 1),
+            ('/World/envs/env_.*/Robot/right_ankle_roll_link', 1),
+        ]
+    )
     # InstinctLab G1 nominal head-camera pose, expressed in torso_link.
     offset_pos: tuple[float, float, float] = (0.0487988662, 0.01, 0.4378029938)
     # Approximately roll=0.5 deg, pitch=48 deg. Positive pitch points the
@@ -38,8 +60,13 @@ class WholeBodyTrackingPointCloudManager(WholeBodyTrackingManager):
     def __init__(self, tyro_config, *, device):
         camera_cfg = self.ego_camera_settings
         existing_ego_cfg = tyro_config.simulator.config.scene.ego_pointcloud
+        mesh_prim_paths = list(camera_cfg.mesh_prim_paths)
+        if existing_ego_cfg.include_hands:
+            mesh_prim_paths.extend(camera_cfg.hand_mesh_prim_paths)
+        if existing_ego_cfg.include_foots:
+            mesh_prim_paths.extend(camera_cfg.foot_mesh_prim_paths)
         self.ego_camera_prim_path = camera_cfg.prim_path
-        self.ego_camera_mesh_prim_paths = list(camera_cfg.mesh_prim_paths)
+        self.ego_camera_mesh_prim_paths = mesh_prim_paths
         self.ego_camera_min_distance = camera_cfg.min_distance
         pointcloud_scene = replace(
             tyro_config.simulator.config.scene,
@@ -56,6 +83,8 @@ class WholeBodyTrackingPointCloudManager(WholeBodyTrackingManager):
                 min_distance=camera_cfg.min_distance,
                 max_distance=camera_cfg.max_distance,
                 include_terrain=existing_ego_cfg.include_terrain,
+                hand_mesh_prim_paths=list(camera_cfg.hand_mesh_prim_paths),
+                foot_mesh_prim_paths=list(camera_cfg.foot_mesh_prim_paths),
                 include_rigid_objects=True,
                 debug_vis=camera_cfg.debug_vis,
                 camera_width=existing_ego_cfg.camera_width or camera_cfg.width,

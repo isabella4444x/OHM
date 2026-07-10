@@ -24,25 +24,37 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
 
-CHECKPOINT="${CHECKPOINT:-logs/experts/sub3_woodchair_002_mj_w_obj/model_29999.pt}"
+CHECKPOINT="${CHECKPOINT:-logs/experts/sub3_woodchair_002_mj_w_obj_w_c_random/model_16000.pt}"
 MOTION_FILE="${MOTION_FILE:-}"
 OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-}"
 
-OUTPUT_DIR="${OUTPUT_DIR:-data/collect/raw/woodchair_002}"
-TOTAL_STEPS="${TOTAL_STEPS:-10000}"
+OUTPUT_DIR="${OUTPUT_DIR:-data/collect/raw/woodchair_002_w_hands}"
+TOTAL_STEPS="${TOTAL_STEPS:-3000}"
 MAX_SIM_STEPS="${MAX_SIM_STEPS:-}"
 NUM_ENVS="${NUM_ENVS:-4}"
 HEADLESS="${HEADLESS:-True}"
 ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-}"
 COLLECT_CAMERA_TIMESERIES="${COLLECT_CAMERA_TIMESERIES:-True}"
 COLLECT_OBSERVATION_POINTCLOUD="${COLLECT_OBSERVATION_POINTCLOUD:-True}"
-SAVE_EGO_CAMERA_FIRST_FRAME="${SAVE_EGO_CAMERA_FIRST_FRAME:-True}"
+SAVE_EGO_CAMERA_SAMPLED_FRAMES="${SAVE_EGO_CAMERA_SAMPLED_FRAMES:-True}"
+EGO_CAMERA_SAMPLE_INTERVAL="${EGO_CAMERA_SAMPLE_INTERVAL:-10}"
+EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX="${EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX:-0}"
 USE_TERRAIN="${USE_TERRAIN:-False}"
-NUM_OBJECT_OBSERVATION_POINTS="${NUM_OBJECT_OBSERVATION_POINTS:-1024}"
-NUM_TERRAIN_OBSERVATION_POINTS="${NUM_TERRAIN_OBSERVATION_POINTS:-1024}"
+INCLUDE_HANDS="${INCLUDE_HANDS:-True}"
+INCLUDE_FOOTS="${INCLUDE_FOOTS:-False}"
+
+NUM_ROBOT_OBSERVATION_POINTS="${NUM_ROBOT_OBSERVATION_POINTS:-1024}"
 case "${USE_TERRAIN,,}" in
-  true|1|yes|y) NUM_OBSERVATION_POINTS="${NUM_OBSERVATION_POINTS:-2048}" ;;
-  false|0|no|n) NUM_OBSERVATION_POINTS="${NUM_OBSERVATION_POINTS:-1024}" ;;
+  true|1|yes|y)
+    NUM_OBSERVATION_POINTS="${NUM_OBSERVATION_POINTS:-1024}"
+    NUM_OBJECT_OBSERVATION_POINTS="${NUM_OBJECT_OBSERVATION_POINTS:-512}"
+    NUM_TERRAIN_OBSERVATION_POINTS="${NUM_TERRAIN_OBSERVATION_POINTS:-512}"
+    ;;
+  false|0|no|n)
+    NUM_OBSERVATION_POINTS="${NUM_OBSERVATION_POINTS:-1024}"
+    NUM_OBJECT_OBSERVATION_POINTS="${NUM_OBJECT_OBSERVATION_POINTS:-1024}"
+    NUM_TERRAIN_OBSERVATION_POINTS=0
+    ;;
   *) echo "USE_TERRAIN must be true/false or 1/0" >&2; exit 2 ;;
 esac
 VIDEO_ENABLED="${VIDEO_ENABLED:-True}"
@@ -59,7 +71,7 @@ case "${HEADLESS,,}" in
   *) echo "HEADLESS must be true/false or 1/0" >&2; exit 2 ;;
 esac
 
-for value_name in TOTAL_STEPS VIDEO_LENGTH VIDEO_INTERVAL; do
+for value_name in TOTAL_STEPS VIDEO_LENGTH VIDEO_INTERVAL EGO_CAMERA_SAMPLE_INTERVAL; do
   value="${!value_name}"
   if ! [[ "$value" =~ ^[1-9][0-9]*$ ]]; then
     echo "$value_name must be a positive integer, got '$value'" >&2
@@ -68,6 +80,10 @@ for value_name in TOTAL_STEPS VIDEO_LENGTH VIDEO_INTERVAL; do
 done
 if [[ -n "$MAX_SIM_STEPS" ]] && ! [[ "$MAX_SIM_STEPS" =~ ^[1-9][0-9]*$ ]]; then
   echo "MAX_SIM_STEPS must be empty or a positive integer" >&2
+  exit 2
+fi
+if ! [[ "$EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX" =~ ^[0-9]+$ ]]; then
+  echo "EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX must be a non-negative integer" >&2
   exit 2
 fi
 
@@ -85,7 +101,7 @@ bool_flag() {
 COLLECT_FLAGS=()
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$COLLECT_CAMERA_TIMESERIES" "--collect.collect-ego-camera-timeseries" "--collect.no-collect-ego-camera-timeseries")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$COLLECT_OBSERVATION_POINTCLOUD" "--collect.collect-observation-pointcloud" "--collect.no-collect-observation-pointcloud")
-while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$SAVE_EGO_CAMERA_FIRST_FRAME" "--collect.save-ego-camera-first-frame" "--collect.no-save-ego-camera-first-frame")
+while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$SAVE_EGO_CAMERA_SAMPLED_FRAMES" "--collect.save-ego-camera-sampled-frames" "--collect.no-save-ego-camera-sampled-frames")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$VIDEO_ENABLED" "--collect.record-video" "--collect.no-record-video")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$USE_TERRAIN" "--collect.use-terrain" "--collect.no-use-terrain")
 
@@ -106,8 +122,11 @@ echo "Num envs: $NUM_ENVS"
 echo "Headless: $HEADLESS_TYRO"
 echo "Camera timeseries: $COLLECT_CAMERA_TIMESERIES"
 echo "Observation pointcloud: $COLLECT_OBSERVATION_POINTCLOUD"
+echo "Sampled depth frames: enabled=$SAVE_EGO_CAMERA_SAMPLED_FRAMES trajectory=$EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX interval=$EGO_CAMERA_SAMPLE_INTERVAL"
 echo "Use terrain: $USE_TERRAIN"
-echo "Observation points: total=$NUM_OBSERVATION_POINTS object=$NUM_OBJECT_OBSERVATION_POINTS terrain=$NUM_TERRAIN_OBSERVATION_POINTS"
+echo "Include hands: $INCLUDE_HANDS"
+echo "Include foots: $INCLUDE_FOOTS"
+echo "Observation points: total=$((NUM_OBSERVATION_POINTS + NUM_ROBOT_OBSERVATION_POINTS)) object=$NUM_OBJECT_OBSERVATION_POINTS terrain=$NUM_TERRAIN_OBSERVATION_POINTS robot=$NUM_ROBOT_OBSERVATION_POINTS"
 echo "Video enabled: $VIDEO_ENABLED"
 echo "Video length/interval: $VIDEO_LENGTH/$VIDEO_INTERVAL steps"
 
@@ -125,7 +144,10 @@ python -m ohm.collect.play_collect_data_with_pc \
   "${COLLECT_FLAGS[@]}" \
   --collect.num-observation-points "$NUM_OBSERVATION_POINTS" \
   --collect.num-object-observation-points "$NUM_OBJECT_OBSERVATION_POINTS" \
+  --collect.num-robot-observation-points "$NUM_ROBOT_OBSERVATION_POINTS" \
   --collect.num-terrain-observation-points "$NUM_TERRAIN_OBSERVATION_POINTS" \
+  --collect.ego-camera-sample-interval "$EGO_CAMERA_SAMPLE_INTERVAL" \
+  --collect.ego-camera-sample-trajectory-index "$EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX" \
   --collect.video-length "$VIDEO_LENGTH" \
   --collect.video-interval "$VIDEO_INTERVAL" \
   --collect.video-width "$VIDEO_WIDTH" \
@@ -135,5 +157,7 @@ python -m ohm.collect.play_collect_data_with_pc \
   --training.num-envs "$NUM_ENVS" \
   --training.headless "$HEADLESS_TYRO" \
   --training.export-onnx False \
+  --simulator.config.scene.ego-pointcloud.include-hands "$INCLUDE_HANDS" \
+  --simulator.config.scene.ego-pointcloud.include-foots "$INCLUDE_FOOTS" \
   "${ENV_OVERRIDE_ARGS[@]}" \
   "$@"

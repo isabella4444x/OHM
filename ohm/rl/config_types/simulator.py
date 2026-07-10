@@ -391,6 +391,18 @@ class EgoPointCloudConfig:
     include_terrain: bool = True
     """Whether to include terrain/ground geometry in the point cloud."""
 
+    include_hands: bool = True
+    """Whether camera depth includes the robot's left and right hand meshes."""
+
+    include_foots: bool = True
+    """Whether camera depth includes the robot's left and right foot meshes."""
+
+    hand_mesh_prim_paths: Annotated[list[tuple[str, int | None]], tyro.conf.Suppress] = field(default_factory=list)
+    """Live robot mesh prims assigned the hand/arm segmentation label."""
+
+    foot_mesh_prim_paths: Annotated[list[tuple[str, int | None]], tyro.conf.Suppress] = field(default_factory=list)
+    """Live robot mesh prims assigned the foot/leg segmentation label."""
+
     include_scene_files: bool = True
     """Whether to include loaded scene-file geometry in the point cloud."""
 

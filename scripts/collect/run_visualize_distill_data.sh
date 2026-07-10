@@ -14,7 +14,7 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
 
-EPISODE="${EPISODE:-data/collect/processed/woodchair_002}"
+EPISODE="${EPISODE:-data/collect/processed/woodchair_002_w_hands}"
 ROBOT_URDF="${ROBOT_URDF:-assets/robots/g1/main_mesh_collision_halfspherehand.urdf}"
 FPS="${FPS:-50}"
 

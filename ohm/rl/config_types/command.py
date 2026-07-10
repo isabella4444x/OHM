@@ -122,6 +122,9 @@ class MotionConfig:
     contact_file: str = ""
     """Optional contact-only NPZ aligned frame-by-frame with ``motion_file``."""
 
+    use_vis_traj: bool = True
+    """Whether to visualize the reference hand and ankle trajectories."""
+
     # motion sampling related
     use_adaptive_timesteps_sampler: bool = False
     """During training, whether to prioritize training on motion segments where the robot fails often."""

@@ -665,6 +665,9 @@ class MotionCommand(CommandTermBase):
 
         self.init_buffers()
 
+        if self.motion_cfg.use_vis_traj:
+            self._visualize_trajectories()
+
     def reset(self, env_ids: torch.Tensor | None) -> None:
         """called per reset_idx, reset timesteps and robot/object poses."""
         env_ids = self._ensure_index_tensor(env_ids)

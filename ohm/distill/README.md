@@ -1,25 +1,10 @@
 # Distill
 
-This module combines motion-specific skills into one generalist humanoid
-policy.
+OHM uses one supported distillation path: the DP3 implementation in `dp3/`.
 
-Planned components:
+- Process collected rollouts with `scripts/collect/run_process_distill_data.sh`.
+- Train with `scripts/distill/train_ddp.sh`.
+- See `dp3/README.md` for the data contract and Hydra overrides.
 
-- teacher policy interfaces
-- offline rollout datasets
-- student policy architectures
-- behavior cloning and policy distillation objectives
-- cross-trajectory generalization evaluation
-
-The raw collection format intentionally has no fixed student data contract.
-Student observation and condition fields must be selected during processing,
-after comparing deployable observations and approaches such as Human2Humanoid.
-
-The current `DistillDataset` and `HumanoidDistillPolicy` are replaceable
-baselines for validating an explicitly processed contract:
-
-- `DistillDataset` samples selected condition channels at configurable offsets.
-- `HumanoidDistillPolicy` uses a small pooled motion-condition encoder.
-- training performs offline behavior cloning against the collected expert action.
-
-They do not define the final OHM student observation, condition, or encoder.
+The previous pooled-MLP behavior-cloning baseline has been removed so its
+schema and launchers cannot be confused with the processed DP3 tar format.

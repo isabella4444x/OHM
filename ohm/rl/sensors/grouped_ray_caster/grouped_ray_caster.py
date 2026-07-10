@@ -234,36 +234,40 @@ class GroupedRayCaster(RayCaster):
                 mesh_prim_path = '/'.join([xform_prim_path, 'visuals'])
             else:
                 mesh_prim_path = '/'.join([xform_prim_path, 'visuals', prim_leaf_name, 'mesh'])
-            mesh_prim = prim_utils.get_prim_at_path(mesh_prim_path)
-            if not mesh_prim.IsValid():
+            root_prim = prim_utils.get_prim_at_path(mesh_prim_path)
+            if not root_prim.IsValid():
                 continue
-            mesh = UsdGeom.Mesh(mesh_prim)
-            points_attr = mesh.GetPointsAttr()
-            indices_attr = mesh.GetFaceVertexIndicesAttr()
-            if not points_attr or not indices_attr or not points_attr.IsDefined() or not indices_attr.IsDefined():
-                continue
-            local_points = mesh.GetPointsAttr().Get()
-            local_indices = mesh.GetFaceVertexIndicesAttr().Get()
-            if local_points is None or local_indices is None:
-                continue
-            local_points = np.asarray(local_points)
-            local_indices = np.asarray(local_indices)
-            if local_points.size == 0:
-                continue
-            local_transform = Gf.Matrix4d(1.0)
-            fixed_link_name = self.cfg.aux_mesh_and_link_names.get(prim_leaf_name, None)
-            if fixed_link_name is not None:
-                fixed_link_prim = prim_utils.get_prim_at_path('/'.join([xform_prim_path, fixed_link_name]))
-                if fixed_link_prim.IsValid():
-                    xformable = UsdGeom.Xformable(fixed_link_prim)
-                    for op in xformable.GetOrderedXformOps():
-                        local_transform = local_transform * op.GetOpTransform(Usd.TimeCode.Default())
-            transformed_points = np.array([
-                local_transform.Transform(Gf.Vec3f(float(p[0]), float(p[1]), float(p[2])))[:3] for p in local_points
-            ])
-            points.append(transformed_points)
-            indices.append(local_indices + indices_offset)
-            indices_offset += len(transformed_points)
+            for prim in Usd.PrimRange(root_prim, Usd.TraverseInstanceProxies()):
+                if prim.GetTypeName() != 'Mesh':
+                    continue
+                mesh = UsdGeom.Mesh(prim)
+                points_attr = mesh.GetPointsAttr()
+                indices_attr = mesh.GetFaceVertexIndicesAttr()
+                if not points_attr.IsDefined() or not indices_attr.IsDefined():
+                    continue
+                local_points = points_attr.Get()
+                local_indices = indices_attr.Get()
+                if local_points is None or local_indices is None:
+                    continue
+                local_points = np.asarray(local_points, dtype=np.float32)
+                local_indices = np.asarray(local_indices, dtype=np.int32)
+                if local_points.size == 0:
+                    continue
+                local_transform = Gf.Matrix4d(1.0)
+                fixed_link_name = self.cfg.aux_mesh_and_link_names.get(prim_leaf_name, None)
+                if fixed_link_name is not None:
+                    fixed_link_prim = prim_utils.get_prim_at_path('/'.join([xform_prim_path, fixed_link_name]))
+                    if fixed_link_prim.IsValid():
+                        xformable = UsdGeom.Xformable(fixed_link_prim)
+                        for op in xformable.GetOrderedXformOps():
+                            local_transform = local_transform * op.GetOpTransform(Usd.TimeCode.Default())
+                transformed_points = np.array([
+                    local_transform.Transform(Gf.Vec3f(float(p[0]), float(p[1]), float(p[2])))[:3]
+                    for p in local_points
+                ], dtype=np.float32)
+                points.append(transformed_points)
+                indices.append(local_indices + indices_offset)
+                indices_offset += len(transformed_points)
         if not points:
             return None, None
         return np.concatenate(points, axis=0), np.concatenate(indices, axis=0)
@@ -409,6 +413,11 @@ class GroupedRayCaster(RayCaster):
                 wp_mesh_ids.append(wp_mesh.id)
             self.meshes[mesh_prim_path_regex] = wp_meshes
             rigid_body_view = self._get_rigid_body_view(env_prim_path_expr, wp_mesh_names)
+            if not wp_mesh_ids:
+                raise RuntimeError(
+                    f'No usable mesh geometry found for ray-caster path {mesh_prim_path_regex}; '
+                    f'matched prims={[prim.GetPath().pathString for prim in mesh_prims]}'
+                )
             if rigid_body_view is None:
                 self.mesh_prototype_ids.extend(wp_mesh_ids)
                 self.mesh_collision_groups.extend([-1] * len(wp_mesh_ids))

@@ -10,9 +10,17 @@ import tarfile
 from pathlib import Path
 
 import numpy as np
-import trimesh
-
 from ohm.collect.schema import RawRolloutEpisode, iter_rollout_tar
+from ohm.distill.dp3.pointcloud_utils import (
+    TemplateLibrary,
+    build_condition_pointcloud,
+    build_robot_pointcloud,
+    build_terrain_pointcloud,
+    transform_points_to_camera,
+    transform_poses_to_camera,
+)
+
+_TEMPLATES = TemplateLibrary()
 
 
 def _array_to_npy_bytes(array: np.ndarray) -> bytes:
@@ -60,7 +68,7 @@ class _ProcessedTarWriter:
         if self._committed:
             return self.output_path
         dataset_metadata = {
-            "format": "ohm.distill_tar.v3",
+            "format": "ohm.distill_tar.v7",
             "num_trajectories": len(self.episode_lengths),
             "total_steps": sum(self.episode_lengths),
             "episode_lengths": self.episode_lengths,
@@ -92,59 +100,6 @@ class _ProcessedTarWriter:
         self._tar.addfile(info, io.BytesIO(value))
 
 
-def _quat_xyzw_to_matrix(quat: np.ndarray) -> np.ndarray:
-    quat = quat.astype(np.float32, copy=False)
-    norm = np.linalg.norm(quat, axis=-1, keepdims=True)
-    quat = quat / np.maximum(norm, 1e-8)
-    x, y, z, w = np.moveaxis(quat, -1, 0)
-    xx, yy, zz = x * x, y * y, z * z
-    xy, xz, yz = x * y, x * z, y * z
-    wx, wy, wz = w * x, w * y, w * z
-    matrix = np.empty((*quat.shape[:-1], 3, 3), dtype=np.float32)
-    matrix[..., 0, 0] = 1.0 - 2.0 * (yy + zz)
-    matrix[..., 0, 1] = 2.0 * (xy - wz)
-    matrix[..., 0, 2] = 2.0 * (xz + wy)
-    matrix[..., 1, 0] = 2.0 * (xy + wz)
-    matrix[..., 1, 1] = 1.0 - 2.0 * (xx + zz)
-    matrix[..., 1, 2] = 2.0 * (yz - wx)
-    matrix[..., 2, 0] = 2.0 * (xz - wy)
-    matrix[..., 2, 1] = 2.0 * (yz + wx)
-    matrix[..., 2, 2] = 1.0 - 2.0 * (xx + yy)
-    return matrix
-
-
-def _farthest_point_sample(points: np.ndarray, count: int) -> np.ndarray:
-    if count <= 0:
-        return np.zeros((0, 3), dtype=np.float32)
-    if points.shape[0] == 0:
-        return np.zeros((count, 3), dtype=np.float32)
-    if points.shape[0] <= count:
-        indices = np.arange(count) % points.shape[0]
-        return points[indices].astype(np.float32)
-    selected = np.empty(count, dtype=np.int64)
-    selected[0] = 0
-    distances = np.full(points.shape[0], np.inf, dtype=np.float32)
-    for index in range(1, count):
-        last = points[selected[index - 1]]
-        distances = np.minimum(distances, np.sum((points - last) ** 2, axis=-1))
-        selected[index] = int(np.argmax(distances))
-    return points[selected].astype(np.float32)
-
-
-def _load_object_templates(mesh_paths: tuple[str, ...], point_count: int) -> list[np.ndarray]:
-    templates: list[np.ndarray] = []
-    per_object_count = max(1, int(np.ceil(point_count / max(len(mesh_paths), 1))))
-    for mesh_path in mesh_paths:
-        mesh = trimesh.load(Path(mesh_path), force="mesh", process=False)
-        if mesh.is_empty:
-            templates.append(np.zeros((per_object_count, 3), dtype=np.float32))
-            continue
-        sample_count = max(per_object_count * 4, 2048)
-        points, _ = trimesh.sample.sample_surface(mesh, sample_count)
-        templates.append(_farthest_point_sample(points.astype(np.float32), per_object_count))
-    return templates
-
-
 def _as_object_pose(pos: np.ndarray, quat: np.ndarray) -> np.ndarray:
     if pos.ndim == 2:
         pos = pos[:, None, :]
@@ -155,97 +110,124 @@ def _as_object_pose(pos: np.ndarray, quat: np.ndarray) -> np.ndarray:
     return np.concatenate([pos, quat], axis=-1).astype(np.float32)
 
 
-def _build_object_pointcloud(
-    pos: np.ndarray | None,
-    quat: np.ndarray | None,
-    mesh_paths: tuple[str, ...],
-    point_count: int,
-) -> np.ndarray | None:
-    if point_count <= 0 or not mesh_paths or pos is None or quat is None:
-        return None
-    if pos.ndim == 2:
-        pos = pos[:, None, :]
-    if quat.ndim == 2:
-        quat = quat[:, None, :]
-    if pos.shape[1] != len(mesh_paths):
-        if len(mesh_paths) == 1:
-            mesh_paths = mesh_paths * pos.shape[1]
-        else:
-            raise ValueError(
-                f"Found {pos.shape[1]} object poses but {len(mesh_paths)} object mesh paths"
-            )
-    templates = _load_object_templates(mesh_paths, point_count)
-    clouds = []
-    for object_id, template in enumerate(templates):
-        rotation = _quat_xyzw_to_matrix(quat[:, object_id])
-        clouds.append(
-            np.einsum("tij,nj->tni", rotation, template) + pos[:, object_id, None, :]
+def _build_proprio(
+    channels: dict[str, np.ndarray], metadata: dict[str, object], camera_pose: np.ndarray
+) -> tuple[np.ndarray, dict[str, object]]:
+    """Vid2Dex-style actual robot state: endpoint poses plus joint positions."""
+    positions = np.asarray(channels.get("robot_body_pos_w"), dtype=np.float32)
+    quaternions = np.asarray(channels.get("robot_body_quat_w"), dtype=np.float32)
+    joint_pos = np.asarray(channels.get("robot_joint_pos"), dtype=np.float32)
+    body_names = [str(name) for name in metadata.get("body_names", [])]
+    if positions.ndim != 3 or quaternions.ndim != 3 or joint_pos.ndim != 2:
+        raise ValueError("proprio requires robot_body_pos_w/quat_w and robot_joint_pos")
+    if positions.shape[:2] != quaternions.shape[:2] or positions.shape[1] != len(body_names):
+        raise ValueError("Actual robot body poses do not match metadata body_names")
+    positions, quaternions = transform_poses_to_camera(
+        positions, quaternions, camera_pose
+    )
+
+    def endpoint(side: str, part: str, preferred: str) -> int:
+        candidates = [
+            index for index, name in enumerate(body_names)
+            if side in name.lower() and part in name.lower()
+        ]
+        if not candidates:
+            raise KeyError(f"No actual robot {side} {part} body in {body_names}")
+        return next(
+            (index for index in candidates if preferred in body_names[index].lower()),
+            candidates[-1],
         )
-    combined = np.concatenate(clouds, axis=1).astype(np.float32)
-    if combined.shape[1] == point_count:
-        return combined
-    return np.stack(
-        [_farthest_point_sample(frame, point_count) for frame in combined], axis=0
-    ).astype(np.float32)
 
-
-def _condition_center(channels: dict[str, np.ndarray]) -> np.ndarray:
-    for key in ("reference_root_pos_w", "reference_object_pos_w"):
-        value = channels.get(key)
-        if value is not None:
-            return value[:, 0] if value.ndim == 3 else value
-    length = next(iter(channels.values())).shape[0]
-    return np.zeros((length, 3), dtype=np.float32)
-
-
-def _build_terrain_pointcloud(
-    channels: dict[str, np.ndarray],
-    terrain_mesh_paths: tuple[str, ...],
-    point_count: int,
-) -> np.ndarray | None:
-    if point_count <= 0:
-        return None
-    centers = _condition_center(channels).astype(np.float32)
-    if not terrain_mesh_paths:
-        side = int(np.ceil(np.sqrt(point_count)))
-        axis = np.linspace(-2.0, 2.0, side, dtype=np.float32)
-        grid_x, grid_y = np.meshgrid(axis, axis, indexing="xy")
-        template = np.stack(
-            [grid_x.reshape(-1), grid_y.reshape(-1), np.zeros(side * side)], axis=-1
-        )
-        template = _farthest_point_sample(template.astype(np.float32), point_count)
-        points = np.repeat(template[None, :, :], centers.shape[0], axis=0)
-        points[..., :2] += centers[:, None, :2]
-        return points.astype(np.float32)
-
-    templates = _load_object_templates(terrain_mesh_paths, max(point_count * 4, point_count))
-    template = np.concatenate(templates, axis=0)
-    env_origin = channels.get("env_origin")
-    if env_origin is not None:
-        template = template - env_origin[0]
-    center = centers[0]
-    distance_xy = np.linalg.norm(template[:, :2] - center[None, :2], axis=-1)
-    nearby = template[distance_xy <= 3.0]
-    sampled = _farthest_point_sample(nearby if nearby.shape[0] else template, point_count)
-    return np.repeat(sampled[None, :, :], centers.shape[0], axis=0).astype(np.float32)
-
-
-def _flatten_fields(
-    channels: dict[str, np.ndarray], fields: tuple[str, ...]
-) -> tuple[np.ndarray, dict[str, list[int]], dict[str, list[int]]]:
-    missing = [field for field in fields if field not in channels]
-    if missing:
-        raise KeyError(f"Missing raw rollout fields: {missing}. Available: {sorted(channels)}")
-    arrays = [channels[field].reshape(channels[field].shape[0], -1) for field in fields]
+    endpoints = (
+        ("left_wrist", endpoint("left", "wrist", "yaw")),
+        ("right_wrist", endpoint("right", "wrist", "yaw")),
+        ("left_ankle", endpoint("left", "ankle", "roll")),
+        ("right_ankle", endpoint("right", "ankle", "roll")),
+    )
+    parts: list[np.ndarray] = []
     slices: dict[str, list[int]] = {}
-    shapes: dict[str, list[int]] = {}
-    start = 0
-    for field, array in zip(fields, arrays):
-        end = start + array.shape[1]
-        slices[field] = [start, end]
-        shapes[field] = list(channels[field].shape[1:])
-        start = end
-    return np.concatenate(arrays, axis=1).astype(np.float32), slices, shapes
+    cursor = 0
+    for label, body_index in endpoints:
+        parts.append(np.concatenate((positions[:, body_index], quaternions[:, body_index]), axis=-1))
+        slices[label] = [cursor, cursor + 7]
+        cursor += 7
+    parts.append(joint_pos)
+    slices["robot_joint_pos"] = [cursor, cursor + joint_pos.shape[1]]
+    cursor += joint_pos.shape[1]
+    return np.concatenate(parts, axis=-1).astype(np.float32), {
+        "dimension": cursor,
+        "coordinate_frame": "ego_camera",
+        "quaternion_convention": "xyzw",
+        "endpoint_body_names": {label: body_names[index] for label, index in endpoints},
+        "slices": slices,
+    }
+
+
+def _build_motion_condition(
+    channels: dict[str, np.ndarray], metadata: dict[str, object], camera_pose: np.ndarray
+) -> tuple[np.ndarray, dict[str, object]]:
+    """Build a camera-frame target from retargeted reference body poses.
+
+    ``reference_body_*`` contains the subset selected by the WBT command's
+    ``body_names_to_track`` and sampled from the retargeted demo trajectory.
+    """
+    positions = channels.get("reference_body_pos_w")
+    quaternions = channels.get("reference_body_quat_w")
+    tracked_names = [str(name) for name in metadata.get("tracked_body_names", [])]
+    if positions is None or quaternions is None:
+        raise KeyError("motion_condition requires reference_body_pos_w and reference_body_quat_w")
+    positions = np.asarray(positions, dtype=np.float32)
+    quaternions = np.asarray(quaternions, dtype=np.float32)
+    if positions.ndim != 3 or positions.shape[-1] != 3:
+        raise ValueError(f"reference_body_pos_w must be (T,K,3), got {positions.shape}")
+    if quaternions.ndim != 3 or quaternions.shape[-1] != 4:
+        raise ValueError(f"reference_body_quat_w must be (T,K,4), got {quaternions.shape}")
+    if positions.shape[:2] != quaternions.shape[:2] or positions.shape[1] != len(tracked_names):
+        raise ValueError(
+            f"Reference body arrays/names disagree: {positions.shape}, {quaternions.shape}, "
+            f"{len(tracked_names)} names"
+        )
+    positions, quaternions = transform_poses_to_camera(positions, quaternions, camera_pose)
+
+    def find_endpoint(side: str, part: str, preferred: str) -> int:
+        candidates = [
+            i for i, name in enumerate(tracked_names)
+            if side in name.lower() and part in name.lower()
+        ]
+        if not candidates:
+            raise KeyError(f"No tracked {side} {part} body in {tracked_names}")
+        return next((i for i in candidates if preferred in tracked_names[i].lower()), candidates[-1])
+
+    endpoints = (
+        ("left_wrist", find_endpoint("left", "wrist", "yaw")),
+        ("right_wrist", find_endpoint("right", "wrist", "yaw")),
+        ("left_ankle", find_endpoint("left", "ankle", "roll")),
+        ("right_ankle", find_endpoint("right", "ankle", "roll")),
+    )
+    parts: list[np.ndarray] = []
+    slices: dict[str, list[int]] = {}
+    cursor = 0
+    endpoint_indices = {index for _, index in endpoints}
+    for label, body_index in endpoints:
+        parts.append(np.concatenate([positions[:, body_index], quaternions[:, body_index]], axis=-1))
+        slices[label] = [cursor, cursor + 7]
+        cursor += 7
+    remaining_names: list[str] = []
+    for body_index, body_name in enumerate(tracked_names):
+        if body_index in endpoint_indices:
+            continue
+        parts.append(positions[:, body_index])
+        slices[f"{body_name}_position"] = [cursor, cursor + 3]
+        remaining_names.append(body_name)
+        cursor += 3
+    return np.concatenate(parts, axis=-1).astype(np.float32), {
+        "dimension": cursor,
+        "endpoint_body_names": {label: tracked_names[index] for label, index in endpoints},
+        "remaining_position_body_names": remaining_names,
+        "slices": slices,
+        "coordinate_frame": "ego_camera",
+        "quaternion_convention": "xyzw",
+    }
 
 
 def _contact_mask(
@@ -270,14 +252,16 @@ def _contact_mask(
 
 def process_episode(
     raw: RawRolloutEpisode,
-    proprio_fields: tuple[str, ...],
-    hand_condition_fields: tuple[str, ...],
     action_field: str = "action",
     object_mesh_paths: tuple[str, ...] = (),
     terrain_mesh_paths: tuple[str, ...] = (),
     num_condition_points: int | None = None,
     num_object_condition_points: int | None = None,
     num_terrain_condition_points: int | None = None,
+    robot_pointcloud_path: str | None = None,
+    num_robot_points: int = 1024,
+    robot_pointcloud_mode: str = "both",
+    use_synthetic_robot_pointcloud: bool = True,
     use_actual_object_condition: bool = False,
 ) -> tuple[dict[str, np.ndarray], dict[str, object]]:
     """Build one named-array distillation sample from a raw rollout."""
@@ -347,28 +331,51 @@ def process_episode(
         condition_quat = reference_quat
 
     length = next(iter(channels.values())).shape[0]
-    condition_object_pointcloud = _build_object_pointcloud(
-        condition_pos,
-        condition_quat,
-        object_mesh_paths,
-        object_point_count,
+    camera_pose = np.asarray(channels.get("ego_camera_pose"), dtype=np.float32)
+    if camera_pose.shape != (length, 7):
+        raise ValueError(f"ego_camera_pose must be (T,7) XYZW, got {camera_pose.shape}")
+    templates = _TEMPLATES
+    if object_point_count > 0 and object_mesh_paths:
+        object_pos_cam, object_quat_cam = transform_poses_to_camera(
+            condition_pos, condition_quat, camera_pose
+        )
+        condition_object_pointcloud = build_condition_pointcloud(
+            _as_object_pose(object_pos_cam, object_quat_cam),
+            object_mesh_paths,
+            templates,
+            sample_count=object_point_count,
+        )
+    else:
+        condition_object_pointcloud = None
+    center_source = channels.get("reference_root_pos_w", channels.get("reference_object_pos_w"))
+    centers = (
+        center_source[:, 0] if center_source is not None and center_source.ndim == 3
+        else center_source if center_source is not None
+        else np.zeros((length, 3), dtype=np.float32)
     )
-    condition_terrain_pointcloud = _build_terrain_pointcloud(
-        channels,
+    env_origin = channels.get("env_origin")
+    condition_terrain_pointcloud = build_terrain_pointcloud(
+        centers,
         terrain_mesh_paths,
+        templates,
         terrain_point_count,
+        env_origin=None if env_origin is None else env_origin[0],
     )
     if condition_object_pointcloud is None:
         condition_object_pointcloud = np.zeros((length, 0, 3), dtype=np.float32)
     if condition_terrain_pointcloud is None:
         condition_terrain_pointcloud = np.zeros((length, 0, 3), dtype=np.float32)
+    elif condition_terrain_pointcloud.shape[1] > 0:
+        condition_terrain_pointcloud = transform_points_to_camera(
+            condition_terrain_pointcloud, camera_pose
+        )
     condition_pointcloud = np.concatenate(
         [condition_object_pointcloud, condition_terrain_pointcloud], axis=1
     ).astype(np.float32)
 
-    proprio, proprio_slices, proprio_shapes = _flatten_fields(channels, proprio_fields)
-    hand_condition, hand_slices, hand_shapes = _flatten_fields(
-        channels, hand_condition_fields
+    proprio, proprio_layout = _build_proprio(channels, raw.metadata, camera_pose)
+    motion_condition, motion_condition_layout = _build_motion_condition(
+        channels, raw.metadata, camera_pose
     )
     actions = np.asarray(channels[action_field], dtype=np.float32)
     if actions.ndim != 2:
@@ -388,21 +395,37 @@ def process_episode(
         reference_pose_pos = reference_pos[:-1] if apply_actual_object_condition else reference_pos
         reference_pose_quat = reference_quat[:-1] if apply_actual_object_condition else reference_quat
     object_condition = _as_object_pose(reference_pose_pos, reference_pose_quat)
-    camera_pose = np.asarray(channels.get("ego_camera_pose", np.zeros((length, 7))), dtype=np.float32)
     camera_intrinsics = np.asarray(
         channels.get("ego_camera_intrinsics", np.zeros((length, 3, 3))), dtype=np.float32
     )
     observation_pointcloud = np.asarray(
         channels.get("observation_pointcloud", np.zeros((length, 0, 3))), dtype=np.float32
     )
-    synthetic_robot_pointcloud = np.asarray(
-        channels.get("robot_body_pos_w", np.zeros((length, 0, 3))), dtype=np.float32
-    )
+    if use_synthetic_robot_pointcloud:
+        robot_pos = np.asarray(channels.get("robot_body_pos_w"), dtype=np.float32)
+        robot_quat = np.asarray(channels.get("robot_body_quat_w"), dtype=np.float32)
+        robot_names = [str(name) for name in raw.metadata.get("body_names", [])]
+        if not robot_pointcloud_path:
+            raise ValueError("use_synthetic_robot_pointcloud requires --robot-pointcloud-path")
+        if robot_pos.shape[:2] != robot_quat.shape[:2] or robot_pos.shape[1] != len(robot_names):
+            raise ValueError("Robot body poses do not match metadata body_names")
+        robot_pos_cam, robot_quat_cam = transform_poses_to_camera(
+            robot_pos, robot_quat, camera_pose
+        )
+        synthetic_robot_pointcloud = build_robot_pointcloud(
+            _as_object_pose(robot_pos_cam, robot_quat_cam),
+            robot_names,
+            robot_pointcloud_path,
+            templates,
+            sample_count=num_robot_points,
+            mode=robot_pointcloud_mode,
+        )
+    else:
+        synthetic_robot_pointcloud = np.zeros((length, 0, 3), dtype=np.float32)
 
     arrays: dict[str, np.ndarray] = {
         "proprio": proprio,
-        "hand_condition": hand_condition,
-        "motion_condition": hand_condition,
+        "motion_condition": motion_condition,
         "object_condition": object_condition,
         "terrain_condition": condition_terrain_pointcloud,
         "actions": actions,
@@ -421,8 +444,6 @@ def process_episode(
         "robot_joint_pos",
         "robot_body_pos_w",
         "robot_body_quat_w",
-        "reference_robot_body_pos_w",
-        "reference_robot_body_quat_w",
         "reference_body_pos_w",
         "reference_body_quat_w",
         "reference_root_pos_w",
@@ -439,24 +460,28 @@ def process_episode(
 
     metadata = {
         **raw.metadata,
-        "format": "ohm.distill_episode.v3",
+        "format": "ohm.distill_episode.v7",
         "source_length": source_length,
-        "proprio_fields": list(proprio_fields),
-        "hand_condition_fields": list(hand_condition_fields),
+        "proprio_source": "actual_robot_endpoint_poses_and_joint_positions",
+        "motion_condition_source": "retargeted_reference_trajectory_camera_frame",
+        "coordinate_frame": "ego_camera",
+        "camera_pose_quaternion_convention": "xyzw",
         "action_field": action_field,
         "object_mesh_paths": list(object_mesh_paths),
         "terrain_mesh_paths": list(terrain_mesh_paths),
         "num_condition_points": num_condition_points,
         "num_object_condition_points": object_point_count,
         "num_terrain_condition_points": terrain_point_count,
-        "proprio_slices": proprio_slices,
-        "proprio_shapes": proprio_shapes,
-        "hand_condition_slices": hand_slices,
-        "hand_condition_shapes": hand_shapes,
+        "proprio_layout": proprio_layout,
+        "motion_condition_layout": motion_condition_layout,
         "use_actual_object_condition": use_actual_object_condition,
         "actual_object_condition_applied": apply_actual_object_condition,
         "actual_condition_timestep_offset": 1 if apply_actual_object_condition else 0,
-        "synthetic_robot_pointcloud_source": "robot_body_pos_w_body_centers",
+        "use_synthetic_robot_pointcloud": use_synthetic_robot_pointcloud,
+        "robot_pointcloud_path": robot_pointcloud_path,
+        "robot_pointcloud_mode": robot_pointcloud_mode,
+        "num_robot_points": num_robot_points if use_synthetic_robot_pointcloud else 0,
+        "synthetic_robot_pointcloud_source": "actual_robot_link_meshes_camera_frame",
         "grasp_frame_mask_source": "contact" if "contact" in channels else "unavailable_zeros",
     }
     return arrays, metadata
@@ -470,14 +495,25 @@ def main() -> None:
         required=True,
         help="Processed tar path, or a directory in which data.tar will be written",
     )
-    parser.add_argument("--proprio-fields", nargs="+", required=True)
-    parser.add_argument("--hand-condition-fields", nargs="+", required=True)
     parser.add_argument("--action-field", default="action")
     parser.add_argument("--object-mesh-path", action="append", default=[])
     parser.add_argument("--terrain-mesh-path", action="append", default=[])
     parser.add_argument("--num-condition-points", type=int, default=None)
     parser.add_argument("--num-object-condition-points", type=int, default=None)
     parser.add_argument("--num-terrain-condition-points", type=int, default=None)
+    parser.add_argument("--robot-pointcloud-path", default=None, help="Per-link .npz or robot URDF")
+    parser.add_argument("--num-robot-points", type=int, default=1024)
+    parser.add_argument(
+        "--robot-pointcloud-mode",
+        choices=("hands", "foots", "both", "whole_body"),
+        default="both",
+        help="Robot links used to build synthetic_robot_pointcloud",
+    )
+    parser.add_argument(
+        "--use-synthetic-robot-pointcloud",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     parser.add_argument("--use-actual-object-condition", action="store_true", default=False)
     args = parser.parse_args()
 
@@ -498,14 +534,16 @@ def main() -> None:
             )
             arrays, metadata = process_episode(
                 raw=raw,
-                proprio_fields=tuple(args.proprio_fields),
-                hand_condition_fields=tuple(args.hand_condition_fields),
                 action_field=args.action_field,
                 object_mesh_paths=object_mesh_paths,
                 terrain_mesh_paths=terrain_mesh_paths,
                 num_condition_points=args.num_condition_points,
                 num_object_condition_points=args.num_object_condition_points,
                 num_terrain_condition_points=args.num_terrain_condition_points,
+                robot_pointcloud_path=args.robot_pointcloud_path,
+                num_robot_points=args.num_robot_points,
+                robot_pointcloud_mode=args.robot_pointcloud_mode,
+                use_synthetic_robot_pointcloud=args.use_synthetic_robot_pointcloud,
                 use_actual_object_condition=args.use_actual_object_condition,
             )
             key = f"trajectory_{index:06d}"
@@ -519,6 +557,8 @@ def main() -> None:
             {
                 "source": str(input_tar_path),
                 "use_actual_object_condition": args.use_actual_object_condition,
+                "use_synthetic_robot_pointcloud": args.use_synthetic_robot_pointcloud,
+                "robot_pointcloud_mode": args.robot_pointcloud_mode,
             }
         )
     except BaseException:

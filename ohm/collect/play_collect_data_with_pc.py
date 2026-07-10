@@ -41,13 +41,16 @@ except ImportError:
 @dataclass(frozen=True)
 class PointCloudCollectionConfig:
     config: CollectionConfig = CollectionConfig()
-    save_ego_camera_first_frame: bool = True
+    save_ego_camera_sampled_frames: bool = True
+    ego_camera_sample_interval: int = 10
+    ego_camera_sample_trajectory_index: int = 0
     collect_ego_camera_timeseries: bool = True
     collect_observation_pointcloud: bool = True
     use_noised_depth_for_observation_pointcloud: bool = False
     use_terrain: bool = False
     num_observation_points: int | None = None
     num_object_observation_points: int | None = None
+    num_robot_observation_points: int | None = None
     num_terrain_observation_points: int | None = None
     record_video: bool = True
     video_length: int = 150
@@ -138,6 +141,7 @@ def _collect_step_channels(
     collect_observation_pointcloud: bool,
     use_noised_depth_for_observation_pointcloud: bool,
     num_object_observation_points: int,
+    num_robot_observation_points: int,
     num_terrain_observation_points: int,
 ) -> dict[str, np.ndarray]:
     sim = env.simulator
@@ -173,7 +177,7 @@ def _collect_step_channels(
             'command', 'joint_pos', 'joint_vel', 'body_pos_relative_w', 'body_quat_relative_w',
             'body_pos_w', 'body_quat_w', 'body_lin_vel_w', 'body_ang_vel_w', 'root_pos_w',
             'root_quat_w', 'root_lin_vel_w', 'root_ang_vel_w', 'robot_joint_pos',
-            'robot_joint_vel', 'robot_body_pos_w', 'robot_body_quat_w',
+            'robot_joint_vel',
         ):
             _add_tensor(channels, f'reference_{name}', _safe_getattr(motion, name), num_envs)
         for name in (
@@ -219,6 +223,7 @@ def _collect_step_channels(
                     depth_valid=camera_obs.get('depth_valid', camera_obs.get('mask')),
                     segmentation_labels=camera_obs.get('segmentation_labels'),
                     num_object_points=num_object_observation_points,
+                    num_robot_points=num_robot_observation_points,
                     num_terrain_points=num_terrain_observation_points,
                 )
                 _add_tensor(channels, 'observation_pointcloud', obs_pc, num_envs)
@@ -277,9 +282,10 @@ def _build_observation_pointcloud(
     depth_valid: torch.Tensor | None,
     segmentation_labels: torch.Tensor | None,
     num_object_points: int,
+    num_robot_points: int,
     num_terrain_points: int,
 ) -> torch.Tensor | None:
-    """Build Vid2Dex-style object point-cloud observations in the camera frame."""
+    """Build fixed-size object, terrain, and robot point sets in the camera frame."""
     if depth is None or intrinsics is None:
         return None
     if depth.ndim == 4 and depth.shape[-1] == 1:
@@ -302,17 +308,18 @@ def _build_observation_pointcloud(
 
     if segmentation_labels is not None:
         labels = segmentation_labels.reshape(depth.shape[0], -1)
-        object_mask = depth_mask & (labels >= 3)
+        object_mask = depth_mask & (labels == 3)
+        robot_mask = depth_mask & ((labels == 4) | (labels == 5))
         terrain_mask = depth_mask & (labels == 1)
     else:
         object_mask = depth_mask
+        robot_mask = torch.zeros_like(depth_mask)
         terrain_mask = torch.zeros_like(depth_mask)
 
     object_points = _sample_masked_points(points, object_mask, num_object_points)
-    if num_terrain_points <= 0:
-        return object_points
     terrain_points = _sample_masked_points(points, terrain_mask, num_terrain_points)
-    return torch.cat([object_points, terrain_points], dim=1)
+    robot_points = _sample_masked_points(points, robot_mask, num_robot_points)
+    return torch.cat([object_points, terrain_points, robot_points], dim=1)
 
 
 def _sample_masked_points(
@@ -406,23 +413,28 @@ def _write_image(path: Path, frame: np.ndarray) -> None:
     imageio.imwrite(path, frame)
 
 
-def _capture_missing_first_depth_frames(
-    env: Any,
-    first_depth_frames: list[np.ndarray | None],
+def _save_sampled_depth_frames(
+    output_dir: Path,
+    trajectory_index: int,
+    depth: np.ndarray,
+    interval: int,
     max_depth: float,
 ) -> None:
-    missing_env_ids = [env_id for env_id, frame in enumerate(first_depth_frames) if frame is None]
-    if not missing_env_ids:
-        return
-    camera_obs = getattr(env, 'get_camera_observations', lambda: None)()
-    if not isinstance(camera_obs, dict):
-        return
-    depth = camera_obs.get('depth')
-    if not isinstance(depth, torch.Tensor):
-        return
-    frames = _depth_image_frames(_numpy(depth), max_depth)
-    for env_id in missing_env_ids:
-        first_depth_frames[env_id] = frames[env_id]
+    frame_indices = list(range(0, len(depth), interval))
+    if frame_indices and frame_indices[-1] != len(depth) - 1:
+        frame_indices.append(len(depth) - 1)
+    sampled_frames = _depth_image_frames(depth[frame_indices], max_depth)
+    trajectory_dir = output_dir / 'ego_depth_sampled_frames' / f'trajectory_{trajectory_index:06d}'
+    for source_frame_index, frame in zip(frame_indices, sampled_frames, strict=True):
+        _write_image(trajectory_dir / f'frame_{source_frame_index:06d}_depth.png', frame)
+    logger.info(
+        'Saved {} sampled depth frames from trajectory {} (length={}, interval={}) to {}',
+        len(frame_indices),
+        trajectory_index,
+        len(depth),
+        interval,
+        trajectory_dir,
+    )
 
 
 def _new_buffers(num_envs: int) -> list[dict[str, list[np.ndarray]]]:
@@ -466,20 +478,24 @@ def _flush_episode(
     output_dir: Path,
     pc_cfg: PointCloudCollectionConfig,
     max_depth: float,
-    first_depth_frame: np.ndarray | None,
     reference_motion_length: int | None = None,
 ) -> tuple[int, int]:
     buffer = buffers[env_id]
     length = len(buffer.get('action', []))
     if length >= min_episode_steps or (allow_short and length > 0):
         channels = {name: np.stack(values[:length]) for name, values in buffer.items() if values}
-        if pc_cfg.save_ego_camera_first_frame and 'ego_camera_depth' in channels:
-            image_path = output_dir / 'ego_depth_first_frames' / f'trajectory_{episode_index:06d}_depth.png'
-            first_depth = _depth_image_frames(channels['ego_camera_depth'][:1], max_depth)[0]
-            _write_image(image_path, first_depth)
-        elif pc_cfg.save_ego_camera_first_frame and first_depth_frame is not None:
-            image_path = output_dir / 'ego_depth_first_frames' / f'trajectory_{episode_index:06d}_depth.png'
-            _write_image(image_path, first_depth_frame)
+        if (
+            pc_cfg.save_ego_camera_sampled_frames
+            and episode_index == pc_cfg.ego_camera_sample_trajectory_index
+            and 'ego_camera_depth' in channels
+        ):
+            _save_sampled_depth_frames(
+                output_dir,
+                episode_index,
+                channels['ego_camera_depth'],
+                pc_cfg.ego_camera_sample_interval,
+                max_depth,
+            )
         episode_metadata = {
             **metadata,
             'source_env_id': env_id,
@@ -516,20 +532,36 @@ def main() -> None:
     collect_cfg = collect_wrapper_cfg.collect.config
     pc_cfg = collect_wrapper_cfg.collect
     if pc_cfg.use_terrain:
-        num_observation_points = pc_cfg.num_observation_points or 2048
-        num_object_observation_points = pc_cfg.num_object_observation_points or 1024
+        non_robot_point_budget = pc_cfg.num_observation_points or 1024
+        num_object_observation_points = pc_cfg.num_object_observation_points or 512
         num_terrain_observation_points = pc_cfg.num_terrain_observation_points or (
-            num_observation_points - num_object_observation_points
+            non_robot_point_budget - num_object_observation_points
         )
     else:
-        num_observation_points = pc_cfg.num_observation_points or 1024
-        num_object_observation_points = pc_cfg.num_object_observation_points or num_observation_points
+        non_robot_point_budget = pc_cfg.num_observation_points or 1024
+        num_object_observation_points = pc_cfg.num_object_observation_points or non_robot_point_budget
         num_terrain_observation_points = 0
-    if num_object_observation_points < 0 or num_terrain_observation_points < 0:
+    include_robot = config.simulator.config.scene.ego_pointcloud.include_hands \
+        or config.simulator.config.scene.ego_pointcloud.include_foots
+    num_robot_observation_points = (pc_cfg.num_robot_observation_points or 1024) if include_robot else 0
+    if min(num_object_observation_points, num_robot_observation_points, num_terrain_observation_points) < 0:
         raise ValueError('Observation point counts must be non-negative.')
+    if num_object_observation_points + num_terrain_observation_points != non_robot_point_budget:
+        raise ValueError(
+            'Object and terrain observation point counts must sum to num_observation_points '
+            f'({non_robot_point_budget}).'
+        )
     if pc_cfg.video_length <= 0 or pc_cfg.video_interval <= 0:
         raise ValueError('Video length and interval must be positive step counts.')
-    num_observation_points = num_object_observation_points + num_terrain_observation_points
+    if pc_cfg.ego_camera_sample_interval <= 0:
+        raise ValueError('Ego camera sample interval must be a positive frame count.')
+    if pc_cfg.ego_camera_sample_trajectory_index < 0:
+        raise ValueError('Ego camera sample trajectory index must be non-negative.')
+    if pc_cfg.save_ego_camera_sampled_frames and not pc_cfg.collect_ego_camera_timeseries:
+        raise ValueError('Sampled depth-frame export requires collect_ego_camera_timeseries=True.')
+    num_observation_points = (
+        num_object_observation_points + num_terrain_observation_points + num_robot_observation_points
+    )
     logger_cfg = logger_values.disabled
     if pc_cfg.record_video:
         logger_cfg = replace(
@@ -590,7 +622,6 @@ def main() -> None:
         output_dir.mkdir(parents=True, exist_ok=True)
         writer = RolloutTarWriter(output_dir)
         buffers = _new_buffers(env.num_envs)
-        first_depth_frames: list[np.ndarray | None] = [None] * env.num_envs
         sim = env.simulator
         motion = _motion_command(env)
         metadata: dict[str, object] = {
@@ -606,7 +637,9 @@ def main() -> None:
             'use_terrain': pc_cfg.use_terrain,
             'num_observation_points': num_observation_points,
             'num_object_observation_points': num_object_observation_points,
+            'num_robot_observation_points': num_robot_observation_points,
             'num_terrain_observation_points': num_terrain_observation_points,
+            'observation_pointcloud_layout': ['object', 'terrain', 'robot'],
             'observation_pointcloud_depth_source': (
                 'noised' if pc_cfg.use_noised_depth_for_observation_pointcloud else 'raw'
             ),
@@ -736,8 +769,6 @@ def main() -> None:
                 pre_step_motion = motion_snapshot()
                 actor_state['step'] = sim_steps
                 actor_state = algo._pre_eval_env_step(actor_state)
-                if pc_cfg.save_ego_camera_first_frame and not pc_cfg.collect_ego_camera_timeseries:
-                    _capture_missing_first_depth_frames(env, first_depth_frames, ego_depth_max_distance)
                 pending = _collect_step_channels(
                     env,
                     algo,
@@ -747,6 +778,7 @@ def main() -> None:
                     collect_observation_pointcloud=pc_cfg.collect_observation_pointcloud,
                     use_noised_depth_for_observation_pointcloud=pc_cfg.use_noised_depth_for_observation_pointcloud,
                     num_object_observation_points=num_object_observation_points,
+                    num_robot_observation_points=num_robot_observation_points,
                     num_terrain_observation_points=num_terrain_observation_points,
                 )
                 actor_state = algo.env_step(actor_state)
@@ -807,10 +839,8 @@ def main() -> None:
                     output_dir=output_dir,
                     pc_cfg=pc_cfg,
                     max_depth=ego_depth_max_distance,
-                    first_depth_frame=first_depth_frames[env_id],
                     reference_motion_length=int(reference_lengths_np[env_id]),
                 )
-                first_depth_frames[env_id] = None
                 total_steps_collected += added_steps
                 if added_steps:
                     pbar_collect.update(added_steps)
@@ -839,9 +869,7 @@ def main() -> None:
                     output_dir=output_dir,
                     pc_cfg=pc_cfg,
                     max_depth=ego_depth_max_distance,
-                    first_depth_frame=first_depth_frames[env_id],
                 )
-                first_depth_frames[env_id] = None
                 total_steps_collected += added_steps
                 if added_steps:
                     pbar_collect.update(added_steps)

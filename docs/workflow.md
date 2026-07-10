@@ -91,13 +91,13 @@ Each episode stores:
 
 ## 4. Distill
 
-`DistillDataset` constructs future condition windows and expert action
-horizons. `DP3ConditionEncoder` encodes the future reference tokens using a
-shared MLP and max pooling. `HumanoidDistillPolicy` combines that feature with
-the deployable observation and predicts expert actions.
+The processed tar stores deployable proprioception and segmented camera point
+clouds, retargeted `motion_condition`, object/terrain condition point clouds,
+and expert actions. The DP3 dataset constructs history/future windows and the
+DP3 policy encodes point clouds before diffusion-policy training.
 
 ```bash
-bash scripts/distill/run_distill_train.sh
+bash scripts/distill/train_ddp.sh
 ```
 
 ## 5. Deploy

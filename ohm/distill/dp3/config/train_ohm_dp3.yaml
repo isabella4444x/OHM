@@ -1,0 +1,132 @@
+defaults:
+  - task: ohm_processed
+  - _self_
+
+name: train_ohm_dp3
+task_name: ${task.name}
+shape_meta: ${task.shape_meta}
+exp_name: ohm_dp3_distill
+
+horizon: 8
+n_obs_steps: 2
+n_action_steps: 1
+future_cond_offsets: [10, 20]
+message: "" # optional suffix to distinguish runs in wandb
+
+policy:
+  _target_: ohm.distill.dp3.policy.dp3.DP3
+  shape_meta: ${shape_meta}
+  horizon: ${horizon}
+  n_obs_steps: ${n_obs_steps}
+  n_action_steps: ${n_action_steps}
+  future_cond_offsets: ${future_cond_offsets}
+  condition_type: film
+  use_down_condition: true
+  use_mid_condition: true
+  use_up_condition: true
+  diffusion_step_embed_dim: 128
+  down_dims: [256, 512, 1024]
+  kernel_size: 5
+  n_groups: 8
+  encoder_output_dim: 256
+  encoder_type: dp3
+  share_encoder: false
+  use_pointcloud_source_mask: true
+  use_synthetic_robot_pointcloud: ${task.use_synthetic_robot_pointcloud}
+  use_pc_color: false
+  pointcloud_encoder_cfg:
+    use_layernorm: true
+    final_norm: layernorm
+    hidden_channels: [64, 128, 256]
+  augmentation: {}
+  noise_scheduler:
+    _target_: ohm.distill.dp3.model.diffusion.scheduler.SimpleDDIMScheduler
+    num_train_timesteps: 100
+    beta_start: 0.0001
+    beta_end: 0.02
+    beta_schedule: squaredcos_cap_v2
+    clip_sample: true
+    set_alpha_to_one: true
+    steps_offset: 0
+    prediction_type: sample
+  num_inference_steps: 10
+
+ema:
+  _target_: ohm.distill.dp3.model.diffusion.ema_model.EMAModel
+  update_after_step: 0
+  inv_gamma: 1.0
+  power: 0.75
+  min_value: 0.0
+  max_value: 0.9999
+
+dataloader:
+  batch_size: 32
+  num_workers: 4
+  shuffle: true
+  pin_memory: true
+  persistent_workers: false
+
+val_dataloader:
+  batch_size: 32
+  num_workers: 2
+  shuffle: false
+  pin_memory: true
+  persistent_workers: false
+
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 0.00025
+  betas: [0.95, 0.999]
+  eps: 1.0e-8
+  weight_decay: 1.0e-6
+
+training:
+  device: cuda:0
+  seed: 42
+  debug: false
+  resume: true
+  lr_scheduler: cosine
+  lr_warmup_steps: 500
+  num_epochs: 500
+  gradient_accumulate_every: 1
+  use_ema: true
+  rollout_every: 200
+  checkpoint_every: 4
+  val_every: 2
+  sample_every: 2
+  max_train_steps: null
+  max_val_steps: null
+  tqdm_interval_sec: 1.0
+  mixed_precision: "no"
+
+logging:
+  group: ${exp_name}
+  id: null
+  mode: online
+  name: ${now:%Y.%m.%d-%H.%M.%S}_${name}_${task_name}_${message}
+  project: ohm_dp3
+  resume: true
+  tags:
+  - dp3
+  - ohm
+  - distill
+
+checkpoint:
+  save_ckpt: true
+  save_periodic_ckpt_every: 50
+  topk:
+    monitor_key: val_loss
+    mode: min
+    k: 1
+    format_str: epoch={epoch:04d}-val_loss={val_loss:.3f}.ckpt
+  save_last_ckpt: true
+  save_last_snapshot: false
+
+hydra:
+  job:
+    override_dirname: ${name}
+  run:
+    dir: logs/dp3/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+  sweep:
+    dir: logs/dp3/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+    subdir: ${hydra.job.num}
