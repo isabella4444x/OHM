@@ -102,6 +102,11 @@ def _localize_positions(channels: dict[str, torch.Tensor], origins: torch.Tensor
             localized[:, :3] -= origins
             channels[name] = localized
             continue
+        if name == 'object_root_state' and value.ndim == 2 and value.shape[1] >= 3:
+            localized = value.clone()
+            localized[:, :3] -= origins
+            channels[name] = localized
+            continue
         if name not in {'ego_pointcloud_world', 'ego_sensor_pos_w'} and not (
             name.endswith('_pos_w') or name.endswith('_pos_relative_w')
         ):
@@ -212,6 +217,13 @@ def _collect_step_channels(
     _add_tensor(channels, 'previous_action', getattr(action_manager, 'action', None), num_envs)
     if use_delta_action:
         _add_tensor(channels, 'target_delta_action', _action_space_target_delta(env, actions), num_envs)
+    try:
+        object_root_state = sim.get_actor_states(
+            ['object'], torch.arange(num_envs, device=env.device, dtype=torch.long)
+        )
+    except Exception:
+        object_root_state = None
+    _add_tensor(channels, 'object_root_state', object_root_state, num_envs)
     _add_tensor(channels, 'robot_joint_pos', getattr(sim, 'dof_pos', None), num_envs)
     _add_tensor(channels, 'robot_joint_vel', getattr(sim, 'dof_vel', None), num_envs)
     _add_tensor(channels, 'robot_root_state', getattr(sim, 'robot_root_states', None), num_envs)

@@ -461,6 +461,7 @@ def process_episode(
         "reference_body_quat_w",
         "reference_root_pos_w",
         "reference_root_quat_w",
+        "object_root_state",
         "reference_simulator_object_pos_w",
         "reference_simulator_object_quat_w",
         "reference_simulator_object_lin_vel_w",
