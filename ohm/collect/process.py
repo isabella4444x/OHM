@@ -253,6 +253,7 @@ def _contact_mask(
 def process_episode(
     raw: RawRolloutEpisode,
     action_field: str = "action",
+    use_delta_action: bool = False,
     object_mesh_paths: tuple[str, ...] = (),
     terrain_mesh_paths: tuple[str, ...] = (),
     num_condition_points: int | None = None,
@@ -265,11 +266,13 @@ def process_episode(
     use_actual_object_condition: bool = False,
 ) -> tuple[dict[str, np.ndarray], dict[str, object]]:
     """Build one named-array distillation sample from a raw rollout."""
-    use_terrain = bool(raw.metadata.get("use_terrain", False))
+    include_terrain = bool(
+        raw.metadata.get("include_terrain", raw.metadata.get("use_terrain", False))
+    )
     if num_condition_points is None:
         num_condition_points = int(raw.metadata.get("num_observation_points", 1024))
     requested_condition_points = num_condition_points
-    if use_terrain:
+    if include_terrain:
         default_object_count = int(
             raw.metadata.get("num_object_observation_points", num_condition_points // 2)
         )
@@ -292,7 +295,7 @@ def process_episode(
         terrain_point_count = 0
     if not object_mesh_paths:
         object_point_count = 0
-        if use_terrain and num_terrain_condition_points is None:
+        if include_terrain and num_terrain_condition_points is None:
             terrain_point_count = requested_condition_points
     if object_point_count < 0 or terrain_point_count < 0:
         raise ValueError("Condition point counts must be non-negative")
@@ -377,7 +380,12 @@ def process_episode(
     motion_condition, motion_condition_layout = _build_motion_condition(
         channels, raw.metadata, camera_pose
     )
-    actions = np.asarray(channels[action_field], dtype=np.float32)
+    selected_action_field = "target_delta_action" if use_delta_action else action_field
+    if selected_action_field not in channels:
+        raise KeyError(
+            f"Missing action field {selected_action_field!r}. Available fields: {sorted(channels)}"
+        )
+    actions = np.asarray(channels[selected_action_field], dtype=np.float32)
     if actions.ndim != 2:
         actions = actions.reshape(length, -1)
 
@@ -441,13 +449,24 @@ def process_episode(
         "synthetic_robot_pointcloud": synthetic_robot_pointcloud,
     }
     for name in (
+        "env_origin",
+        "motion_id",
+        "motion_timestep",
+        "robot_root_state",
         "robot_joint_pos",
+        "robot_joint_vel",
         "robot_body_pos_w",
         "robot_body_quat_w",
         "reference_body_pos_w",
         "reference_body_quat_w",
         "reference_root_pos_w",
         "reference_root_quat_w",
+        "reference_simulator_object_pos_w",
+        "reference_simulator_object_quat_w",
+        "reference_simulator_object_lin_vel_w",
+        "reference_object_pos_w",
+        "reference_object_quat_w",
+        "reference_object_lin_vel_w",
         "reward",
         "done",
         "terminated",
@@ -466,7 +485,19 @@ def process_episode(
         "motion_condition_source": "retargeted_reference_trajectory_camera_frame",
         "coordinate_frame": "ego_camera",
         "camera_pose_quaternion_convention": "xyzw",
-        "action_field": action_field,
+        "action_field": selected_action_field,
+        "action_type": (
+            "target_delta_action"
+            if selected_action_field == "target_delta_action"
+            else "absolute_action"
+        ),
+        "requested_action_field": action_field,
+        "use_delta_action": use_delta_action,
+        "target_delta_action_source": (
+            "next_processed_action_minus_current_processed_control_target"
+            if selected_action_field == "target_delta_action"
+            else "unavailable"
+        ),
         "object_mesh_paths": list(object_mesh_paths),
         "terrain_mesh_paths": list(terrain_mesh_paths),
         "num_condition_points": num_condition_points,
@@ -496,6 +527,7 @@ def main() -> None:
         help="Processed tar path, or a directory in which data.tar will be written",
     )
     parser.add_argument("--action-field", default="action")
+    parser.add_argument("--use-delta-action", action="store_true", default=False)
     parser.add_argument("--object-mesh-path", action="append", default=[])
     parser.add_argument("--terrain-mesh-path", action="append", default=[])
     parser.add_argument("--num-condition-points", type=int, default=None)
@@ -535,6 +567,7 @@ def main() -> None:
             arrays, metadata = process_episode(
                 raw=raw,
                 action_field=args.action_field,
+                use_delta_action=args.use_delta_action,
                 object_mesh_paths=object_mesh_paths,
                 terrain_mesh_paths=terrain_mesh_paths,
                 num_condition_points=args.num_condition_points,
@@ -556,6 +589,7 @@ def main() -> None:
         writer.close(
             {
                 "source": str(input_tar_path),
+                "use_delta_action": args.use_delta_action,
                 "use_actual_object_condition": args.use_actual_object_condition,
                 "use_synthetic_robot_pointcloud": args.use_synthetic_robot_pointcloud,
                 "robot_pointcloud_mode": args.robot_pointcloud_mode,

@@ -39,12 +39,12 @@ COLLECT_OBSERVATION_POINTCLOUD="${COLLECT_OBSERVATION_POINTCLOUD:-True}"
 SAVE_EGO_CAMERA_SAMPLED_FRAMES="${SAVE_EGO_CAMERA_SAMPLED_FRAMES:-True}"
 EGO_CAMERA_SAMPLE_INTERVAL="${EGO_CAMERA_SAMPLE_INTERVAL:-10}"
 EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX="${EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX:-0}"
-USE_TERRAIN="${USE_TERRAIN:-False}"
+INCLUDE_TERRAIN="${INCLUDE_TERRAIN:-${USE_TERRAIN:-False}}"
 INCLUDE_HANDS="${INCLUDE_HANDS:-True}"
 INCLUDE_FOOTS="${INCLUDE_FOOTS:-False}"
 
 NUM_ROBOT_OBSERVATION_POINTS="${NUM_ROBOT_OBSERVATION_POINTS:-1024}"
-case "${USE_TERRAIN,,}" in
+case "${INCLUDE_TERRAIN,,}" in
   true|1|yes|y)
     NUM_OBSERVATION_POINTS="${NUM_OBSERVATION_POINTS:-1024}"
     NUM_OBJECT_OBSERVATION_POINTS="${NUM_OBJECT_OBSERVATION_POINTS:-512}"
@@ -55,7 +55,7 @@ case "${USE_TERRAIN,,}" in
     NUM_OBJECT_OBSERVATION_POINTS="${NUM_OBJECT_OBSERVATION_POINTS:-1024}"
     NUM_TERRAIN_OBSERVATION_POINTS=0
     ;;
-  *) echo "USE_TERRAIN must be true/false or 1/0" >&2; exit 2 ;;
+  *) echo "INCLUDE_TERRAIN must be true/false or 1/0" >&2; exit 2 ;;
 esac
 VIDEO_ENABLED="${VIDEO_ENABLED:-True}"
 VIDEO_LENGTH="${VIDEO_LENGTH:-150}"
@@ -103,7 +103,7 @@ while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$COLLECT_OBSERVATION_POINTCLOUD" "--collect.collect-observation-pointcloud" "--collect.no-collect-observation-pointcloud")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$SAVE_EGO_CAMERA_SAMPLED_FRAMES" "--collect.save-ego-camera-sampled-frames" "--collect.no-save-ego-camera-sampled-frames")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$VIDEO_ENABLED" "--collect.record-video" "--collect.no-record-video")
-while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$USE_TERRAIN" "--collect.use-terrain" "--collect.no-use-terrain")
+while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$INCLUDE_TERRAIN" "--collect.include-terrain" "--collect.no-include-terrain")
 
 ENV_OVERRIDE_ARGS=()
 [[ -n "$MOTION_FILE" ]] && ENV_OVERRIDE_ARGS+=(--command.setup-terms.motion-command.params.motion-config.motion-file "$MOTION_FILE")
@@ -123,7 +123,7 @@ echo "Headless: $HEADLESS_TYRO"
 echo "Camera timeseries: $COLLECT_CAMERA_TIMESERIES"
 echo "Observation pointcloud: $COLLECT_OBSERVATION_POINTCLOUD"
 echo "Sampled depth frames: enabled=$SAVE_EGO_CAMERA_SAMPLED_FRAMES trajectory=$EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX interval=$EGO_CAMERA_SAMPLE_INTERVAL"
-echo "Use terrain: $USE_TERRAIN"
+echo "Include terrain: $INCLUDE_TERRAIN"
 echo "Include hands: $INCLUDE_HANDS"
 echo "Include foots: $INCLUDE_FOOTS"
 echo "Observation points: total=$((NUM_OBSERVATION_POINTS + NUM_ROBOT_OBSERVATION_POINTS)) object=$NUM_OBJECT_OBSERVATION_POINTS terrain=$NUM_TERRAIN_OBSERVATION_POINTS robot=$NUM_ROBOT_OBSERVATION_POINTS"

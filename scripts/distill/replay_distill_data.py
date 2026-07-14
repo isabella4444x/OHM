@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+"""Replay OHM processed distillation actions in an OHM simulation env.
+
+The env is configured the same way as training scripts: pass an experiment
+subcommand plus tyro overrides after this script's replay options.
+
+Example:
+  python scripts/distill/replay_distill_data.py \
+    --data data/collect/processed/woodchair_002_w_hands/data.tar \
+    --traj-idx 0 --num-steps 200 --video \
+    exp:g1-29dof-wbt-w-object \
+    logger:disabled \
+    simulator.config.viewer.camera:fixed-camera-config \
+    --robot.object.object_urdf_path assets/objects/woodchair/woodchair.urdf \
+    --command.setup-terms.motion-command.params.motion-config.motion-file \
+      data/retargeting/converted_res/object_interaction/sub3_woodchair_002_mj_w_obj.npz \
+    --training.num-envs 1 --training.headless True
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import sys
+import tarfile
+from dataclasses import fields, is_dataclass, replace
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import tyro
+from termcolor import cprint
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from ohm.rl.config_types.video import CartesianCameraConfig, FixedCameraConfig
+from ohm.rl.config_values.experiment import AnnotatedExperimentConfig
+from ohm.rl.config_types.termination import TerminationManagerCfg
+from ohm.rl.utils.eval_utils import init_eval_logging
+from ohm.rl.utils.sim_utils import close_simulation_app, setup_simulation_environment
+from ohm.rl.utils.tyro_utils import TYRO_CONIFG
+
+
+def _load_npy_bytes(data: bytes) -> np.ndarray:
+    return np.load(io.BytesIO(data), allow_pickle=False)
+
+
+def _load_json_bytes(data: bytes) -> dict[str, Any]:
+    return json.loads(data.decode("utf-8"))
+
+
+def _member_key_and_suffix(name: str) -> tuple[str, str] | None:
+    if "/" in name:
+        key, suffix = name.split("/", 1)
+        return key, suffix
+    if "." in name and not name.startswith("_"):
+        key, suffix = name.split(".", 1)
+        return key, suffix
+    return None
+
+
+def load_processed_trajectory(
+    data_path: str | Path,
+    traj_idx: int,
+) -> tuple[str, dict[str, np.ndarray], dict[str, Any], dict[str, Any]]:
+    path = Path(data_path).expanduser()
+    if path.is_dir():
+        path = path / "data.tar"
+    if not path.is_file():
+        raise FileNotFoundError(f"Processed data tar not found: {path}")
+
+    dataset_metadata: dict[str, Any] = {}
+    with tarfile.open(path, "r:*") as archive:
+        grouped: dict[str, dict[str, tarfile.TarInfo]] = {}
+        for member in archive.getmembers():
+            if not member.isfile():
+                continue
+            if member.name == "_dataset_metadata.json":
+                handle = archive.extractfile(member)
+                if handle is not None:
+                    dataset_metadata = json.loads(handle.read().decode("utf-8"))
+                continue
+            parsed = _member_key_and_suffix(member.name)
+            if parsed is None:
+                continue
+            key, suffix = parsed
+            grouped.setdefault(key, {})[suffix] = member
+
+        keys = sorted(key for key in grouped if key.startswith("trajectory_"))
+        if not keys:
+            raise FileNotFoundError(f"No trajectory samples found in {path}")
+        if traj_idx < 0 or traj_idx >= len(keys):
+            raise IndexError(f"traj_idx={traj_idx} out of range; dataset has {len(keys)} trajectories")
+
+        key = keys[traj_idx]
+        arrays: dict[str, np.ndarray] = {}
+        metadata: dict[str, Any] = {}
+        for suffix, member in grouped[key].items():
+            handle = archive.extractfile(member)
+            if handle is None:
+                continue
+            data = handle.read()
+            if suffix == "metadata.json":
+                metadata = _load_json_bytes(data)
+            elif suffix.endswith(".npy"):
+                arrays[suffix.removesuffix(".npy")] = _load_npy_bytes(data)
+    return key, arrays, metadata, dataset_metadata
+
+
+def _require_replay_arrays(arrays: dict[str, np.ndarray]) -> np.ndarray:
+    if "actions" not in arrays:
+        raise KeyError("Processed sample is missing actions.npy")
+    actions = np.asarray(arrays["actions"], dtype=np.float32)
+    if actions.ndim != 2:
+        actions = actions.reshape(actions.shape[0], -1)
+    if not np.isfinite(actions).all():
+        raise ValueError("actions.npy contains non-finite values")
+    return actions
+
+
+def _parse_vec3(text: str) -> list[float]:
+    values = [float(item.strip()) for item in text.split(",")]
+    if len(values) != 3:
+        raise ValueError(f"Expected comma-separated xyz triple, got: {text!r}")
+    return values
+
+
+def _is_randomization_name(name: str) -> bool:
+    lowered = name.lower()
+    return "randomize" in lowered or "randomization" in lowered
+
+
+def _disable_randomization(value: Any, prefix: str = "config", seen: set[int] | None = None) -> list[str]:
+    if seen is None:
+        seen = set()
+    obj_id = id(value)
+    if obj_id in seen:
+        return []
+    seen.add(obj_id)
+
+    changed: list[str] = []
+    if is_dataclass(value):
+        for field in fields(value):
+            name = field.name
+            try:
+                child = getattr(value, name)
+            except Exception:
+                continue
+            path = f"{prefix}.{name}"
+            if isinstance(child, bool) and _is_randomization_name(name):
+                if child:
+                    changed.append(path)
+                object.__setattr__(value, name, False)
+                continue
+            changed.extend(_disable_randomization(child, path, seen))
+        return changed
+
+    if isinstance(value, dict):
+        for key, child in list(value.items()):
+            path = f"{prefix}.{key}"
+            if isinstance(child, bool) and _is_randomization_name(str(key)):
+                if child:
+                    changed.append(path)
+                value[key] = False
+                continue
+            changed.extend(_disable_randomization(child, path, seen))
+    elif isinstance(value, (list, tuple)):
+        for index, child in enumerate(value):
+            changed.extend(_disable_randomization(child, f"{prefix}[{index}]", seen))
+    return changed
+
+
+def _configure_logger(args: argparse.Namespace, config: Any) -> Any:
+    logger_cfg = config.logger
+    if not args.video:
+        return config
+
+    video_dir = Path(args.video_dir or Path(args.data).expanduser().resolve().parent / "replay_videos")
+    video_dir.mkdir(parents=True, exist_ok=True)
+    if args.video_camera_mode == "fixed":
+        camera = FixedCameraConfig(
+            position=_parse_vec3(args.video_camera_position),
+            target=_parse_vec3(args.video_camera_target),
+        )
+    else:
+        camera = CartesianCameraConfig(
+            offset=_parse_vec3(args.video_camera_offset),
+            target_offset=_parse_vec3(args.video_camera_target_offset),
+            tracking_body_name=args.video_tracking_body,
+            smoothing=args.video_camera_smoothing,
+        )
+    logger_cfg = replace(
+        logger_cfg,
+        video=replace(
+            logger_cfg.video,
+            enabled=True,
+            interval=1,
+            continuous=True,
+            auto_start=False,
+            video_length=args.video_length,
+            width=args.video_width,
+            height=args.video_height,
+            upload_to_wandb=False,
+            save_dir=str(video_dir),
+            camera=camera,
+        ),
+    )
+    cprint(f"[INFO] Replay videos will be saved to {video_dir}", "cyan")
+    return replace(config, logger=logger_cfg)
+
+
+def parse_replay_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Replay OHM processed distillation actions. Script options must appear before "
+            "the OHM experiment subcommand and tyro overrides."
+        )
+    )
+    parser.add_argument("--data", required=True, help="Processed data.tar or directory containing data.tar")
+    parser.add_argument("--traj-idx", "--traj_idx", type=int, default=0)
+    parser.add_argument("--num-steps", "--num_steps", type=int, default=None)
+    parser.add_argument("--device", default=None)
+    parser.add_argument("--use-pc", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--replay-mode", choices=("state", "action"), default="action")
+    parser.add_argument("--disable-randomization", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--disable-termination", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--log-interval", type=int, default=10)
+    parser.add_argument("--metrics-json", default=None)
+    parser.add_argument("--video", action="store_true", default=False)
+    parser.add_argument("--video-dir", default=None)
+    parser.add_argument("--video-length", type=int, default=200)
+    parser.add_argument("--video-width", type=int, default=1280)
+    parser.add_argument("--video-height", type=int, default=720)
+    parser.add_argument("--video-camera-mode", choices=("fixed", "tracking"), default="fixed")
+    parser.add_argument("--video-camera-position", default="2.5,-2.5,1.6")
+    parser.add_argument("--video-camera-target", default="0.0,0.0,0.8")
+    parser.add_argument("--video-camera-offset", default="2.0,2.0,1.0")
+    parser.add_argument("--video-camera-target-offset", default="0.0,0.0,0.3")
+    parser.add_argument("--video-tracking-body", default="auto")
+    parser.add_argument("--video-camera-smoothing", type=float, default=0.95)
+    return parser.parse_known_args(argv)
+
+
+def _as_frame_torch(
+    arrays: dict[str, np.ndarray],
+    name: str,
+    device: torch.device | str,
+    frame_idx: int = 0,
+) -> torch.Tensor | None:
+    value = arrays.get(name)
+    if value is None or len(value) == 0:
+        return None
+    index = min(max(frame_idx, 0), len(value) - 1)
+    return torch.as_tensor(value[index], device=device, dtype=torch.float32)
+
+
+def _as_first_torch(arrays: dict[str, np.ndarray], name: str, device: torch.device | str) -> torch.Tensor | None:
+    return _as_frame_torch(arrays, name, device, 0)
+
+
+def _estimate_root_velocity_from_body_arrays(
+    arrays: dict[str, np.ndarray],
+    sample_metadata: dict[str, Any],
+    dataset_metadata: dict[str, Any],
+    device: torch.device | str,
+    frame_idx: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    body_pos = arrays.get("reference_root_pos_w", arrays.get("robot_body_pos_w"))
+    body_quat = arrays.get("reference_root_quat_w", arrays.get("robot_body_quat_w"))
+    if body_pos is None or body_quat is None or len(body_pos) < 2:
+        return None
+    frame_idx = min(max(frame_idx, 0), len(body_pos) - 2)
+    dt = float(sample_metadata.get("dt", dataset_metadata.get("dt", 0.02)) or 0.02)
+    if dt <= 0:
+        dt = 0.02
+    p0 = torch.as_tensor(body_pos[frame_idx] if body_pos.ndim == 2 else body_pos[frame_idx, 0], device=device, dtype=torch.float32)
+    p1 = torch.as_tensor(body_pos[frame_idx + 1] if body_pos.ndim == 2 else body_pos[frame_idx + 1, 0], device=device, dtype=torch.float32)
+    q0 = torch.as_tensor(body_quat[frame_idx] if body_quat.ndim == 2 else body_quat[frame_idx, 0], device=device, dtype=torch.float32)
+    q1 = torch.as_tensor(body_quat[frame_idx + 1] if body_quat.ndim == 2 else body_quat[frame_idx + 1, 0], device=device, dtype=torch.float32)
+    lin_vel = (p1 - p0) / dt
+
+    # Quaternion convention is xyzw. Approximate world angular velocity from q1 * inv(q0).
+    q0_inv = torch.stack([-q0[0], -q0[1], -q0[2], q0[3]])
+    x1, y1, z1, w1 = q1
+    x2, y2, z2, w2 = q0_inv
+    dq = torch.stack([
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+    ])
+    dq = dq / torch.clamp(torch.linalg.norm(dq), min=1e-8)
+    if dq[3] < 0:
+        dq = -dq
+    sin_half = torch.clamp(torch.linalg.norm(dq[:3]), min=1e-8)
+    angle = 2.0 * torch.atan2(sin_half, torch.clamp(dq[3], min=-1.0, max=1.0))
+    axis = dq[:3] / sin_half
+    ang_vel = axis * angle / dt
+    return lin_vel, ang_vel
+
+
+def _set_motion_timestep_from_processed(env: Any, arrays: dict[str, np.ndarray], frame_idx: int = 0) -> int | None:
+    motion_command = getattr(getattr(env, "command_manager", None), "get_state", lambda _name: None)("motion_command")
+    if motion_command is None:
+        return None
+    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.long)
+
+    if "motion_timestep" in arrays:
+        motion_steps = np.asarray(arrays["motion_timestep"]).reshape(-1)
+        timestep = int(motion_steps[min(max(frame_idx, 0), len(motion_steps) - 1)])
+    else:
+        # Legacy processed tars did not preserve raw motion_timestep. Do not infer it
+        # from root position: repeated/nearby poses can map to the wrong end of the clip.
+        timestep = 0
+
+    motion_start = getattr(motion_command.motion, "motion_start_idx", None)
+    motion_end = getattr(motion_command.motion, "motion_end_idx", None)
+    if motion_start is not None and motion_end is not None:
+        motion_ids = ((motion_start <= timestep) & (timestep < motion_end)).nonzero(as_tuple=False).flatten()
+        motion_id = int(motion_ids[0].item()) if motion_ids.numel() else 0
+        motion_command.motion_ids[env_ids] = motion_id
+        end = int(motion_end[motion_id].item())
+        timestep = min(timestep, end - 2)
+    motion_command.time_steps[env_ids] = timestep
+    if hasattr(motion_command, "step"):
+        # Recompute relative reference targets for the aligned command timestep without advancing.
+        # MotionCommand.step() advances, so leave recomputation to the next env step.
+        pass
+    return timestep
+
+
+def _is_env_local_frame(metadata: dict[str, Any], dataset_metadata: dict[str, Any]) -> bool:
+    frame = str(metadata.get("position_frame", dataset_metadata.get("position_frame", ""))).lower()
+    return frame in {"env_local", "env-local", "local"}
+
+
+def _expand_env_local_positions(
+    positions: torch.Tensor,
+    sim: Any,
+    env_ids: torch.Tensor,
+    is_env_local: bool,
+) -> torch.Tensor:
+    if positions.ndim == 1:
+        positions = positions.view(1, -1).expand(len(env_ids), -1).clone()
+    else:
+        positions = positions.clone()
+    if is_env_local:
+        positions[:, :3] += sim.scene.env_origins[env_ids]
+    return positions
+
+
+def _align_initial_state_from_processed(
+    env: Any,
+    arrays: dict[str, np.ndarray],
+    sample_metadata: dict[str, Any],
+    dataset_metadata: dict[str, Any],
+    frame_idx: int = 0,
+) -> dict[str, Any]:
+    sim = env.simulator
+    device = env.device
+    env_ids = torch.arange(env.num_envs, device=device, dtype=torch.long)
+    is_env_local = _is_env_local_frame(sample_metadata, dataset_metadata)
+    info: dict[str, Any] = {"aligned": False, "frame_idx": int(frame_idx), "position_frame": "env_local" if is_env_local else "world"}
+
+    root_state = _as_frame_torch(arrays, "robot_root_state", device, frame_idx)
+    if root_state is None:
+        body_pos = _as_frame_torch(arrays, "reference_root_pos_w", device, frame_idx)
+        body_quat = _as_frame_torch(arrays, "reference_root_quat_w", device, frame_idx)
+        if body_pos is None or body_quat is None:
+            body_pos = _as_frame_torch(arrays, "robot_body_pos_w", device, frame_idx)
+            body_quat = _as_frame_torch(arrays, "robot_body_quat_w", device, frame_idx)
+        if body_pos is not None and body_quat is not None:
+            root_state = torch.zeros(13, device=device, dtype=torch.float32)
+            root_state[:3] = body_pos.reshape(-1)[:3]
+            root_state[3:7] = body_quat.reshape(-1)[:4]
+            estimated_vel = _estimate_root_velocity_from_body_arrays(arrays, sample_metadata, dataset_metadata, device, frame_idx)
+            if estimated_vel is not None:
+                root_state[7:10], root_state[10:13] = estimated_vel
+                info["robot_root_velocity_source"] = "finite_difference_reference_root" if "reference_root_pos_w" in arrays else "finite_difference_robot_body[0]"
+    if root_state is not None:
+        robot_roots = root_state.view(1, 13).expand(env.num_envs, -1).clone()
+        if is_env_local:
+            robot_roots[:, :3] += sim.scene.env_origins[env_ids]
+        sim.robot_root_states[env_ids, :13] = robot_roots
+        sim.set_actor_root_state_tensor_robots(env_ids)
+        info["robot_root_source"] = "robot_root_state" if "robot_root_state" in arrays else ("reference_root_pos_w/reference_root_quat_w" if "reference_root_pos_w" in arrays and "reference_root_quat_w" in arrays else "robot_body_pos_w[0]/quat_w[0]")
+
+    joint_pos = _as_frame_torch(arrays, "robot_joint_pos", device, frame_idx)
+    if joint_pos is not None:
+        joint_vel = _as_frame_torch(arrays, "robot_joint_vel", device, frame_idx)
+        if joint_vel is None:
+            joint_vel = torch.zeros_like(joint_pos)
+        sim.dof_pos[env_ids] = joint_pos.view(1, -1).expand(env.num_envs, -1)
+        sim.dof_vel[env_ids] = joint_vel.view(1, -1).expand(env.num_envs, -1)
+        sim.set_dof_state_tensor_robots(env_ids)
+        info["robot_joint_source"] = "robot_joint_pos" + ("+robot_joint_vel" if "robot_joint_vel" in arrays else "+zero_vel")
+
+    object_pose = _as_frame_torch(arrays, "object_pose", device, frame_idx)
+    if object_pose is not None and object_pose.numel() >= 7:
+        object_pose = object_pose.reshape(-1, 7)[0]
+        object_state = torch.zeros((env.num_envs, 13), device=device, dtype=torch.float32)
+        object_poses = object_pose.view(1, 7).expand(env.num_envs, -1).clone()
+        if is_env_local:
+            object_poses[:, :3] += sim.scene.env_origins[env_ids]
+        object_state[:, :7] = object_poses
+        info["object_pose_targets"] = object_poses[:, :3].detach().cpu().tolist()
+        if "reference_simulator_object_lin_vel_w" in arrays:
+            obj_vel = _as_frame_torch(arrays, "reference_simulator_object_lin_vel_w", device, frame_idx).reshape(-1)[:3]
+            object_state[:, 7:10] = obj_vel.view(1, 3).expand(env.num_envs, -1)
+        try:
+            sim.set_actor_states(["object"], env_ids, object_state)
+            info["object_source"] = "object_pose"
+        except Exception as exc:
+            info["object_error"] = str(exc)
+
+    timestep = _set_motion_timestep_from_processed(env, arrays, frame_idx)
+    if timestep is not None:
+        info["motion_timestep"] = timestep
+        info["motion_timestep_source"] = "motion_timestep" if "motion_timestep" in arrays else "legacy_default_zero"
+
+    try:
+        sim.scene.write_data_to_sim()
+    except Exception:
+        pass
+    try:
+        sim.sim.forward()
+    except Exception:
+        pass
+    try:
+        sim.refresh_sim_tensors()
+    except Exception:
+        pass
+    try:
+        env._pre_compute_observations_callback()
+    except Exception:
+        pass
+
+    if root_state is not None:
+        expected_root = root_state[:7].clone()
+        if is_env_local:
+            expected_root[:3] += sim.scene.env_origins[0]
+        root_err = torch.linalg.norm(sim.robot_root_states[0, :7] - expected_root).item()
+        info["robot_root_pose_error"] = float(root_err)
+    if joint_pos is not None:
+        joint_err = torch.linalg.norm(sim.dof_pos[0] - joint_pos).item()
+        info["robot_joint_pos_error"] = float(joint_err)
+    if object_pose is not None and object_pose.numel() >= 7:
+        expected_object = object_pose[:7].clone()
+        if is_env_local:
+            expected_object[:3] += sim.scene.env_origins[0]
+        info["object_pose_env0_target"] = [float(x) for x in expected_object[:3].detach().cpu()]
+    if env.num_envs > 1:
+        info["env_origins"] = sim.scene.env_origins[env_ids].detach().cpu().tolist()
+    info["aligned"] = any(key.endswith("source") for key in info)
+    return info
+
+
+def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
+    key, arrays, sample_metadata, dataset_metadata = load_processed_trajectory(args.data, args.traj_idx)
+    actions_np = _require_replay_arrays(arrays)
+    action_type = sample_metadata.get("action_type")
+    use_delta_action = sample_metadata.get("use_delta_action", dataset_metadata.get("use_delta_action", False))
+    if action_type == "target_delta_action" or use_delta_action:
+        raise ValueError(
+            "This replay script sends processed actions directly to the OHM env. "
+            "Current OHM controller expects absolute 29D actions; reprocess with USE_DELTA_ACTION=False."
+        )
+
+    cprint(f"[INFO] Loaded {key} from {args.data}", "green")
+    cprint(
+        f"[INFO] action_field={sample_metadata.get('action_field')} "
+        f"action_type={action_type or 'absolute_action'} shape={list(actions_np.shape)}",
+        "cyan",
+    )
+
+    config = tyro.cli(AnnotatedExperimentConfig, args=tyro_args, config=TYRO_CONIFG)
+    if args.disable_randomization:
+        changed = _disable_randomization(config)
+        cprint(f"[INFO] Disabled randomization flags: {len(changed)}", "yellow")
+    if args.disable_termination:
+        object.__setattr__(config, "termination", TerminationManagerCfg(terms={}))
+        cprint("[INFO] Disabled termination for replay", "yellow")
+    if args.use_pc:
+        object.__setattr__(config, "use_pc", True)
+    config = _configure_logger(args, config)
+
+    env = None
+    simulation_app = None
+    video_recorder = None
+    try:
+        env, device, simulation_app = setup_simulation_environment(config, device=args.device, allow_pc=args.use_pc)
+        if actions_np.shape[1] != env.dim_actions:
+            raise ValueError(
+                f"Processed action dim {actions_np.shape[1]} does not match env.dim_actions {env.dim_actions}."
+            )
+
+        env.reset_all()
+        alignment_info = _align_initial_state_from_processed(env, arrays, sample_metadata, dataset_metadata)
+        cprint(f"[INFO] Initial state alignment: {alignment_info}", "cyan")
+
+        video_recorder = getattr(env.simulator, "video_recorder", None)
+        if args.video and video_recorder is not None:
+            video_recorder.start_recording(episode_id=args.traj_idx)
+
+        num_envs = int(env.num_envs)
+        num_steps = min(actions_np.shape[0], args.num_steps or actions_np.shape[0])
+        if args.replay_mode == "state":
+            last_alignment = alignment_info
+            cprint(f"[INFO] State-replaying {num_steps} frames with num_envs={num_envs}", "cyan")
+            for step_idx in range(num_steps):
+                if args.log_interval > 0 and step_idx % args.log_interval == 0:
+                    cprint(f"=== Frame {step_idx}/{num_steps} ===", "blue")
+                last_alignment = _align_initial_state_from_processed(
+                    env, arrays, sample_metadata, dataset_metadata, step_idx
+                )
+                try:
+                    env.simulator.sim.render()
+                except Exception:
+                    pass
+                if video_recorder is not None and getattr(video_recorder, "is_recording", False):
+                    video_recorder._capture_frame_impl()
+                    video_recorder._stop_at_video_length()
+                if simulation_app is not None and not simulation_app.is_running():
+                    cprint("[WARNING] Simulation app stopped", "yellow")
+                    break
+            metrics = {
+                "data": str(args.data),
+                "trajectory_key": key,
+                "replay_mode": args.replay_mode,
+                "steps_replayed": int(step_idx + 1 if num_steps else 0),
+                "action_dim": int(actions_np.shape[1]),
+                "num_envs": num_envs,
+                "finished_episodes": 0,
+                "first_done_step": None,
+                "mean_finished_reward": 0.0,
+                "mean_finished_length": 0.0,
+                "live_mean_reward": 0.0,
+                "live_mean_length": float(num_steps),
+                "alignment": last_alignment,
+            }
+            if args.metrics_json:
+                metrics_path = Path(args.metrics_json)
+                metrics_path.parent.mkdir(parents=True, exist_ok=True)
+                metrics_path.write_text(json.dumps(metrics, indent=2))
+                cprint(f"[INFO] Metrics written to {metrics_path}", "green")
+            return metrics
+
+        actions_torch = torch.as_tensor(actions_np[:num_steps], device=device, dtype=torch.float32)
+        ep_ret = torch.zeros(num_envs, device=device)
+        ep_len = torch.zeros(num_envs, device=device)
+        finished_returns: list[float] = []
+        finished_lengths: list[float] = []
+        first_done_step: int | None = None
+
+        cprint(f"[INFO] Replaying {num_steps} steps with num_envs={num_envs}", "cyan")
+        for step_idx in range(num_steps):
+            if args.log_interval > 0 and step_idx % args.log_interval == 0:
+                cprint(f"=== Step {step_idx}/{num_steps} ===", "blue")
+            action = actions_torch[step_idx].unsqueeze(0).expand(num_envs, -1)
+            _, rewards, dones, _ = env.step({"actions": action})
+            ep_ret += rewards
+            ep_len += 1
+            finished = dones.bool()
+            if torch.any(finished):
+                if first_done_step is None:
+                    first_done_step = step_idx
+                finished_returns.extend(ep_ret[finished].detach().cpu().numpy().tolist())
+                finished_lengths.extend(ep_len[finished].detach().cpu().numpy().tolist())
+                ep_ret[finished] = 0.0
+                ep_len[finished] = 0.0
+            if simulation_app is not None and not simulation_app.is_running():
+                cprint("[WARNING] Simulation app stopped", "yellow")
+                break
+
+        metrics = {
+            "data": str(args.data),
+            "trajectory_key": key,
+            "replay_mode": args.replay_mode,
+            "steps_replayed": int(step_idx + 1 if num_steps else 0),
+            "action_dim": int(actions_np.shape[1]),
+            "num_envs": num_envs,
+            "finished_episodes": len(finished_returns),
+            "first_done_step": first_done_step,
+            "mean_finished_reward": float(np.mean(finished_returns)) if finished_returns else 0.0,
+            "mean_finished_length": float(np.mean(finished_lengths)) if finished_lengths else 0.0,
+            "live_mean_reward": float(ep_ret.mean().item()),
+            "live_mean_length": float(ep_len.mean().item()),
+            "alignment": alignment_info,
+        }
+        if args.metrics_json:
+            metrics_path = Path(args.metrics_json)
+            metrics_path.parent.mkdir(parents=True, exist_ok=True)
+            metrics_path.write_text(json.dumps(metrics, indent=2))
+            cprint(f"[INFO] Metrics written to {metrics_path}", "green")
+        return metrics
+    finally:
+        if video_recorder is not None:
+            video_recorder.cleanup()
+        if env is not None:
+            try:
+                env.close()
+            except Exception:
+                pass
+        if simulation_app is not None:
+            close_simulation_app(simulation_app)
+
+
+def main() -> None:
+    init_eval_logging()
+    args, tyro_args = parse_replay_args(sys.argv[1:])
+    if not tyro_args:
+        raise SystemExit(
+            "Missing OHM experiment config. Example: exp:g1-29dof-wbt-w-object logger:disabled "
+            "simulator.config.viewer.camera:fixed-camera-config --training.num-envs 1 --training.headless True"
+        )
+    metrics = replay(args, tyro_args)
+    cprint("==== Replay Results ====", "magenta")
+    cprint(json.dumps(metrics, indent=2), "magenta")
+    if args.metrics_json:
+        metrics_path = Path(args.metrics_json)
+        metrics_path.parent.mkdir(parents=True, exist_ok=True)
+        metrics_path.write_text(json.dumps(metrics, indent=2))
+        cprint(f"[INFO] Metrics written to {metrics_path}", "green")
+
+
+if __name__ == "__main__":
+    main()

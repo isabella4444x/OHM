@@ -27,6 +27,8 @@ NUM_ROBOT_POINTS="${NUM_ROBOT_POINTS:-1024}"
 # ROBOT_POINTCLOUD_MODE="${ROBOT_POINTCLOUD_MODE:-both}"
 ROBOT_POINTCLOUD_MODE="${ROBOT_POINTCLOUD_MODE:-hands}"
 ROBOT_POINTCLOUD_PATH="${ROBOT_POINTCLOUD_PATH:-/home/salty/OHM_data/assets/robots/g1/main_mesh_collision_halfspherehand.urdf}"
+ACTION_FIELD="${ACTION_FIELD:-action}"
+USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
 
 extra_args=()
 if [[ -n "$NUM_CONDITION_POINTS" ]]; then
@@ -63,6 +65,9 @@ if [[ -n "$TERRAIN_MESH_PATHS" ]]; then
     extra_args+=(--terrain-mesh-path "$terrain_mesh_path")
   done
 fi
+if [[ "${USE_DELTA_ACTION,,}" == "true" ]]; then
+  extra_args+=(--use-delta-action)
+fi
 
 echo "Processing distillation data..."
 echo "Input: $INPUT_DIR"
@@ -72,9 +77,11 @@ echo "Motion condition: retargeted reference wrists/ankles pose + remaining trac
 echo "Condition points: total=$NUM_CONDITION_POINTS object=$NUM_OBJECT_CONDITION_POINTS terrain=${NUM_TERRAIN_CONDITION_POINTS:-0}"
 echo "Use actual object condition: $USE_ACTUAL_OBJECT_CONDITION"
 echo "Synthetic robot PC: $USE_SYNTHETIC_ROBOT_POINTCLOUD ($NUM_ROBOT_POINTS points, mode=$ROBOT_POINTCLOUD_MODE, $ROBOT_POINTCLOUD_PATH)"
+echo "Action field: $ACTION_FIELD"
+echo "Use delta action: $USE_DELTA_ACTION"
 
 python -m ohm.collect.process \
   --input "$INPUT_DIR" \
   --output "$OUTPUT" \
-  --action-field action \
+  --action-field "$ACTION_FIELD" \
   "${extra_args[@]}"

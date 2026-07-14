@@ -47,11 +47,12 @@ class PointCloudCollectionConfig:
     collect_ego_camera_timeseries: bool = True
     collect_observation_pointcloud: bool = True
     use_noised_depth_for_observation_pointcloud: bool = False
-    use_terrain: bool = False
+    include_terrain: bool = False
     num_observation_points: int | None = None
     num_object_observation_points: int | None = None
     num_robot_observation_points: int | None = None
     num_terrain_observation_points: int | None = None
+    use_delta_action: bool = False
     record_video: bool = True
     video_length: int = 150
     video_interval: int = 2000
@@ -71,6 +72,8 @@ def _numpy(value: torch.Tensor) -> np.ndarray:
 
 
 def _add_tensor(channels: dict[str, torch.Tensor], name: str, value: Any, num_envs: int) -> None:
+    if not isinstance(value, torch.Tensor):
+        value = getattr(value, "tensor_xyzw", value)
     if isinstance(value, torch.Tensor) and value.ndim >= 1 and value.shape[0] == num_envs:
         channels[name] = value
 
@@ -116,6 +119,47 @@ def _motion_command(env: Any) -> Any | None:
     return manager.get_state('motion_command') if manager is not None else None
 
 
+def _action_space_target_delta(env: Any, actions: torch.Tensor) -> torch.Tensor | None:
+    """Return the delta from the current normalized PD target to ``actions``.
+
+    For OHM joint-position control, the executed PD setpoint is
+    ``default_dof_pos + action * action_scales``. Since the same per-joint
+    scale applies to the current and next setpoints, the normalized target
+    delta is the next processed action minus the current processed target
+    action. This mirrors Vid2Dex's target-delta distillation target while
+    staying in OHM's native action units.
+    """
+    action_manager = getattr(env, 'action_manager', None)
+    if action_manager is None or not isinstance(actions, torch.Tensor):
+        return None
+
+    next_actions = actions
+    control_cfg = getattr(getattr(env, 'robot_config', None), 'control', None)
+    if getattr(control_cfg, 'clip_actions', False):
+        clip_limit = float(getattr(control_cfg, 'action_clip_value'))
+        next_actions = torch.clip(next_actions, -clip_limit, clip_limit)
+
+    if hasattr(action_manager, 'iter_terms'):
+        parts: list[torch.Tensor] = []
+        cursor = 0
+        for _, term in action_manager.iter_terms():
+            dim = int(getattr(term, 'action_dim'))
+            current = getattr(term, '_actions_after_delay', None)
+            if not isinstance(current, torch.Tensor):
+                current = getattr(term, '_processed_actions', None)
+            if not isinstance(current, torch.Tensor):
+                current = action_manager.action[:, cursor : cursor + dim]
+            parts.append(next_actions[:, cursor : cursor + dim] - current)
+            cursor += dim
+        if parts and cursor == next_actions.shape[1]:
+            return torch.cat(parts, dim=-1)
+
+    current_action = getattr(action_manager, 'action', None)
+    if isinstance(current_action, torch.Tensor) and current_action.shape == next_actions.shape:
+        return next_actions - current_action
+    return None
+
+
 def _collect_observation_terms(env: Any, channels: dict[str, torch.Tensor], group_names: list[str], num_envs: int) -> None:
     manager = getattr(env, 'observation_manager', None)
     if manager is None or not hasattr(manager, '_compute_term'):
@@ -140,6 +184,7 @@ def _collect_step_channels(
     collect_camera: bool,
     collect_observation_pointcloud: bool,
     use_noised_depth_for_observation_pointcloud: bool,
+    use_delta_action: bool,
     num_object_observation_points: int,
     num_robot_observation_points: int,
     num_terrain_observation_points: int,
@@ -165,6 +210,8 @@ def _collect_step_channels(
     _add_tensor(channels, 'action', actions, num_envs)
     action_manager = getattr(env, 'action_manager', None)
     _add_tensor(channels, 'previous_action', getattr(action_manager, 'action', None), num_envs)
+    if use_delta_action:
+        _add_tensor(channels, 'target_delta_action', _action_space_target_delta(env, actions), num_envs)
     _add_tensor(channels, 'robot_joint_pos', getattr(sim, 'dof_pos', None), num_envs)
     _add_tensor(channels, 'robot_joint_vel', getattr(sim, 'dof_vel', None), num_envs)
     _add_tensor(channels, 'robot_root_state', getattr(sim, 'robot_root_states', None), num_envs)
@@ -531,7 +578,7 @@ def main() -> None:
 
     collect_cfg = collect_wrapper_cfg.collect.config
     pc_cfg = collect_wrapper_cfg.collect
-    if pc_cfg.use_terrain:
+    if pc_cfg.include_terrain:
         non_robot_point_budget = pc_cfg.num_observation_points or 1024
         num_object_observation_points = pc_cfg.num_object_observation_points or 512
         num_terrain_observation_points = pc_cfg.num_terrain_observation_points or (
@@ -591,14 +638,21 @@ def main() -> None:
 
     object.__setattr__(config, 'use_pc', True)
     scene_cfg = config.simulator.config.scene
-    scene_cfg = replace(
-        scene_cfg,
-        ego_pointcloud=replace(scene_cfg.ego_pointcloud, include_terrain=pc_cfg.use_terrain),
-    )
-    object.__setattr__(
+    config = replace(
         config,
-        'simulator',
-        replace(config.simulator, config=replace(config.simulator.config, scene=scene_cfg)),
+        simulator=replace(
+            config.simulator,
+            config=replace(
+                config.simulator.config,
+                scene=replace(
+                    scene_cfg,
+                    ego_pointcloud=replace(
+                        scene_cfg.ego_pointcloud,
+                        include_terrain=pc_cfg.include_terrain,
+                    ),
+                ),
+            ),
+        ),
     )
     ego_depth_max_distance = float(config.simulator.config.scene.ego_pointcloud.max_distance)
 
@@ -614,7 +668,6 @@ def main() -> None:
         assert checkpoint_cfg.checkpoint is not None
         algo.load(str(load_checkpoint(checkpoint_cfg.checkpoint, str(Path(collect_cfg.output_dir)))))
         algo._eval_mode()
-        env.set_is_evaluating()
         algo.eval_callbacks = []
         algo.eval_policy = algo.get_inference_policy()
 
@@ -634,17 +687,18 @@ def main() -> None:
             'dof_names': list(getattr(sim, 'dof_names', [])),
             'body_names': list(getattr(sim, 'body_names', getattr(sim, '_body_list', []))),
             'total_steps_target': collect_cfg.total_steps,
-            'use_terrain': pc_cfg.use_terrain,
+            'include_terrain': pc_cfg.include_terrain,
             'num_observation_points': num_observation_points,
             'num_object_observation_points': num_object_observation_points,
             'num_robot_observation_points': num_robot_observation_points,
             'num_terrain_observation_points': num_terrain_observation_points,
+            'use_delta_action': pc_cfg.use_delta_action,
             'observation_pointcloud_layout': ['object', 'terrain', 'robot'],
             'observation_pointcloud_depth_source': (
                 'noised' if pc_cfg.use_noised_depth_for_observation_pointcloud else 'raw'
             ),
             'channel_groups': {
-                'expert': ['action'],
+                'expert': ['action', *(['target_delta_action'] if pc_cfg.use_delta_action else [])],
                 'rollout': ['reward', 'done', 'motion_id', 'motion_timestep'],
                 'observation': ['actor_obs', 'critic_obs', 'observation_*'],
                 'robot': ['previous_action', 'robot_*'],
@@ -777,6 +831,7 @@ def main() -> None:
                     collect_camera=pc_cfg.collect_ego_camera_timeseries,
                     collect_observation_pointcloud=pc_cfg.collect_observation_pointcloud,
                     use_noised_depth_for_observation_pointcloud=pc_cfg.use_noised_depth_for_observation_pointcloud,
+                    use_delta_action=pc_cfg.use_delta_action,
                     num_object_observation_points=num_object_observation_points,
                     num_robot_observation_points=num_robot_observation_points,
                     num_terrain_observation_points=num_terrain_observation_points,

@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
+PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/../.." >/dev/null && pwd)"
+cd "$PROJECT_ROOT"
+
+case "$(uname -s)" in
+  Linux*) ;;
+  Darwin*) echo "Error: Mac OS is not supported. This script requires Ubuntu/Linux for IsaacSim." >&2; exit 1 ;;
+  CYGWIN*|MINGW*) echo "Error: Windows is not supported. This script requires Ubuntu/Linux for IsaacSim." >&2; exit 1 ;;
+  *) echo "Error: Unsupported operating system: $(uname -s). This script requires Ubuntu/Linux for IsaacSim." >&2; exit 1 ;;
+esac
+
+if [[ -f "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh"
+  conda activate hssim
+elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
+fi
+
+DATA="${DATA:-data/collect/processed/V2_woodchair_002_w_hands/data.tar}"
+TRAJ_IDX="${TRAJ_IDX:-0}"
+NUM_STEPS="${NUM_STEPS:-300}"
+DEVICE="${DEVICE:-}"
+METRICS_JSON="${METRICS_JSON:-}"
+USE_PC="${USE_PC:-True}"
+REPLAY_MODE="${REPLAY_MODE:-action}"
+LOG_INTERVAL="${LOG_INTERVAL:-10}"
+VIDEO_ENABLED="${VIDEO_ENABLED:-True}"
+VIDEO_DIR="${VIDEO_DIR:-data/collect/processed/replay_videos}"
+VIDEO_LENGTH="${VIDEO_LENGTH:-200}"
+VIDEO_WIDTH="${VIDEO_WIDTH:-1280}"
+VIDEO_HEIGHT="${VIDEO_HEIGHT:-720}"
+VIDEO_CAMERA_MODE="${VIDEO_CAMERA_MODE:-fixed}"
+VIDEO_CAMERA_POS="${VIDEO_CAMERA_POS:-2.5,-2.5,1.6}"
+VIDEO_CAMERA_TARGET="${VIDEO_CAMERA_TARGET:-0.0,0.0,0.8}"
+VIDEO_CAMERA_OFFSET="${VIDEO_CAMERA_OFFSET:-2.0,2.0,1.0}"
+VIDEO_CAMERA_TARGET_OFFSET="${VIDEO_CAMERA_TARGET_OFFSET:-0.0,0.0,0.3}"
+VIDEO_TRACKING_BODY="${VIDEO_TRACKING_BODY:-auto}"
+VIDEO_CAMERA_SMOOTHING="${VIDEO_CAMERA_SMOOTHING:-0.95}"
+
+EXP_PRESET="${EXP_PRESET:-exp:g1-29dof-wbt-w-object}"
+LOGGER_PRESET="${LOGGER_PRESET:-logger:disabled}"
+VIEWER_CAMERA_PRESET="${VIEWER_CAMERA_PRESET:-simulator.config.viewer.camera:fixed-camera-config}"
+RANDOMIZATION_MODE="${RANDOMIZATION_MODE:-none}"
+CONTACT_ENABLED="${CONTACT_ENABLED:-True}"
+MOTION_FILE="${MOTION_FILE:-data/retargeting/converted_res/object_interaction/sub3_woodchair_002_mj_w_obj.npz}"
+CONTACT_FILE="${CONTACT_FILE:-}"
+OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/objects/woodchair/woodchair.urdf}"
+NUM_ENVS="${NUM_ENVS:-1}"
+HEADLESS="${HEADLESS:-True}"
+ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-2.5}"
+VIEWER_ENABLE_TRACKING="${VIEWER_ENABLE_TRACKING:-True}"
+VIEWER_CAMERA_POS="${VIEWER_CAMERA_POS:-$VIDEO_CAMERA_POS}"
+VIEWER_CAMERA_TARGET="${VIEWER_CAMERA_TARGET:-$VIDEO_CAMERA_TARGET}"
+INIT_AT_RANDOM_EP_LEN="${INIT_AT_RANDOM_EP_LEN:-False}"
+
+OBJECT_SCALE_RANGE="${OBJECT_SCALE_RANGE:-(0.9,1.1)}"
+OBJECT_MASS_SCALE_RANGE="${OBJECT_MASS_SCALE_RANGE:-[0.9,1.1]}"
+OBJECT_FRICTION_SCALE_RANGE="${OBJECT_FRICTION_SCALE_RANGE:-[0.8,1.2]}"
+ROBOT_POSITION_NOISE="${ROBOT_POSITION_NOISE:-[0.01,0.01,0.01]}"
+ROBOT_POSITION_NOISE_LIMIT="${ROBOT_POSITION_NOISE_LIMIT:-[0.03,0.03,0.03]}"
+ROBOT_ROTATION_NOISE="${ROBOT_ROTATION_NOISE:-0.03}"
+ROBOT_ROTATION_NOISE_LIMIT="${ROBOT_ROTATION_NOISE_LIMIT:-0.1}"
+
+bool_flag() {
+  local value="${1,,}"
+  local flag="$2"
+  local no_flag="$3"
+  case "$value" in
+    true|1|yes|y) printf '%s\0' "$flag" ;;
+    false|0|no|n) printf '%s\0' "$no_flag" ;;
+    *) echo "Boolean value for $flag must be true/false or 1/0, got '$1'" >&2; exit 2 ;;
+  esac
+}
+
+validate_vec3() {
+  local name="$1"
+  local value="$2"
+  [[ "$(awk -F',' '{print NF}' <<< "$value")" -eq 3 ]] || { echo "Invalid $name: must be 3 comma-separated numbers" >&2; exit 2; }
+}
+
+for path in "$DATA" "$MOTION_FILE" "$OBJECT_URDF_FILE"; do
+  [[ -e "$path" ]] || { echo "Missing required file: $path" >&2; exit 1; }
+done
+validate_vec3 VIDEO_CAMERA_POS "$VIDEO_CAMERA_POS"
+validate_vec3 VIDEO_CAMERA_TARGET "$VIDEO_CAMERA_TARGET"
+validate_vec3 VIEWER_CAMERA_POS "$VIEWER_CAMERA_POS"
+validate_vec3 VIEWER_CAMERA_TARGET "$VIEWER_CAMERA_TARGET"
+if [[ "$VIDEO_CAMERA_MODE" == "tracking" ]]; then
+  validate_vec3 VIDEO_CAMERA_OFFSET "$VIDEO_CAMERA_OFFSET"
+  validate_vec3 VIDEO_CAMERA_TARGET_OFFSET "$VIDEO_CAMERA_TARGET_OFFSET"
+elif [[ "$VIDEO_CAMERA_MODE" != "fixed" ]]; then
+  echo "VIDEO_CAMERA_MODE must be fixed or tracking" >&2
+  exit 2
+fi
+
+REPLAY_FLAGS=()
+while IFS= read -r -d '' item; do REPLAY_FLAGS+=("$item"); done < <(bool_flag "$USE_PC" "--use-pc" "--no-use-pc")
+REPLAY_FLAGS+=(--replay-mode "$REPLAY_MODE")
+if [[ "${RANDOMIZATION_MODE,,}" == "none" ]]; then
+  REPLAY_FLAGS+=(--disable-randomization)
+else
+  REPLAY_FLAGS+=(--no-disable-randomization)
+fi
+if [[ "${VIDEO_ENABLED,,}" == "true" || "$VIDEO_ENABLED" == "1" ]]; then
+  REPLAY_FLAGS+=(--video --video-dir "$VIDEO_DIR")
+fi
+[[ -n "$DEVICE" ]] && REPLAY_FLAGS+=(--device "$DEVICE")
+[[ -n "$METRICS_JSON" ]] && REPLAY_FLAGS+=(--metrics-json "$METRICS_JSON")
+
+variant_args=()
+case "${CONTACT_ENABLED,,}" in
+  true|1)
+    if [[ -z "$CONTACT_FILE" ]]; then
+      CONTACT_FILE="${MOTION_FILE/\/converted_res\//\/contact_res\/}"
+      [[ "$CONTACT_FILE" != "$MOTION_FILE" ]] || {
+        echo "Cannot infer CONTACT_FILE because MOTION_FILE is not under converted_res" >&2
+        exit 2
+      }
+    fi
+    python - "$MOTION_FILE" "$CONTACT_FILE" <<'CHECK_CONTACT'
+import sys
+import numpy as np
+with np.load(sys.argv[1], allow_pickle=False) as motion, np.load(sys.argv[2], allow_pickle=False) as data:
+    if "contact" not in data or data["contact"].shape[1:] != (15, 2):
+        raise SystemExit(
+            "Contact file has no canonical desired-contact labels [T, 15, 2]. "
+            "Run scripts/retarget/run_process_contact.sh first."
+        )
+    if data["contact"].shape[0] != motion["joint_pos"].shape[0]:
+        raise SystemExit("Motion/contact frame counts do not match")
+CHECK_CONTACT
+    variant_args+=(
+      --simulator.config.use-contact-match True
+      --command.setup-terms.motion-command.params.motion-config.contact-file "$CONTACT_FILE"
+    )
+    ;;
+  false|0) ;;
+  *) echo "CONTACT_ENABLED must be true/false or 1/0" >&2; exit 2 ;;
+esac
+
+case "$RANDOMIZATION_MODE" in
+  none)
+    RANDOMIZATION_PRESET="randomization:g1-29dof-wbt-minimal"
+    RANDOMIZE_ROBOT_INITIAL_POSE=False
+    ;;
+  object|both)
+    RANDOMIZATION_PRESET="randomization:g1-29dof-wbt-simple-w-object"
+    [[ "$RANDOMIZATION_MODE" == both ]] && RANDOMIZE_ROBOT_INITIAL_POSE=True || RANDOMIZE_ROBOT_INITIAL_POSE=False
+    variant_args+=(
+      --randomization.setup-terms.scale-object-rigid-body-mass-startup.params.object-mass-scale-range "$OBJECT_MASS_SCALE_RANGE"
+      --randomization.setup-terms.scale-object-rigid-body-friction-startup.params.object-friction-scale-range "$OBJECT_FRICTION_SCALE_RANGE"
+      --simulator.config.randomize-object-scale True
+      --simulator.config.object-scale-range.x "$OBJECT_SCALE_RANGE"
+      --simulator.config.object-scale-range.y "$OBJECT_SCALE_RANGE"
+      --simulator.config.object-scale-range.z "$OBJECT_SCALE_RANGE"
+      --simulator.config.scene.replicate-physics False
+    )
+    ;;
+  robot_init)
+    RANDOMIZATION_PRESET="randomization:g1-29dof-wbt-minimal"
+    RANDOMIZE_ROBOT_INITIAL_POSE=True
+    ;;
+  *) echo "RANDOMIZATION_MODE must be none, object, robot_init, or both" >&2; exit 2 ;;
+esac
+
+variant_args+=(
+  --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.overall-noise-scale 0.0
+  --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.randomize-robot-initial-pose "$RANDOMIZE_ROBOT_INITIAL_POSE"
+  --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.robot-position-noise "$ROBOT_POSITION_NOISE"
+  --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.robot-position-noise-limit "$ROBOT_POSITION_NOISE_LIMIT"
+  --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.robot-rotation-noise "$ROBOT_ROTATION_NOISE"
+  --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.robot-rotation-noise-limit "$ROBOT_ROTATION_NOISE_LIMIT"
+)
+
+ENV_ARGS=(
+  "$EXP_PRESET"
+  "$LOGGER_PRESET"
+  "$VIEWER_CAMERA_PRESET"
+  "$RANDOMIZATION_PRESET"
+  --robot.object.object_urdf_path "$OBJECT_URDF_FILE"
+  --command.setup-terms.motion-command.params.motion-config.motion-file "$MOTION_FILE"
+  --training.num-envs "$NUM_ENVS"
+  --training.headless "$HEADLESS"
+  --training.export-onnx False
+  --simulator.config.scene.env-spacing "$ISAAC_ENV_SPACING"
+  --simulator.config.viewer.enable-tracking "$VIEWER_ENABLE_TRACKING"
+  --simulator.config.viewer.camera.position "[$VIEWER_CAMERA_POS]"
+  --simulator.config.viewer.camera.target "[$VIEWER_CAMERA_TARGET]"
+  --algo.config.init-at-random-ep-len "$INIT_AT_RANDOM_EP_LEN"
+  --logger.video.enabled "$VIDEO_ENABLED"
+  --logger.video.interval 1
+  --logger.video.width "$VIDEO_WIDTH"
+  --logger.video.height "$VIDEO_HEIGHT"
+  --logger.video.upload-to-wandb False
+  "${variant_args[@]}"
+)
+
+echo "Replaying OHM processed distill data..."
+echo "Data: $DATA"
+echo "Trajectory: $TRAJ_IDX; steps: $NUM_STEPS; envs: $NUM_ENVS; headless: $HEADLESS"
+echo "Motion file: $MOTION_FILE"
+echo "Object URDF: $OBJECT_URDF_FILE"
+echo "Contact enabled: $CONTACT_ENABLED${CONTACT_FILE:+; contact file: $CONTACT_FILE}"
+echo "Randomization mode: $RANDOMIZATION_MODE"
+echo "Use PC env: $USE_PC; replay mode: $REPLAY_MODE"
+echo "Viewer camera: pos=$VIEWER_CAMERA_POS target=$VIEWER_CAMERA_TARGET tracking=$VIEWER_ENABLE_TRACKING"
+echo "Video: $VIDEO_ENABLED; dir=$VIDEO_DIR; camera=$VIDEO_CAMERA_MODE pos=$VIDEO_CAMERA_POS target=$VIDEO_CAMERA_TARGET offset=$VIDEO_CAMERA_OFFSET target_offset=$VIDEO_CAMERA_TARGET_OFFSET"
+
+python scripts/distill/replay_distill_data.py \
+  --data "$DATA" \
+  --traj-idx "$TRAJ_IDX" \
+  --num-steps "$NUM_STEPS" \
+  --log-interval "$LOG_INTERVAL" \
+  --video-length "$VIDEO_LENGTH" \
+  --video-width "$VIDEO_WIDTH" \
+  --video-height "$VIDEO_HEIGHT" \
+  --video-camera-mode "$VIDEO_CAMERA_MODE" \
+  --video-camera-position "$VIDEO_CAMERA_POS" \
+  --video-camera-target "$VIDEO_CAMERA_TARGET" \
+  --video-camera-offset "$VIDEO_CAMERA_OFFSET" \
+  --video-camera-target-offset "$VIDEO_CAMERA_TARGET_OFFSET" \
+  --video-tracking-body "$VIDEO_TRACKING_BODY" \
+  --video-camera-smoothing "$VIDEO_CAMERA_SMOOTHING" \
+  "${REPLAY_FLAGS[@]}" \
+  "${ENV_ARGS[@]}" \
+  "$@"
