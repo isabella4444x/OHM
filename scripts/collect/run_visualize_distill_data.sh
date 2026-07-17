@@ -14,11 +14,13 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
 
-EPISODE="${EPISODE:-data/collect/processed/woodchair_002_w_hands}"
+DATASET_NAME="${DATASET_NAME:-V3_woodchair_002_w_hands_contact_dr}"
+EPISODE="${EPISODE:-data/collect/processed/$DATASET_NAME/data.tar}"
 ROBOT_URDF="${ROBOT_URDF:-assets/robots/g1/main_mesh_collision_halfspherehand.urdf}"
 FPS="${FPS:-50}"
 
 echo "Visualizing processed trajectories..."
+echo "Dataset name: $DATASET_NAME"
 echo "Input: $EPISODE"
 echo "Robot URDF: $ROBOT_URDF"
 echo "FPS: $FPS"

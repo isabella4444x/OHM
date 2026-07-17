@@ -21,13 +21,14 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
 
-DATA="${DATA:-data/collect/processed/V2_woodchair_002_w_hands/data.tar}"
-TRAJ_IDX="${TRAJ_IDX:-0}"
-NUM_STEPS="${NUM_STEPS:-300}"
+DATASET_NAME="${DATASET_NAME:-V3_woodchair_002_w_hands_contact_dr}"
+DATA="${DATA:-data/collect/processed/$DATASET_NAME/data.tar}"
+TRAJ_IDX="${TRAJ_IDX:-30}"
+NUM_STEPS="${NUM_STEPS:-500}"
 DEVICE="${DEVICE:-}"
 METRICS_JSON="${METRICS_JSON:-}"
 USE_PC="${USE_PC:-True}"
-REPLAY_MODE="${REPLAY_MODE:-action}"
+REPLAY_MODE="${REPLAY_MODE:-state}"
 LOG_INTERVAL="${LOG_INTERVAL:-10}"
 VIDEO_ENABLED="${VIDEO_ENABLED:-True}"
 VIDEO_DIR="${VIDEO_DIR:-data/collect/processed/replay_videos}"
@@ -201,6 +202,7 @@ ENV_ARGS=(
 )
 
 echo "Replaying OHM processed distill data..."
+echo "Dataset name: $DATASET_NAME"
 echo "Data: $DATA"
 echo "Trajectory: $TRAJ_IDX; steps: $NUM_STEPS; envs: $NUM_ENVS; headless: $HEADLESS"
 echo "Motion file: $MOTION_FILE"

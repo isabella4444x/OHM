@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import traceback
+from pathlib import Path
 from typing import Any
 
 from loguru import logger
@@ -28,6 +29,37 @@ from ohm.rl.utils.rate import RateLimiter
 from ohm.rl.utils.safe_torch_import import torch
 from ohm.rl.utils.simulator_config import SimulatorType, get_simulator_type, set_simulator_type
 from ohm.rl.utils.torch_utils import to_torch
+
+
+def _install_local_default_ground_asset() -> None:
+    """Use OHM's cached copy of Isaac Sim's native grid without a network fetch."""
+    grid_path = (
+        Path(__file__).resolve().parents[3]
+        / "assets"
+        / "isaac"
+        / "Isaac"
+        / "Environments"
+        / "Grid"
+        / "default_environment.usd"
+    )
+    if not grid_path.is_file():
+        return
+
+    from isaaclab.sim.spawners.from_files.from_files_cfg import GroundPlaneCfg
+
+    original_init = GroundPlaneCfg.__init__
+    if getattr(original_init, "_ohm_local_ground_asset", False):
+        return
+
+    def init_with_local_grid(self: Any, *args: Any, **kwargs: Any) -> None:
+        original_init(self, *args, **kwargs)
+        usd_path = str(getattr(self, "usd_path", ""))
+        if usd_path.endswith("/Isaac/Environments/Grid/default_environment.usd"):
+            object.__setattr__(self, "usd_path", str(grid_path))
+
+    init_with_local_grid._ohm_local_ground_asset = True
+    GroundPlaneCfg.__init__ = init_with_local_grid
+    logger.info(f"Using local native Isaac grid asset: {grid_path}")
 
 
 def setup_simulator_imports(config: ExperimentConfig | RunSimConfig) -> None:
@@ -107,6 +139,7 @@ def setup_isaaclab_launcher(config: ExperimentConfig | RunSimConfig, device: str
 
     app_launcher = AppLauncher(args_cli)
     simulation_app = app_launcher.app
+    _install_local_default_ground_asset()
 
     logger.info(f"IsaacSim args_cli: {args_cli}")
     logger.info(f"IsaacSim unknown_args: {unknown_args}")

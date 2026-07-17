@@ -41,11 +41,12 @@ except ImportError:
 @dataclass(frozen=True)
 class PointCloudCollectionConfig:
     config: CollectionConfig = CollectionConfig()
-    save_ego_camera_sampled_frames: bool = True
+    save_ego_camera_sampled_frames: bool = False
     ego_camera_sample_interval: int = 10
     ego_camera_sample_trajectory_index: int = 0
-    collect_ego_camera_timeseries: bool = True
+    collect_ego_camera_timeseries: bool = False
     collect_observation_pointcloud: bool = True
+    collect_debug_channels: bool = False
     use_noised_depth_for_observation_pointcloud: bool = False
     include_terrain: bool = False
     num_observation_points: int | None = None
@@ -53,6 +54,7 @@ class PointCloudCollectionConfig:
     num_robot_observation_points: int | None = None
     num_terrain_observation_points: int | None = None
     use_delta_action: bool = False
+    min_len_ratio: float = 0.4
     record_video: bool = True
     video_length: int = 150
     video_interval: int = 2000
@@ -188,6 +190,7 @@ def _collect_step_channels(
     actions: torch.Tensor,
     collect_camera: bool,
     collect_observation_pointcloud: bool,
+    collect_debug_channels: bool,
     use_noised_depth_for_observation_pointcloud: bool,
     use_delta_action: bool,
     num_object_observation_points: int,
@@ -202,19 +205,26 @@ def _collect_step_channels(
     if origins is not None:
         channels['env_origin'] = origins
 
-    actor_keys = getattr(algo, 'actor_obs_keys', [])
-    critic_keys = getattr(algo, 'critic_obs_keys', [])
-    actor_parts = [obs[key] for key in actor_keys if key in obs]
-    critic_parts = [obs[key] for key in critic_keys if key in obs]
-    if actor_parts:
-        channels['actor_obs'] = torch.cat(actor_parts, dim=1)
-    if critic_parts:
-        channels['critic_obs'] = torch.cat(critic_parts, dim=1)
-    _collect_observation_terms(env, channels, list(dict.fromkeys([*actor_keys, *critic_keys])), num_envs)
+    if collect_debug_channels:
+        actor_keys = getattr(algo, 'actor_obs_keys', [])
+        critic_keys = getattr(algo, 'critic_obs_keys', [])
+        actor_parts = [obs[key] for key in actor_keys if key in obs]
+        critic_parts = [obs[key] for key in critic_keys if key in obs]
+        if actor_parts:
+            channels['actor_obs'] = torch.cat(actor_parts, dim=1)
+        if critic_parts:
+            channels['critic_obs'] = torch.cat(critic_parts, dim=1)
+        _collect_observation_terms(
+            env,
+            channels,
+            list(dict.fromkeys([*actor_keys, *critic_keys])),
+            num_envs,
+        )
 
     _add_tensor(channels, 'action', actions, num_envs)
     action_manager = getattr(env, 'action_manager', None)
-    _add_tensor(channels, 'previous_action', getattr(action_manager, 'action', None), num_envs)
+    if collect_debug_channels:
+        _add_tensor(channels, 'previous_action', getattr(action_manager, 'action', None), num_envs)
     if use_delta_action:
         _add_tensor(channels, 'target_delta_action', _action_space_target_delta(env, actions), num_envs)
     try:
@@ -232,39 +242,51 @@ def _collect_step_channels(
 
     motion = _motion_command(env)
     if motion is not None:
-        for name in (
-            'command', 'joint_pos', 'joint_vel', 'body_pos_relative_w', 'body_quat_relative_w',
-            'body_pos_w', 'body_quat_w', 'body_lin_vel_w', 'body_ang_vel_w', 'root_pos_w',
-            'root_quat_w', 'root_lin_vel_w', 'root_ang_vel_w', 'robot_joint_pos',
-            'robot_joint_vel',
-        ):
+        for name in ('body_pos_w', 'body_quat_w', 'root_pos_w', 'root_quat_w'):
             _add_tensor(channels, f'reference_{name}', _safe_getattr(motion, name), num_envs)
         for name in (
             'simulator_object_pos_w', 'simulator_object_quat_w', 'simulator_object_lin_vel_w',
             'object_pos_w', 'object_quat_w', 'object_lin_vel_w',
         ):
             _add_tensor(channels, f'reference_{name}', _safe_getattr(motion, name), num_envs)
+        if collect_debug_channels:
+            for name in (
+                'command', 'joint_pos', 'joint_vel', 'body_pos_relative_w',
+                'body_quat_relative_w', 'body_lin_vel_w', 'body_ang_vel_w',
+                'root_lin_vel_w', 'root_ang_vel_w', 'robot_joint_pos', 'robot_joint_vel',
+            ):
+                _add_tensor(channels, f'reference_{name}', _safe_getattr(motion, name), num_envs)
         _add_tensor(channels, 'motion_id', getattr(motion, 'motion_ids', None), num_envs)
         _add_tensor(channels, 'motion_timestep', getattr(motion, 'time_steps', None), num_envs)
         _add_tensor(channels, 'contact', _safe_getattr(motion, 'contact'), num_envs)
-        for metric_name, value in getattr(motion, 'metrics', {}).items():
-            if metric_name.startswith('motion/error_'):
-                _add_tensor(channels, f"tracking_error_{metric_name.removeprefix('motion/error_')}", value, num_envs)
+        if collect_debug_channels:
+            for metric_name, value in getattr(motion, 'metrics', {}).items():
+                if metric_name.startswith('motion/error_'):
+                    _add_tensor(
+                        channels,
+                        f"tracking_error_{metric_name.removeprefix('motion/error_')}",
+                        value,
+                        num_envs,
+                    )
 
-    for name, getter in (
-        ('ego_pointcloud_sensor', 'get_ego_pointcloud_sensor'),
-        ('ego_pointcloud_world', 'get_ego_pointcloud_world'),
-        ('ego_pointcloud_mask', 'get_ego_pointcloud_mask'),
-        ('ego_sensor_pos_w', 'get_ego_sensor_pos_w'),
-        ('ego_sensor_quat_w', 'get_ego_sensor_quat_w'),
-    ):
-        value = getattr(env, getter, lambda: None)()
-        _add_tensor(channels, name, value, num_envs)
+    if collect_debug_channels:
+        for name, getter in (
+            ('ego_pointcloud_sensor', 'get_ego_pointcloud_sensor'),
+            ('ego_pointcloud_world', 'get_ego_pointcloud_world'),
+            ('ego_pointcloud_mask', 'get_ego_pointcloud_mask'),
+            ('ego_sensor_pos_w', 'get_ego_sensor_pos_w'),
+            ('ego_sensor_quat_w', 'get_ego_sensor_quat_w'),
+        ):
+            value = getattr(env, getter, lambda: None)()
+            _add_tensor(channels, name, value, num_envs)
 
-    if collect_camera:
+    if collect_camera or collect_observation_pointcloud:
         camera_obs = getattr(env, 'get_camera_observations', lambda: None)()
         if isinstance(camera_obs, dict):
-            for name, value in camera_obs.items():
+            camera_items = camera_obs.items() if collect_camera else (
+                (name, camera_obs.get(name)) for name in ('intrinsics', 'camera_pose')
+            )
+            for name, value in camera_items:
                 if name == 'depth_valid':
                     channel_name = 'ego_camera_depth_valid'
                 elif name == 'camera_pose':
@@ -500,6 +522,19 @@ def _new_buffers(num_envs: int) -> list[dict[str, list[np.ndarray]]]:
     return [defaultdict(list) for _ in range(num_envs)]
 
 
+def _reset_collection_envs_without_advancing_motion(env: Any) -> dict[str, torch.Tensor]:
+    """Reset all envs and rebuild observations without the bootstrap physics step."""
+    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.long)
+    env.reset_envs_idx(env_ids)
+    refresh_env_ids = env._ensure_long_tensor(env._get_envs_to_refresh())
+    if refresh_env_ids.numel() > 0:
+        env._refresh_envs_after_reset(refresh_env_ids)
+    env._compute_observations()
+    env._post_compute_observations_callback()
+    env._clip_observations()
+    return env.obs_buf_dict
+
+
 def _append_step_to_buffers(
     buffers: list[dict[str, list[np.ndarray]]],
     pending: dict[str, np.ndarray],
@@ -531,17 +566,34 @@ def _flush_episode(
     env_id: int,
     metadata: dict[str, object],
     episode_index: int,
-    min_episode_steps: int,
-    allow_short: bool,
+    min_len_ratio: float,
     reason: str,
     output_dir: Path,
     pc_cfg: PointCloudCollectionConfig,
     max_depth: float,
     reference_motion_length: int | None = None,
-) -> tuple[int, int]:
+    reference_motion_end: int | None = None,
+) -> tuple[int, int, int]:
     buffer = buffers[env_id]
     length = len(buffer.get('action', []))
-    if length >= min_episode_steps or (allow_short and length > 0):
+    motion_steps = buffer.get('motion_timestep', [])
+    episode_motion_start = (
+        int(np.asarray(motion_steps[0]).reshape(-1)[0]) if motion_steps else None
+    )
+    if episode_motion_start is not None and reference_motion_end is not None:
+        remaining_motion_length = max(int(reference_motion_end) - episode_motion_start, 1)
+    elif reference_motion_length is not None:
+        remaining_motion_length = max(int(reference_motion_length), 1)
+    else:
+        remaining_motion_length = None
+    required_length = (
+        math.ceil(min_len_ratio * remaining_motion_length)
+        if remaining_motion_length is not None
+        else None
+    )
+    qualifies = length > 0 and required_length is not None and length >= required_length
+
+    if qualifies:
         channels = {name: np.stack(values[:length]) for name, values in buffer.items() if values}
         if (
             pc_cfg.save_ego_camera_sampled_frames
@@ -560,14 +612,34 @@ def _flush_episode(
             'source_env_id': env_id,
             'episode_index': episode_index,
             'termination_reason': reason,
+            'episode_motion_start_timestep': episode_motion_start,
+            'min_len_ratio': min_len_ratio,
+            'required_min_length': required_length,
+            'remaining_motion_length': remaining_motion_length,
+            'completion_ratio': length / remaining_motion_length,
         }
         if reference_motion_length is not None:
             episode_metadata['reference_motion_length'] = reference_motion_length
+        if reference_motion_end is not None:
+            episode_metadata['reference_motion_end_timestep'] = reference_motion_end - 1
         writer.write(RawRolloutEpisode(channels, episode_metadata))
         buffers[env_id] = defaultdict(list)
-        return episode_index + 1, length
+        return episode_index + 1, length, 0
+
+    if length > 0:
+        logger.info(
+            'Discarded rollout env={} reason={} length={} required={} remaining_motion_length={} '
+            'motion_start={} motion_end={}',
+            env_id,
+            reason,
+            length,
+            required_length,
+            remaining_motion_length,
+            episode_motion_start,
+            None if reference_motion_end is None else reference_motion_end - 1,
+        )
     buffers[env_id] = defaultdict(list)
-    return episode_index, 0
+    return episode_index, 0, length
 
 
 def main() -> None:
@@ -614,6 +686,8 @@ def main() -> None:
         raise ValueError('Video length and interval must be positive step counts.')
     if pc_cfg.ego_camera_sample_interval <= 0:
         raise ValueError('Ego camera sample interval must be a positive frame count.')
+    if not 0.0 <= pc_cfg.min_len_ratio <= 1.0:
+        raise ValueError('--collect.min-len-ratio must be in [0, 1].')
     if pc_cfg.ego_camera_sample_trajectory_index < 0:
         raise ValueError('Ego camera sample trajectory index must be non-negative.')
     if pc_cfg.save_ego_camera_sampled_frames and not pc_cfg.collect_ego_camera_timeseries:
@@ -705,6 +779,8 @@ def main() -> None:
             'num_robot_observation_points': num_robot_observation_points,
             'num_terrain_observation_points': num_terrain_observation_points,
             'use_delta_action': pc_cfg.use_delta_action,
+            'collect_debug_channels': pc_cfg.collect_debug_channels,
+            'min_len_ratio': pc_cfg.min_len_ratio,
             'observation_pointcloud_layout': ['object', 'terrain', 'robot'],
             'observation_pointcloud_depth_source': (
                 'noised' if pc_cfg.use_noised_depth_for_observation_pointcloud else 'raw'
@@ -712,20 +788,24 @@ def main() -> None:
             'channel_groups': {
                 'expert': ['action', *(['target_delta_action'] if pc_cfg.use_delta_action else [])],
                 'rollout': ['reward', 'done', 'motion_id', 'motion_timestep'],
-                'observation': ['actor_obs', 'critic_obs', 'observation_*'],
-                'robot': ['previous_action', 'robot_*'],
+                'observation': ['observation_pointcloud'],
+                'robot': ['robot_*'],
                 'reference': ['reference_*'],
-                'pointcloud': ['ego_pointcloud_*', 'ego_sensor_*'],
+                'debug': (
+                    ['actor_obs', 'critic_obs', 'observation_*', 'previous_action',
+                     'tracking_error_*', 'ego_pointcloud_*', 'ego_sensor_*']
+                    if pc_cfg.collect_debug_channels else []
+                ),
                 'camera': [
-                    'ego_camera_depth',
-                    'ego_camera_depth_noised',
-                    'ego_camera_depth_valid',
-                    'ego_camera_mask',
-                    'ego_camera_rgb',
-                    'ego_camera_segmentation_labels',
                     'ego_camera_intrinsics',
                     'ego_camera_pose',
                     'observation_pointcloud',
+                    *(
+                        ['ego_camera_depth', 'ego_camera_depth_noised',
+                         'ego_camera_depth_valid', 'ego_camera_mask', 'ego_camera_rgb',
+                         'ego_camera_segmentation_labels']
+                        if pc_cfg.collect_ego_camera_timeseries else []
+                    ),
                 ],
                 'termination': ['done', 'terminated', 'time_out', 'motion_end', 'tracking_error_*'],
             },
@@ -738,10 +818,14 @@ def main() -> None:
             metadata['tracked_body_names'] = list(motion.motion_cfg.body_names_to_track)
             metadata['contact_part_names'] = list(getattr(motion.motion, 'contact_part_names', []))
             metadata['contact_target_names'] = list(getattr(motion.motion, 'contact_target_names', []))
+            metadata['start_at_timestep_zero_prob'] = float(
+                motion.motion_cfg.start_at_timestep_zero_prob
+            )
 
         logger.info('Collecting expert rollouts with point clouds into {}', output_dir)
         actor_state = algo._create_actor_state()
-        obs = env.reset_all()
+        env.reset_all()
+        obs = _reset_collection_envs_without_advancing_motion(env)
         camera_obs_check = getattr(env, 'get_camera_observations', lambda: None)()
         if not isinstance(camera_obs_check, dict):
             raise RuntimeError(
@@ -776,6 +860,8 @@ def main() -> None:
         actor_state.update({'obs': obs, 'actions': init_actions})
         episode_count = 0
         total_steps_collected = 0
+        discarded_episode_count = 0
+        discarded_steps = 0
         sim_steps = 0
 
         def motion_snapshot():
@@ -842,6 +928,7 @@ def main() -> None:
                     actor_state['actions'],
                     collect_camera=pc_cfg.collect_ego_camera_timeseries,
                     collect_observation_pointcloud=pc_cfg.collect_observation_pointcloud,
+                    collect_debug_channels=pc_cfg.collect_debug_channels,
                     use_noised_depth_for_observation_pointcloud=pc_cfg.use_noised_depth_for_observation_pointcloud,
                     use_delta_action=pc_cfg.use_delta_action,
                     num_object_observation_points=num_object_observation_points,
@@ -866,10 +953,12 @@ def main() -> None:
 
             motion_end_np = np.zeros(env.num_envs, dtype=bool)
             reference_lengths_np = np.full(env.num_envs, max_sequence_length, dtype=np.int64)
+            reference_ends_np = np.full(env.num_envs, -1, dtype=np.int64)
             if pre_step_motion is not None:
                 pre_time_steps, pre_motion_ends, reference_lengths = pre_step_motion
                 motion_end_np = _numpy(pre_time_steps + 1 >= pre_motion_ends).reshape(env.num_envs).astype(bool)
                 reference_lengths_np = _numpy(reference_lengths).reshape(env.num_envs).astype(np.int64)
+                reference_ends_np = _numpy(pre_motion_ends).reshape(env.num_envs).astype(np.int64)
 
             rollout_done_np = done_np | motion_end_np
 
@@ -894,21 +983,28 @@ def main() -> None:
                     if motion_end_np[env_id]
                     else 'done'
                 )
-                episode_count, added_steps = _flush_episode(
+                episode_count, added_steps, rejected_steps = _flush_episode(
                     writer,
                     buffers,
                     env_id,
                     metadata,
                     episode_count,
-                    collect_cfg.min_episode_steps,
-                    allow_short=False,
+                    pc_cfg.min_len_ratio,
                     reason=reason,
                     output_dir=output_dir,
                     pc_cfg=pc_cfg,
                     max_depth=ego_depth_max_distance,
                     reference_motion_length=int(reference_lengths_np[env_id]),
+                    reference_motion_end=(
+                        int(reference_ends_np[env_id])
+                        if reference_ends_np[env_id] >= 0
+                        else None
+                    ),
                 )
                 total_steps_collected += added_steps
+                if rejected_steps:
+                    discarded_episode_count += 1
+                    discarded_steps += rejected_steps
                 if added_steps:
                     pbar_collect.update(added_steps)
                 if _should_stop_collection(collect_cfg, episode_count, total_steps_collected):
@@ -921,23 +1017,43 @@ def main() -> None:
         pbar_collect.close()
 
         if collect_cfg.save_partial_episodes:
+            final_motion = motion_snapshot()
+            if final_motion is not None:
+                _, final_motion_ends, final_motion_lengths = final_motion
+                final_motion_ends_np = _numpy(final_motion_ends).reshape(env.num_envs).astype(np.int64)
+                final_motion_lengths_np = _numpy(final_motion_lengths).reshape(env.num_envs).astype(np.int64)
+            else:
+                final_motion_ends_np = np.full(env.num_envs, -1, dtype=np.int64)
+                final_motion_lengths_np = np.full(env.num_envs, -1, dtype=np.int64)
             for env_id in range(env.num_envs):
                 if _should_stop_collection(collect_cfg, episode_count, total_steps_collected):
                     break
-                episode_count, added_steps = _flush_episode(
+                episode_count, added_steps, rejected_steps = _flush_episode(
                     writer,
                     buffers,
                     env_id,
                     metadata,
                     episode_count,
-                    collect_cfg.min_episode_steps,
-                    allow_short=True,
+                    pc_cfg.min_len_ratio,
                     reason='partial',
                     output_dir=output_dir,
                     pc_cfg=pc_cfg,
                     max_depth=ego_depth_max_distance,
+                    reference_motion_length=(
+                        int(final_motion_lengths_np[env_id])
+                        if final_motion_lengths_np[env_id] >= 0
+                        else None
+                    ),
+                    reference_motion_end=(
+                        int(final_motion_ends_np[env_id])
+                        if final_motion_ends_np[env_id] >= 0
+                        else None
+                    ),
                 )
                 total_steps_collected += added_steps
+                if rejected_steps:
+                    discarded_episode_count += 1
+                    discarded_steps += rejected_steps
                 if added_steps:
                     pbar_collect.update(added_steps)
 
@@ -948,9 +1064,11 @@ def main() -> None:
 
         writer.close({
             **metadata,
-            'min_episode_steps': collect_cfg.min_episode_steps,
+            'min_len_ratio': pc_cfg.min_len_ratio,
             'num_trajectories': episode_count,
             'total_steps_collected': total_steps_collected,
+            'discarded_trajectories': discarded_episode_count,
+            'discarded_steps': discarded_steps,
             'sim_steps': sim_steps,
             'max_steps_limit': max_steps_limit,
             'success': success,
@@ -965,7 +1083,14 @@ def main() -> None:
                 total_steps_collected,
                 collect_cfg.total_steps,
             )
-        logger.info('Saved {} trajectories / {} steps to {}', episode_count, total_steps_collected, output_dir / 'data.tar')
+        logger.info(
+            'Saved {} trajectories / {} steps; discarded {} trajectories / {} steps; output={}',
+            episode_count,
+            total_steps_collected,
+            discarded_episode_count,
+            discarded_steps,
+            output_dir / 'data.tar',
+        )
     finally:
         if pbar_step is not None:
             pbar_step.close()

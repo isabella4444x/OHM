@@ -303,11 +303,17 @@ def _estimate_root_velocity_from_body_arrays(
     return lin_vel, ang_vel
 
 
-def _set_motion_timestep_from_processed(env: Any, arrays: dict[str, np.ndarray], frame_idx: int = 0) -> int | None:
+def _set_motion_timestep_from_processed(
+    env: Any,
+    arrays: dict[str, np.ndarray],
+    frame_idx: int = 0,
+    env_ids: torch.Tensor | None = None,
+) -> int | None:
     motion_command = getattr(getattr(env, "command_manager", None), "get_state", lambda _name: None)("motion_command")
     if motion_command is None:
         return None
-    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.long)
+    if env_ids is None:
+        env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.long)
 
     if "motion_timestep" in arrays:
         motion_steps = np.asarray(arrays["motion_timestep"]).reshape(-1)
@@ -359,12 +365,24 @@ def _align_initial_state_from_processed(
     sample_metadata: dict[str, Any],
     dataset_metadata: dict[str, Any],
     frame_idx: int = 0,
+    env_ids: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     sim = env.simulator
     device = env.device
-    env_ids = torch.arange(env.num_envs, device=device, dtype=torch.long)
+    if env_ids is None:
+        env_ids = torch.arange(env.num_envs, device=device, dtype=torch.long)
+    else:
+        env_ids = env_ids.to(device=device, dtype=torch.long).flatten()
+    if env_ids.numel() == 0:
+        return {"aligned": False, "frame_idx": int(frame_idx), "env_ids": []}
+    target_count = int(env_ids.numel())
     is_env_local = _is_env_local_frame(sample_metadata, dataset_metadata)
-    info: dict[str, Any] = {"aligned": False, "frame_idx": int(frame_idx), "position_frame": "env_local" if is_env_local else "world"}
+    info: dict[str, Any] = {
+        "aligned": False,
+        "frame_idx": int(frame_idx),
+        "env_ids": env_ids.detach().cpu().tolist(),
+        "position_frame": "env_local" if is_env_local else "world",
+    }
 
     root_state = _as_frame_torch(arrays, "robot_root_state", device, frame_idx)
     if root_state is None:
@@ -382,7 +400,7 @@ def _align_initial_state_from_processed(
                 root_state[7:10], root_state[10:13] = estimated_vel
                 info["robot_root_velocity_source"] = "finite_difference_reference_root" if "reference_root_pos_w" in arrays else "finite_difference_robot_body[0]"
     if root_state is not None:
-        robot_roots = root_state.view(1, 13).expand(env.num_envs, -1).clone()
+        robot_roots = root_state.reshape(-1)[:13].view(1, 13).expand(target_count, -1).clone()
         if is_env_local:
             robot_roots[:, :3] += sim.scene.env_origins[env_ids]
         sim.robot_root_states[env_ids, :13] = robot_roots
@@ -394,30 +412,41 @@ def _align_initial_state_from_processed(
         joint_vel = _as_frame_torch(arrays, "robot_joint_vel", device, frame_idx)
         if joint_vel is None:
             joint_vel = torch.zeros_like(joint_pos)
-        sim.dof_pos[env_ids] = joint_pos.view(1, -1).expand(env.num_envs, -1)
-        sim.dof_vel[env_ids] = joint_vel.view(1, -1).expand(env.num_envs, -1)
+        sim.dof_pos[env_ids] = joint_pos.view(1, -1).expand(target_count, -1)
+        sim.dof_vel[env_ids] = joint_vel.view(1, -1).expand(target_count, -1)
         sim.set_dof_state_tensor_robots(env_ids)
         info["robot_joint_source"] = "robot_joint_pos" + ("+robot_joint_vel" if "robot_joint_vel" in arrays else "+zero_vel")
 
+    object_root_state = _as_frame_torch(arrays, "object_root_state", device, frame_idx)
     object_pose = _as_frame_torch(arrays, "object_pose", device, frame_idx)
-    if object_pose is not None and object_pose.numel() >= 7:
+    if object_root_state is not None and object_root_state.numel() >= 13:
+        object_state = object_root_state.reshape(-1)[:13].view(1, 13).expand(target_count, -1).clone()
+        object_pose = object_state[0, :7]
+        info["object_source"] = "object_root_state"
+    elif object_pose is not None and object_pose.numel() >= 7:
         object_pose = object_pose.reshape(-1, 7)[0]
-        object_state = torch.zeros((env.num_envs, 13), device=device, dtype=torch.float32)
-        object_poses = object_pose.view(1, 7).expand(env.num_envs, -1).clone()
+        object_state = torch.zeros((target_count, 13), device=device, dtype=torch.float32)
+        object_state[:, :7] = object_pose.view(1, 7).expand(target_count, -1)
+        if "reference_simulator_object_lin_vel_w" in arrays:
+            obj_vel = _as_frame_torch(
+                arrays, "reference_simulator_object_lin_vel_w", device, frame_idx
+            ).reshape(-1)[:3]
+            object_state[:, 7:10] = obj_vel.view(1, 3).expand(target_count, -1)
+        info["object_source"] = "object_pose"
+    else:
+        object_state = None
+
+    if object_state is not None:
+        object_poses = object_state[:, :7]
         if is_env_local:
             object_poses[:, :3] += sim.scene.env_origins[env_ids]
-        object_state[:, :7] = object_poses
         info["object_pose_targets"] = object_poses[:, :3].detach().cpu().tolist()
-        if "reference_simulator_object_lin_vel_w" in arrays:
-            obj_vel = _as_frame_torch(arrays, "reference_simulator_object_lin_vel_w", device, frame_idx).reshape(-1)[:3]
-            object_state[:, 7:10] = obj_vel.view(1, 3).expand(env.num_envs, -1)
         try:
             sim.set_actor_states(["object"], env_ids, object_state)
-            info["object_source"] = "object_pose"
         except Exception as exc:
             info["object_error"] = str(exc)
 
-    timestep = _set_motion_timestep_from_processed(env, arrays, frame_idx)
+    timestep = _set_motion_timestep_from_processed(env, arrays, frame_idx, env_ids)
     if timestep is not None:
         info["motion_timestep"] = timestep
         info["motion_timestep_source"] = "motion_timestep" if "motion_timestep" in arrays else "legacy_default_zero"
@@ -440,20 +469,26 @@ def _align_initial_state_from_processed(
         pass
 
     if root_state is not None:
-        expected_root = root_state[:7].clone()
+        first_env_id = int(env_ids[0].item())
+        expected_root = root_state.reshape(-1)[:7].clone()
         if is_env_local:
-            expected_root[:3] += sim.scene.env_origins[0]
-        root_err = torch.linalg.norm(sim.robot_root_states[0, :7] - expected_root).item()
+            expected_root[:3] += sim.scene.env_origins[first_env_id]
+        root_err = torch.linalg.norm(sim.robot_root_states[first_env_id, :7] - expected_root).item()
         info["robot_root_pose_error"] = float(root_err)
     if joint_pos is not None:
-        joint_err = torch.linalg.norm(sim.dof_pos[0] - joint_pos).item()
+        first_env_id = int(env_ids[0].item())
+        joint_err = torch.linalg.norm(sim.dof_pos[first_env_id] - joint_pos).item()
         info["robot_joint_pos_error"] = float(joint_err)
-    if object_pose is not None and object_pose.numel() >= 7:
-        expected_object = object_pose[:7].clone()
-        if is_env_local:
-            expected_object[:3] += sim.scene.env_origins[0]
+    if object_state is not None:
+        expected_object = object_state[0, :7].clone()
         info["object_pose_env0_target"] = [float(x) for x in expected_object[:3].detach().cpu()]
-    if env.num_envs > 1:
+        try:
+            actual_object = sim.get_actor_states(["object"], env_ids)
+            object_err = torch.linalg.norm(actual_object[0, :7] - expected_object).item()
+            info["object_root_pose_error"] = float(object_err)
+        except Exception:
+            pass
+    if target_count > 1:
         info["env_origins"] = sim.scene.env_origins[env_ids].detach().cpu().tolist()
     info["aligned"] = any(key.endswith("source") for key in info)
     return info

@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Collect WBT rollouts with the point-cloud/raycaster environment. Raw data keeps
-# camera depth, valid mask, intrinsics, camera pose, segmentation labels, and an
-# optional sampled observation_pointcloud for downstream offline PC reconstruction.
+# Collect WBT expert rollouts in a compact Vid2Dex-style format. Camera tensors
+# are consumed online to build observation_pointcloud but are not saved by default.
 
 SOURCE="${BASH_SOURCE[0]:-${(%):-%x}}"
 while [ -h "$SOURCE" ]; do
@@ -27,16 +26,21 @@ fi
 CHECKPOINT="${CHECKPOINT:-logs/experts/sub3_woodchair_002_mj_w_obj_w_c_random/model_16000.pt}"
 MOTION_FILE="${MOTION_FILE:-}"
 OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-}"
+START_AT_TIMESTEP_ZERO_PROB="${START_AT_TIMESTEP_ZERO_PROB:-0.5}"
+MIN_LEN_RATIO="${MIN_LEN_RATIO:-0.4}"
 
-OUTPUT_DIR="${OUTPUT_DIR:-data/collect/raw/woodchair_002_w_hands}"
-TOTAL_STEPS="${TOTAL_STEPS:-3000}"
+DATASET_NAME="${DATASET_NAME:-V3_woodchair_002_w_hands_contact_dr}"
+OUTPUT_DIR="${OUTPUT_DIR:-data/collect/raw/$DATASET_NAME}"
+TOTAL_STEPS="${TOTAL_STEPS:-5000}"
 MAX_SIM_STEPS="${MAX_SIM_STEPS:-}"
-NUM_ENVS="${NUM_ENVS:-4}"
+NUM_ENVS="${NUM_ENVS:-100}"
 HEADLESS="${HEADLESS:-True}"
 ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-}"
-COLLECT_CAMERA_TIMESERIES="${COLLECT_CAMERA_TIMESERIES:-True}"
+COLLECT_CAMERA_TIMESERIES="${COLLECT_CAMERA_TIMESERIES:-False}"
 COLLECT_OBSERVATION_POINTCLOUD="${COLLECT_OBSERVATION_POINTCLOUD:-True}"
-SAVE_EGO_CAMERA_SAMPLED_FRAMES="${SAVE_EGO_CAMERA_SAMPLED_FRAMES:-True}"
+COLLECT_DEBUG_CHANNELS="${COLLECT_DEBUG_CHANNELS:-False}"
+USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
+SAVE_EGO_CAMERA_SAMPLED_FRAMES="${SAVE_EGO_CAMERA_SAMPLED_FRAMES:-False}"
 EGO_CAMERA_SAMPLE_INTERVAL="${EGO_CAMERA_SAMPLE_INTERVAL:-10}"
 EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX="${EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX:-0}"
 INCLUDE_TERRAIN="${INCLUDE_TERRAIN:-${USE_TERRAIN:-False}}"
@@ -86,6 +90,18 @@ if ! [[ "$EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX" =~ ^[0-9]+$ ]]; then
   echo "EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX must be a non-negative integer" >&2
   exit 2
 fi
+python - "$START_AT_TIMESTEP_ZERO_PROB" "$MIN_LEN_RATIO" <<'PY'
+import math
+import sys
+
+for name, text in zip(("START_AT_TIMESTEP_ZERO_PROB", "MIN_LEN_RATIO"), sys.argv[1:], strict=True):
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise SystemExit(f"{name} must be a number in [0, 1], got {text!r}") from exc
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise SystemExit(f"{name} must be in [0, 1], got {text!r}")
+PY
 
 bool_flag() {
   local value="${1,,}"
@@ -101,6 +117,8 @@ bool_flag() {
 COLLECT_FLAGS=()
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$COLLECT_CAMERA_TIMESERIES" "--collect.collect-ego-camera-timeseries" "--collect.no-collect-ego-camera-timeseries")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$COLLECT_OBSERVATION_POINTCLOUD" "--collect.collect-observation-pointcloud" "--collect.no-collect-observation-pointcloud")
+while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$COLLECT_DEBUG_CHANNELS" "--collect.collect-debug-channels" "--collect.no-collect-debug-channels")
+while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$USE_DELTA_ACTION" "--collect.use-delta-action" "--collect.no-use-delta-action")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$SAVE_EGO_CAMERA_SAMPLED_FRAMES" "--collect.save-ego-camera-sampled-frames" "--collect.no-save-ego-camera-sampled-frames")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$VIDEO_ENABLED" "--collect.record-video" "--collect.no-record-video")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$INCLUDE_TERRAIN" "--collect.include-terrain" "--collect.no-include-terrain")
@@ -108,13 +126,18 @@ while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "
 ENV_OVERRIDE_ARGS=()
 [[ -n "$MOTION_FILE" ]] && ENV_OVERRIDE_ARGS+=(--command.setup-terms.motion-command.params.motion-config.motion-file "$MOTION_FILE")
 [[ -n "$OBJECT_URDF_FILE" ]] && ENV_OVERRIDE_ARGS+=(--robot.object.object_urdf_path "$OBJECT_URDF_FILE")
+ENV_OVERRIDE_ARGS+=(--command.setup-terms.motion-command.params.motion-config.start-at-timestep-zero-prob "$START_AT_TIMESTEP_ZERO_PROB")
 [[ -n "$ISAAC_ENV_SPACING" ]] && ENV_OVERRIDE_ARGS+=(--simulator.config.scene.env-spacing "$ISAAC_ENV_SPACING")
 [[ -n "$MAX_SIM_STEPS" ]] && ENV_OVERRIDE_ARGS+=(--collect.config.max-sim-steps "$MAX_SIM_STEPS")
 
 echo "Collecting PC rollouts..."
 echo "Checkpoint: $CHECKPOINT"
+echo "Environment/contact/randomization: restored from the expert checkpoint config"
+echo "Dataset name: $DATASET_NAME"
 echo "Motion file: ${MOTION_FILE:-from checkpoint config}"
 echo "Object URDF: ${OBJECT_URDF_FILE:-from checkpoint config}"
+echo "Start at motion timestep zero probability: $START_AT_TIMESTEP_ZERO_PROB"
+echo "Minimum accepted rollout/motion length ratio: $MIN_LEN_RATIO"
 echo "Output dir: $OUTPUT_DIR"
 echo "Total steps: $TOTAL_STEPS"
 echo "Max sim steps: ${MAX_SIM_STEPS:-auto from total target and motion lengths}"
@@ -122,6 +145,8 @@ echo "Num envs: $NUM_ENVS"
 echo "Headless: $HEADLESS_TYRO"
 echo "Camera timeseries: $COLLECT_CAMERA_TIMESERIES"
 echo "Observation pointcloud: $COLLECT_OBSERVATION_POINTCLOUD"
+echo "Debug channels: $COLLECT_DEBUG_CHANNELS"
+echo "Use delta action: $USE_DELTA_ACTION"
 echo "Sampled depth frames: enabled=$SAVE_EGO_CAMERA_SAMPLED_FRAMES trajectory=$EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX interval=$EGO_CAMERA_SAMPLE_INTERVAL"
 echo "Include terrain: $INCLUDE_TERRAIN"
 echo "Include hands: $INCLUDE_HANDS"
@@ -141,6 +166,7 @@ python -m ohm.collect.play_collect_data_with_pc \
   --checkpoint "$CHECKPOINT" \
   --collect.config.output-dir "$OUTPUT_DIR" \
   --collect.config.total-steps "$TOTAL_STEPS" \
+  --collect.min-len-ratio "$MIN_LEN_RATIO" \
   "${COLLECT_FLAGS[@]}" \
   --collect.num-observation-points "$NUM_OBSERVATION_POINTS" \
   --collect.num-object-observation-points "$NUM_OBJECT_OBSERVATION_POINTS" \

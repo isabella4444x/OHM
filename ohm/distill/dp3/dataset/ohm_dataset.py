@@ -168,8 +168,11 @@ class OHMDP3Dataset(BaseDataset):
         index: list[tuple[int, int]] = []
         for episode_id in sorted(episode_ids):
             length = self.episodes[episode_id]["actions"].shape[0]
-            max_start = max(length - self.sample_horizon, 0)
-            index.extend((episode_id, start) for start in range(max_start + 1))
+            min_start = -self.pad_before
+            max_start = length - self.sample_horizon + self.pad_after
+            if max_start < min_start:
+                max_start = min_start
+            index.extend((episode_id, start) for start in range(min_start, max_start + 1))
         return index
 
     def __len__(self) -> int:

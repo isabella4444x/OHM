@@ -159,16 +159,41 @@ class TemplateLibrary:
 
     def __init__(self) -> None:
         self._objects: dict[str, np.ndarray] = {}
+        self._object_layouts: dict[tuple[str, int], np.ndarray] = {}
         self._robots: dict[str, dict[str, np.ndarray]] = {}
-        self._robot_layouts: dict[tuple[str, tuple[str, ...], int | None], tuple[np.ndarray, np.ndarray]] = {}
+        self._robot_layouts: dict[
+            tuple[str, tuple[str, ...], int | None, str],
+            tuple[np.ndarray, np.ndarray],
+        ] = {}
 
     def get_object_template(self, path: str, sample_count: int = 4096) -> np.ndarray:
         key = str(Path(path).expanduser().resolve())
         if key not in self._objects:
-            mesh = trimesh.load(key, force="mesh", process=False)
-            points, _ = trimesh.sample.sample_surface(mesh, sample_count)
-            self._objects[key] = points.astype(np.float32)
+            path_obj = Path(key)
+            if path_obj.suffix.lower() == ".npy":
+                points = np.load(path_obj, allow_pickle=False)
+            elif path_obj.suffix.lower() == ".npz":
+                data = np.load(path_obj, allow_pickle=False)
+                if "points" not in data.files:
+                    raise ValueError(f"Object point-cloud file must contain a 'points' array: {path_obj}")
+                points = data["points"]
+            else:
+                mesh = trimesh.load(key, force="mesh", process=False)
+                points, _ = trimesh.sample.sample_surface(mesh, sample_count)
+            points = np.asarray(points, dtype=np.float32)
+            if points.ndim != 2 or points.shape[1] != 3:
+                raise ValueError(f"Object point cloud must have shape (N, 3), got {points.shape}: {path_obj}")
+            self._objects[key] = points
         return self._objects[key]
+
+    def get_sampled_object_template(self, path: str, sample_count: int) -> np.ndarray:
+        key = (str(Path(path).expanduser().resolve()), int(sample_count))
+        if key not in self._object_layouts:
+            self._object_layouts[key] = farthest_point_sample(
+                self.get_object_template(path),
+                sample_count,
+            )
+        return self._object_layouts[key]
 
     def get_robot_templates(self, path: str) -> dict[str, np.ndarray]:
         key = str(Path(path).expanduser().resolve())
@@ -185,7 +210,10 @@ def _rpy_matrix(rpy: str | None) -> np.ndarray:
                      [-sp, cp * sr, cp * cr]], dtype=np.float32)
 
 
-def _load_robot_templates(path: Path) -> dict[str, np.ndarray]:
+def _load_robot_templates(
+    path: Path,
+    sample_count_per_visual: int | None = None,
+) -> dict[str, np.ndarray]:
     if path.suffix.lower() == ".npz":
         data = np.load(path, allow_pickle=False)
         return {name: np.asarray(data[name], dtype=np.float32) for name in data.files}
@@ -220,7 +248,12 @@ def _load_robot_templates(path: Path) -> dict[str, np.ndarray]:
             origin = visual.find("origin")
             xyz = np.fromstring(origin.get("xyz", "0 0 0") if origin is not None else "0 0 0", sep=" ")
             rotation = _rpy_matrix(origin.get("rpy") if origin is not None else None)
-            points, _ = trimesh.sample.sample_surface(mesh, max(256, min(4096, len(mesh.faces) * 4)))
+            sample_count = (
+                int(sample_count_per_visual)
+                if sample_count_per_visual is not None
+                else max(256, min(4096, len(mesh.faces) * 4))
+            )
+            points, _ = trimesh.sample.sample_surface(mesh, sample_count)
             pieces.append((points @ rotation.T + xyz).astype(np.float32))
         if pieces:
             templates[link.get("name")] = np.concatenate(pieces, axis=0)
@@ -248,6 +281,8 @@ def build_robot_pointcloud(
             OHM ego raycaster camera for distillation data.
     """
     poses = np.asarray(robot_link_pose_cam, dtype=np.float32)
+    if sample_count == 0:
+        return np.zeros((*poses.shape[:-2], 0, 3), dtype=np.float32)
     selected_links = select_robot_pointcloud_links(robot_link_names, mode)
     cache_key = (
         str(Path(robot_pointcloud_path).expanduser().resolve()),
@@ -258,26 +293,36 @@ def build_robot_pointcloud(
     cached = templates._robot_layouts.get(cache_key)
     if cached is None:
         library = templates.get_robot_templates(robot_pointcloud_path)
-        points: list[np.ndarray] = []
-        link_indices: list[np.ndarray] = []
-        for link_index, name in selected_links:
-            template = library.get(name)
-            if template is not None and len(template):
-                points.append(template)
-                link_indices.append(np.full(len(template), link_index, dtype=np.int64))
-        if not points:
+        available_links = [
+            (link_index, name, library[name])
+            for link_index, name in selected_links
+            if name in library and len(library[name])
+        ]
+        if not available_links:
             available = ", ".join(sorted(library.keys())[:16])
             raise ValueError(
                 f"No robot mesh templates matched mode={mode!r}. "
                 f"Selected links: {[name for _, name in selected_links]}. "
                 f"First available templates: {available}"
             )
+        if sample_count is None:
+            quotas: list[int | None] = [None] * len(available_links)
+        else:
+            base, remainder = divmod(int(sample_count), len(available_links))
+            quotas = [base + int(index < remainder) for index in range(len(available_links))]
+        points: list[np.ndarray] = []
+        link_indices: list[np.ndarray] = []
+        for (link_index, _, template), quota in zip(available_links, quotas, strict=True):
+            sampled = template if quota is None else farthest_point_sample(template, quota)
+            if len(sampled):
+                points.append(sampled)
+                link_indices.append(np.full(len(sampled), link_index, dtype=np.int64))
         full = np.concatenate(points)
         indices = np.concatenate(link_indices)
-        if sample_count is not None:
-            xyz = farthest_point_sample(full, sample_count)
-            nearest = np.argmin(np.sum((full[:, None, :] - xyz[None, :, :]) ** 2, axis=-1), axis=0)
-            full, indices = full[nearest], indices[nearest]
+        if sample_count is not None and len(full) != sample_count:
+            raise RuntimeError(
+                f"Robot point quota produced {len(full)} points, expected {sample_count}"
+            )
         templates._robot_layouts[cache_key] = (full, indices)
     else:
         full, indices = cached
@@ -300,16 +345,27 @@ def build_condition_pointcloud(
 ) -> np.ndarray:
     poses = np.asarray(object_poses_cam, dtype=np.float32)
     clouds = []
-    for index, path in enumerate(object_mesh_paths):
-        template = templates.get_object_template(path)
-        if len(object_mesh_paths) == 1 and sample_count is not None:
-            template = farthest_point_sample(template, sample_count)
+    if sample_count is None:
+        quotas: list[int | None] = [None] * len(object_mesh_paths)
+    elif object_mesh_paths:
+        base, remainder = divmod(int(sample_count), len(object_mesh_paths))
+        quotas = [base + int(index < remainder) for index in range(len(object_mesh_paths))]
+    else:
+        quotas = []
+    for index, (path, quota) in enumerate(zip(object_mesh_paths, quotas, strict=True)):
+        template = (
+            templates.get_object_template(path)
+            if quota is None
+            else templates.get_sampled_object_template(path, quota)
+        )
         rotation = quat_xyzw_to_matrix(poses[..., index, 3:7])
         clouds.append(np.einsum("...ij,nj->...ni", rotation, template) + poses[..., index, None, :3])
     combined = np.concatenate(clouds, axis=-2) if clouds else np.zeros((*poses.shape[:-2], 0, 3), np.float32)
-    if sample_count is None or combined.shape[-2] == sample_count:
-        return combined.astype(np.float32)
-    return np.stack([farthest_point_sample(frame, sample_count) for frame in combined]).astype(np.float32)
+    if sample_count is not None and combined.shape[-2] != sample_count:
+        raise RuntimeError(
+            f"Object point quota produced {combined.shape[-2]} points, expected {sample_count}"
+        )
+    return combined.astype(np.float32)
 
 
 def build_terrain_pointcloud(

@@ -22,6 +22,14 @@ from ohm.distill.dp3.pointcloud_utils import (
 
 _TEMPLATES = TemplateLibrary()
 
+_EXACT_STATE_FIELDS = (
+    "robot_root_state",
+    "robot_joint_pos",
+    "robot_joint_vel",
+    "object_root_state",
+    "motion_timestep",
+)
+
 
 def _array_to_npy_bytes(array: np.ndarray) -> bytes:
     buffer = io.BytesIO()
@@ -529,7 +537,20 @@ def main() -> None:
     )
     parser.add_argument("--action-field", default="action")
     parser.add_argument("--use-delta-action", action="store_true", default=False)
-    parser.add_argument("--object-mesh-path", action="append", default=[])
+    parser.add_argument(
+        "--min-epi-len",
+        type=int,
+        default=20,
+        help="Discard episodes whose final processed sequence length is below this value.",
+    )
+    parser.add_argument(
+        "--object-mesh-path",
+        "--object-pointcloud-path",
+        dest="object_mesh_path",
+        action="append",
+        default=[],
+        help="Object mesh or precomputed .npy/.npz point cloud; repeat for multiple objects.",
+    )
     parser.add_argument("--terrain-mesh-path", action="append", default=[])
     parser.add_argument("--num-condition-points", type=int, default=None)
     parser.add_argument("--num-object-condition-points", type=int, default=None)
@@ -548,7 +569,18 @@ def main() -> None:
         default=True,
     )
     parser.add_argument("--use-actual-object-condition", action="store_true", default=False)
+    parser.add_argument(
+        "--require-exact-state",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Require actual simulator robot root/joint/object state and motion timestep. "
+            "Keep enabled for replay/eval initialization alignment."
+        ),
+    )
     args = parser.parse_args()
+    if args.min_epi_len < 0:
+        parser.error("--min-epi-len must be non-negative")
 
     input_path = Path(args.input)
     input_tar_path = input_path / "data.tar" if input_path.is_dir() else input_path
@@ -557,8 +589,45 @@ def main() -> None:
     writer = _ProcessedTarWriter(output_tar_path)
     episode_count = 0
     total_steps = 0
+    source_episode_count = 0
+    skipped_episode_count = 0
+    skipped_raw_steps = 0
+    skipped_processed_steps = 0
     try:
         for index, raw in enumerate(iter_rollout_tar(input_tar_path)):
+            source_episode_count += 1
+            raw_length = int(next(iter(raw.channels.values())).shape[0])
+            reference_object_pos = raw.channels.get("reference_object_pos_w")
+            has_object = reference_object_pos is not None and (
+                reference_object_pos.shape[-2] > 0
+                if reference_object_pos.ndim == 3
+                else True
+            )
+            expected_processed_length = raw_length - int(
+                args.use_actual_object_condition and has_object
+            )
+            if expected_processed_length < args.min_epi_len:
+                skipped_episode_count += 1
+                skipped_raw_steps += raw_length
+                skipped_processed_steps += max(expected_processed_length, 0)
+                continue
+            if args.require_exact_state:
+                missing = [name for name in _EXACT_STATE_FIELDS if name not in raw.channels]
+                if missing:
+                    raise KeyError(
+                        f"Raw trajectory {index} is missing exact-state channels {missing}. "
+                        "Recollect it with the current run_collect_with_pc.sh."
+                    )
+                if raw.channels["robot_root_state"].shape[-1] < 13:
+                    raise ValueError(
+                        f"robot_root_state must contain pose and velocity (13D), got "
+                        f"{raw.channels['robot_root_state'].shape}"
+                    )
+                if raw.channels["object_root_state"].shape[-1] < 13:
+                    raise ValueError(
+                        f"object_root_state must contain pose and velocity (13D), got "
+                        f"{raw.channels['object_root_state'].shape}"
+                    )
             object_mesh_paths = tuple(
                 args.object_mesh_path or raw.metadata.get("object_mesh_paths", [])
             )
@@ -580,26 +649,60 @@ def main() -> None:
                 use_synthetic_robot_pointcloud=args.use_synthetic_robot_pointcloud,
                 use_actual_object_condition=args.use_actual_object_condition,
             )
-            key = f"trajectory_{index:06d}"
-            metadata["source_key"] = key
-            writer.write(key, arrays, metadata)
+            expected_point_counts = {
+                "observation_pointcloud": int(metadata.get("num_observation_points", 0)),
+                "condition_pointcloud": int(metadata["num_condition_points"]),
+                "synthetic_robot_pointcloud": (
+                    int(metadata["num_robot_points"])
+                    if metadata["use_synthetic_robot_pointcloud"]
+                    else 0
+                ),
+            }
+            for field_name, expected_count in expected_point_counts.items():
+                value = arrays[field_name]
+                if value.ndim != 3 or value.shape[1:] != (expected_count, 3):
+                    raise ValueError(
+                        f"{field_name} must be [T,{expected_count},3], got {value.shape} "
+                        f"for trajectory {index}"
+                    )
+                if not np.isfinite(value).all():
+                    raise ValueError(f"{field_name} contains non-finite values in trajectory {index}")
+            source_key = f"trajectory_{index:06d}"
+            output_key = f"trajectory_{episode_count:06d}"
+            metadata["source_key"] = source_key
+            writer.write(output_key, arrays, metadata)
             episode_count += 1
             total_steps += int(next(iter(arrays.values())).shape[0])
         if episode_count == 0:
-            raise FileNotFoundError(f"No rollout episodes found in {input_tar_path}")
+            if source_episode_count == 0:
+                raise FileNotFoundError(f"No rollout episodes found in {input_tar_path}")
+            raise ValueError(
+                f"All {skipped_episode_count} rollout episodes were shorter than "
+                f"--min-epi-len={args.min_epi_len} after processing"
+            )
         writer.close(
             {
                 "source": str(input_tar_path),
+                "source_num_trajectories": source_episode_count,
+                "min_epi_len": args.min_epi_len,
+                "skipped_short_trajectories": skipped_episode_count,
+                "skipped_short_raw_steps": skipped_raw_steps,
+                "skipped_short_processed_steps": skipped_processed_steps,
                 "use_delta_action": args.use_delta_action,
                 "use_actual_object_condition": args.use_actual_object_condition,
                 "use_synthetic_robot_pointcloud": args.use_synthetic_robot_pointcloud,
                 "robot_pointcloud_mode": args.robot_pointcloud_mode,
+                "require_exact_state": args.require_exact_state,
             }
         )
     except BaseException:
         writer.abort()
         raise
-    print(f"Processed {episode_count} episodes / {total_steps} steps into {output_tar_path}")
+    print(
+        f"Processed {episode_count} episodes / {total_steps} steps into {output_tar_path}; "
+        f"skipped {skipped_episode_count} short episodes / {skipped_raw_steps} raw steps "
+        f"(min_epi_len={args.min_epi_len})"
+    )
 
 
 if __name__ == "__main__":

@@ -1396,6 +1396,11 @@ class IsaacSim(BaseSimulator):
         """See base class."""
         return self.object_registry.get_object_indices(names, env_ids)
 
+    def get_actor_states(self, names: ActorNames, env_ids: EnvIds) -> ActorStates:
+        """Read actor states through the same registry/proxy path used by the setter."""
+        actor_indices = self.get_actor_indices(names, env_ids)
+        return self.all_root_states[actor_indices, :13]
+
     def set_actor_states(self, names: ActorNames, env_ids: EnvIds, states: ActorStates):
         """See base class.
 
