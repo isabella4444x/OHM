@@ -54,9 +54,6 @@ from scripts.distill.replay_distill_data import (
 )
 
 
-DEFAULT_RUN_DIR = Path(
-    "/root/OHM/logs/dp3/2026.07.10/19.30.47_train_ohm_dp3_ohm_processed"
-)
 DEFAULT_ROBOT_PC_PATH = Path("assets/robots/g1/main_mesh_collision_halfspherehand.urdf")
 
 
@@ -71,40 +68,6 @@ def _set_all_seed(seed: int | None) -> None:
         torch.cuda.manual_seed_all(seed)
     np.random.seed(seed)
     random.seed(seed)
-
-
-def _select_checkpoint(run_dir: Path, preference: str) -> Path:
-    checkpoint_dir = run_dir / "checkpoints"
-    if not checkpoint_dir.is_dir():
-        raise FileNotFoundError(f"Checkpoint directory does not exist: {checkpoint_dir}")
-
-    latest = checkpoint_dir / "latest.ckpt"
-    if preference == "latest" and latest.is_file():
-        return latest
-
-    ckpts = sorted(
-        checkpoint_dir.glob("*.ckpt"),
-        key=lambda path: (path.stat().st_mtime, path.name),
-        reverse=True,
-    )
-    if not ckpts:
-        raise FileNotFoundError(f"No .ckpt files found under: {checkpoint_dir}")
-    if preference in {"latest", "newest"}:
-        return ckpts[0]
-    if preference == "best":
-        topk_ckpts = [path for path in ckpts if path.name != "latest.ckpt"]
-        return topk_ckpts[0] if topk_ckpts else ckpts[0]
-
-    named = checkpoint_dir / preference
-    if named.is_file():
-        return named
-    if not preference.endswith(".ckpt"):
-        named = checkpoint_dir / f"{preference}.ckpt"
-        if named.is_file():
-            return named
-    raise FileNotFoundError(
-        f"Cannot resolve checkpoint preference '{preference}' under {checkpoint_dir}"
-    )
 
 
 def _load_dp3_policy(checkpoint: Path, device: str, use_ema: bool = True):
@@ -646,9 +609,7 @@ def _restore_default_grid_visual() -> None:
 
 def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[str]]:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run-dir", type=Path, default=DEFAULT_RUN_DIR)
-    parser.add_argument("--checkpoint", type=Path, default=None, help="Explicit OHM DP3 .ckpt path.")
-    parser.add_argument("--ckpt", default="latest", help="latest, newest, best, or filename in run-dir/checkpoints.")
+    parser.add_argument("--checkpoint", type=Path, required=True, help="OHM DP3 .ckpt path.")
     parser.add_argument("--num_envs", "--num-envs", type=int, default=1)
     parser.add_argument("--num_eval_steps", "--num-eval-steps", type=int, default=200)
     parser.add_argument("--seed", type=int, default=42)
@@ -688,6 +649,11 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
     parser.add_argument("--cond-object-points", type=int, default=None)
     parser.add_argument("--cond-terrain-points", type=int, default=None)
     parser.add_argument(
+        "--randomization-mode",
+        choices=("none", "object", "robot_init", "both"),
+        default="none",
+    )
+    parser.add_argument(
         "--align-init-from-processed",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -723,11 +689,9 @@ def main() -> None:
     os.environ["PATH"] = f"{python_bin}{os.pathsep}{os.environ.get('PATH', '')}"
     _set_all_seed(args.seed)
 
-    dp3_checkpoint = (
-        args.checkpoint.expanduser()
-        if args.checkpoint is not None
-        else _select_checkpoint(args.run_dir.expanduser(), args.ckpt)
-    ).resolve()
+    dp3_checkpoint = args.checkpoint.expanduser().resolve()
+    if dp3_checkpoint.suffix != ".ckpt" or not dp3_checkpoint.is_file():
+        raise FileNotFoundError(f"DP3 checkpoint must be an existing .ckpt file: {dp3_checkpoint}")
     policy, cfg = _load_dp3_policy(dp3_checkpoint, args.device or "cuda:0", use_ema=not args.no_ema)
     student_metadata, student_data_tar = _read_student_dataset_metadata(cfg, dp3_checkpoint.parent.parent)
     if student_data_tar is not None:
@@ -894,12 +858,14 @@ def main() -> None:
     if args.seed is not None:
         object.__setattr__(config.training, "seed", args.seed)
     object.__setattr__(config.training, "export_onnx", False)
-    object.__setattr__(config, "randomization", RandomizationManagerCfg())
-    disabled_randomization_fields = _disable_randomization(config)
+    disabled_randomization_fields: list[str] = []
+    if args.randomization_mode == "none":
+        object.__setattr__(config, "randomization", RandomizationManagerCfg())
+        disabled_randomization_fields = _disable_randomization(config)
     cprint(
         "[INFO] Env config source: explicit experiment preset/CLI args; overrides are "
         f"logger/video, use_pc=True, num_envs={args.num_envs}, headless={args.headless}, "
-        f"seed={config.training.seed}, export_onnx=False, randomization=empty manager, all randomize* bools=False",
+        f"seed={config.training.seed}, export_onnx=False, randomization_mode={args.randomization_mode}",
         "cyan",
     )
     if disabled_randomization_fields:
@@ -1139,6 +1105,8 @@ def main() -> None:
             "finished_episodes": len(finished_ep_returns),
             "mean_reward": float(np.mean(finished_ep_returns)) if finished_ep_returns else 0.0,
             "mean_ep_length": float(np.mean(finished_ep_lengths)) if finished_ep_lengths else 0.0,
+            "max_ep_length": float(np.max(finished_ep_lengths)) if finished_ep_lengths else 0.0,
+            "min_ep_length": float(np.min(finished_ep_lengths)) if finished_ep_lengths else 0.0,
             "video_dir": str(video_dir) if args.video else None,
             "student_data_tar": str(student_data_tar) if student_data_tar is not None else None,
             "init_data_tar": (
@@ -1161,6 +1129,7 @@ def main() -> None:
                 "terrain": cond_terrain_points,
             },
             "robot_pointcloud_mode": robot_pointcloud_mode,
+            "randomization_mode": args.randomization_mode,
         }
         cprint("==== OHM DP3 Rollout Evaluation Results ====", "magenta")
         cprint(json.dumps(metrics, indent=2), "magenta")

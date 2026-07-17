@@ -28,7 +28,7 @@ env_runner: null
 dataset:
   _target_: ohm.distill.dp3.dataset.ohm_dataset.OHMDP3Dataset
   shard_pattern:
-    - ${oc.env:OHM_DP3_DATA,/home/salty/OHM/data/collect/processed/woodchair_002_w_hands/data.tar}
+    - ${oc.env:OHM_DP3_DATA,data/collect/processed/woodchair_002_w_hands/data.tar}
   cache_dir: ${oc.env:OHM_DP3_CACHE,/home/salty/OHM/data/collect/processed/.ohm_dp3_cache}
   horizon: ${horizon}
   n_obs_steps: ${n_obs_steps}
