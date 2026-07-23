@@ -29,9 +29,9 @@ OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-}"
 START_AT_TIMESTEP_ZERO_PROB="${START_AT_TIMESTEP_ZERO_PROB:-0.5}"
 MIN_LEN_RATIO="${MIN_LEN_RATIO:-0.4}"
 
-DATASET_NAME="${DATASET_NAME:-V3_woodchair_002_w_hands_contact_dr}"
+DATASET_NAME="${DATASET_NAME:-test_new_raycaster_woodchair_002_w_hands_contact_dr}"
 OUTPUT_DIR="${OUTPUT_DIR:-data/collect/raw/$DATASET_NAME}"
-TOTAL_STEPS="${TOTAL_STEPS:-5000}"
+TOTAL_STEPS="${TOTAL_STEPS:-3000}"
 MAX_SIM_STEPS="${MAX_SIM_STEPS:-}"
 NUM_ENVS="${NUM_ENVS:-100}"
 HEADLESS="${HEADLESS:-True}"
@@ -47,20 +47,11 @@ INCLUDE_TERRAIN="${INCLUDE_TERRAIN:-${USE_TERRAIN:-False}}"
 INCLUDE_HANDS="${INCLUDE_HANDS:-True}"
 INCLUDE_FOOTS="${INCLUDE_FOOTS:-False}"
 
-NUM_ROBOT_OBSERVATION_POINTS="${NUM_ROBOT_OBSERVATION_POINTS:-1024}"
 case "${INCLUDE_TERRAIN,,}" in
-  true|1|yes|y)
-    NUM_OBSERVATION_POINTS="${NUM_OBSERVATION_POINTS:-1024}"
-    NUM_OBJECT_OBSERVATION_POINTS="${NUM_OBJECT_OBSERVATION_POINTS:-512}"
-    NUM_TERRAIN_OBSERVATION_POINTS="${NUM_TERRAIN_OBSERVATION_POINTS:-512}"
-    ;;
-  false|0|no|n)
-    NUM_OBSERVATION_POINTS="${NUM_OBSERVATION_POINTS:-1024}"
-    NUM_OBJECT_OBSERVATION_POINTS="${NUM_OBJECT_OBSERVATION_POINTS:-1024}"
-    NUM_TERRAIN_OBSERVATION_POINTS=0
-    ;;
+  true|1|yes|y|false|0|no|n) ;;
   *) echo "INCLUDE_TERRAIN must be true/false or 1/0" >&2; exit 2 ;;
 esac
+NUM_OBSERVATION_POINTS="${NUM_OBSERVATION_POINTS:-2048}"
 VIDEO_ENABLED="${VIDEO_ENABLED:-True}"
 VIDEO_LENGTH="${VIDEO_LENGTH:-150}"
 VIDEO_INTERVAL="${VIDEO_INTERVAL:-2000}"
@@ -75,7 +66,7 @@ case "${HEADLESS,,}" in
   *) echo "HEADLESS must be true/false or 1/0" >&2; exit 2 ;;
 esac
 
-for value_name in TOTAL_STEPS VIDEO_LENGTH VIDEO_INTERVAL EGO_CAMERA_SAMPLE_INTERVAL; do
+for value_name in TOTAL_STEPS NUM_OBSERVATION_POINTS VIDEO_LENGTH VIDEO_INTERVAL EGO_CAMERA_SAMPLE_INTERVAL; do
   value="${!value_name}"
   if ! [[ "$value" =~ ^[1-9][0-9]*$ ]]; then
     echo "$value_name must be a positive integer, got '$value'" >&2
@@ -151,7 +142,7 @@ echo "Sampled depth frames: enabled=$SAVE_EGO_CAMERA_SAMPLED_FRAMES trajectory=$
 echo "Include terrain: $INCLUDE_TERRAIN"
 echo "Include hands: $INCLUDE_HANDS"
 echo "Include foots: $INCLUDE_FOOTS"
-echo "Observation points: total=$((NUM_OBSERVATION_POINTS + NUM_ROBOT_OBSERVATION_POINTS)) object=$NUM_OBJECT_OBSERVATION_POINTS terrain=$NUM_TERRAIN_OBSERVATION_POINTS robot=$NUM_ROBOT_OBSERVATION_POINTS"
+echo "Observation points: total=$NUM_OBSERVATION_POINTS (merged valid ray hits, global FPS)"
 echo "Video enabled: $VIDEO_ENABLED"
 echo "Video length/interval: $VIDEO_LENGTH/$VIDEO_INTERVAL steps"
 
@@ -169,9 +160,6 @@ python -m ohm.collect.play_collect_data_with_pc \
   --collect.min-len-ratio "$MIN_LEN_RATIO" \
   "${COLLECT_FLAGS[@]}" \
   --collect.num-observation-points "$NUM_OBSERVATION_POINTS" \
-  --collect.num-object-observation-points "$NUM_OBJECT_OBSERVATION_POINTS" \
-  --collect.num-robot-observation-points "$NUM_ROBOT_OBSERVATION_POINTS" \
-  --collect.num-terrain-observation-points "$NUM_TERRAIN_OBSERVATION_POINTS" \
   --collect.ego-camera-sample-interval "$EGO_CAMERA_SAMPLE_INTERVAL" \
   --collect.ego-camera-sample-trajectory-index "$EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX" \
   --collect.video-length "$VIDEO_LENGTH" \

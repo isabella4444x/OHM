@@ -14,9 +14,21 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
 
-DATASET_NAME="${DATASET_NAME:-V3_woodchair_002_w_hands_contact_dr}"
+DATASET_NAME="${DATASET_NAME:-test_new_raycaster_woodchair_002_w_hands_contact_dr}"
 INPUT_DIR="${INPUT_DIR:-data/collect/raw/$DATASET_NAME}"
-OUTPUT="${OUTPUT:-${OUTPUT_DIR:-data/collect/processed/$DATASET_NAME/data.tar}}"
+USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
+case "${USE_DELTA_ACTION,,}" in
+  true|1|yes|y)
+    DELTA_ACTION_ENABLED=true
+    DEFAULT_PROCESSED_DATASET_NAME="${DATASET_NAME}_delta"
+    ;;
+  false|0|no|n)
+    DELTA_ACTION_ENABLED=false
+    DEFAULT_PROCESSED_DATASET_NAME="$DATASET_NAME"
+    ;;
+  *) echo "USE_DELTA_ACTION must be true/false or 1/0" >&2; exit 2 ;;
+esac
+OUTPUT="${OUTPUT:-${OUTPUT_DIR:-data/collect/processed/$DEFAULT_PROCESSED_DATASET_NAME/data.tar}}"
 NUM_CONDITION_POINTS="${NUM_CONDITION_POINTS:-1024}"
 NUM_OBJECT_CONDITION_POINTS="${NUM_OBJECT_CONDITION_POINTS:-1024}"
 NUM_TERRAIN_CONDITION_POINTS="${NUM_TERRAIN_CONDITION_POINTS:-}"
@@ -29,8 +41,7 @@ NUM_ROBOT_POINTS="${NUM_ROBOT_POINTS:-1024}"
 ROBOT_POINTCLOUD_MODE="${ROBOT_POINTCLOUD_MODE:-hands}"
 ROBOT_POINTCLOUD_PATH="${ROBOT_POINTCLOUD_PATH:-assets/robots/g1/pointclouds/main_mesh_collision_halfspherehand_links_pc.npz}"
 ACTION_FIELD="${ACTION_FIELD:-action}"
-USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
-MIN_EPI_LEN="${MIN_EPI_LEN:-20}"
+MIN_EPI_LEN="${MIN_EPI_LEN:-15}"
 
 if ! [[ "$MIN_EPI_LEN" =~ ^[0-9]+$ ]]; then
   echo "MIN_EPI_LEN must be a non-negative integer, got '$MIN_EPI_LEN'" >&2
@@ -74,7 +85,7 @@ if [[ -n "$TERRAIN_MESH_PATHS" ]]; then
     extra_args+=(--terrain-mesh-path "$terrain_mesh_path")
   done
 fi
-if [[ "${USE_DELTA_ACTION,,}" == "true" ]]; then
+if [[ "$DELTA_ACTION_ENABLED" == "true" ]]; then
   extra_args+=(--use-delta-action)
 fi
 

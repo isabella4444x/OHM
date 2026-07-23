@@ -18,7 +18,7 @@ WANDB_PROJECT="${WANDB_PROJECT:-ohm_dp3}"
 WANDB_GROUP="${WANDB_GROUP:-ohm_dp3_distill}"
 WANDB_NAME="${WANDB_NAME:-}"
 WANDB_MESSAGE="${WANDB_MESSAGE:-}"
-DATASET_NAME="${DATASET_NAME:-V3_woodchair_002_w_hands_contact_dr}"
+DATASET_NAME="${DATASET_NAME:-sub3_largebox_003_w_hands_contact_dr}"
 export OHM_DP3_DATA="${OHM_DP3_DATA:-$PROJECT_ROOT/data/collect/processed/$DATASET_NAME/data.tar}"
 export OHM_DP3_CACHE="${OHM_DP3_CACHE:-$PROJECT_ROOT/data/collect/processed/.ohm_dp3_cache_${DATASET_NAME}}"
 

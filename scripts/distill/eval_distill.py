@@ -48,10 +48,6 @@ from ohm.rl.config_types.randomization import RandomizationManagerCfg
 from ohm.rl.utils.eval_utils import init_eval_logging
 from ohm.rl.utils.sim_utils import close_simulation_app, setup_simulation_environment
 from ohm.rl.utils.tyro_utils import TYRO_CONIFG
-from scripts.distill.replay_distill_data import (
-    _align_initial_state_from_processed,
-    load_processed_trajectory,
-)
 
 
 DEFAULT_ROBOT_PC_PATH = Path("assets/robots/g1/main_mesh_collision_halfspherehand.urdf")
@@ -653,24 +649,6 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
         choices=("none", "object", "robot_init", "both"),
         default="none",
     )
-    parser.add_argument(
-        "--align-init-from-processed",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help=(
-            "Replay/debug option: initialize simulator state from a processed trajectory. "
-            "Normal DP3 eval initializes from the motion file."
-        ),
-    )
-    parser.add_argument("--init-data", type=Path, default=None)
-    parser.add_argument("--init-traj-idx", type=int, default=0)
-    parser.add_argument("--init-frame-idx", type=int, default=0)
-    parser.add_argument(
-        "--require-exact-init-state",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Reject legacy processed data that lacks actual simulator state channels.",
-    )
     parser.add_argument("--no-ema", action="store_true")
     parser.add_argument("--metrics-json", type=Path, default=None)
     return parser.parse_known_args(argv)
@@ -702,41 +680,6 @@ def main() -> None:
         )
     else:
         cprint("[WARN] Student dataset metadata tar not found; using ckpt shape_meta plus explicit CLI args.", "yellow")
-
-    init_sample = None
-    if args.align_init_from_processed:
-        init_data_path = args.init_data or student_data_tar
-        if init_data_path is None:
-            raise FileNotFoundError(
-                "Processed init data could not be inferred from the DP3 checkpoint. Pass --init-data."
-            )
-        init_key, init_arrays, init_metadata, init_dataset_metadata = load_processed_trajectory(
-            init_data_path,
-            args.init_traj_idx,
-        )
-        exact_fields = (
-            "robot_root_state",
-            "robot_joint_pos",
-            "robot_joint_vel",
-            "object_root_state",
-            "motion_timestep",
-        )
-        missing_exact_fields = [name for name in exact_fields if name not in init_arrays]
-        if missing_exact_fields and args.require_exact_init_state:
-            raise KeyError(
-                f"Processed init trajectory {init_key} is missing {missing_exact_fields}. "
-                "Recollect and reprocess with the current pipeline."
-            )
-        if missing_exact_fields:
-            cprint(
-                f"[WARN] Legacy init trajectory is missing exact-state fields: {missing_exact_fields}",
-                "yellow",
-            )
-        init_sample = (init_key, init_arrays, init_metadata, init_dataset_metadata)
-        cprint(
-            f"[INFO] Processed init source: {init_data_path}::{init_key} frame={args.init_frame_idx}",
-            "cyan",
-        )
 
     object_condition_timestep_offset = int(student_metadata.get("actual_condition_timestep_offset", 0))
     if object_condition_timestep_offset < 0:
@@ -883,48 +826,8 @@ def main() -> None:
         env.reset_all()
         obs = _reset_eval_envs_without_advancing_motion(env)
         del obs
-        init_alignment_info = None
-        if init_sample is not None:
-            init_key, init_arrays, init_metadata, init_dataset_metadata = init_sample
-            init_alignment_info = _align_initial_state_from_processed(
-                env,
-                init_arrays,
-                init_metadata,
-                init_dataset_metadata,
-                frame_idx=args.init_frame_idx,
-            )
-            cprint(f"[INFO] Initial state alignment ({init_key}): {init_alignment_info}", "cyan")
-            if args.require_exact_init_state:
-                expected_sources = {
-                    "robot_root_source": "robot_root_state",
-                    "object_source": "object_root_state",
-                }
-                source_errors = {
-                    name: init_alignment_info.get(name)
-                    for name, expected in expected_sources.items()
-                    if init_alignment_info.get(name) != expected
-                }
-                alignment_errors = {
-                    name: float(init_alignment_info.get(name, float("inf")))
-                    for name in (
-                        "robot_root_pose_error",
-                        "robot_joint_pos_error",
-                        "object_root_pose_error",
-                    )
-                    if float(init_alignment_info.get(name, float("inf"))) > 1.0e-5
-                }
-                if source_errors or alignment_errors:
-                    raise RuntimeError(
-                        "Exact processed-state initialization failed: "
-                        f"sources={source_errors}, errors={alignment_errors}"
-                    )
-        else:
-            _assert_motion_starts_at_reference_start(env)
-            cprint(
-                "[INFO] Initial state source: motion/reference timestep 0 "
-                "(processed samples are not used for simulator state)",
-                "cyan",
-            )
+        _assert_motion_starts_at_reference_start(env)
+        cprint("[INFO] Initial state source: motion/reference timestep 0", "cyan")
         eval_motion = _motion_command(env)
         if eval_motion is None:
             raise RuntimeError("DP3 rollout requires the WBT motion_command state.")
@@ -1060,19 +963,7 @@ def main() -> None:
                 ep_ret[finished] = 0.0
                 ep_len[finished] = 0.0
                 action_chunk = None
-                if init_sample is not None:
-                    _, init_arrays, init_metadata, init_dataset_metadata = init_sample
-                    finished_env_ids = torch.nonzero(finished, as_tuple=False).flatten()
-                    _align_initial_state_from_processed(
-                        env,
-                        init_arrays,
-                        init_metadata,
-                        init_dataset_metadata,
-                        frame_idx=args.init_frame_idx,
-                        env_ids=finished_env_ids,
-                    )
-                else:
-                    finished_env_ids = torch.nonzero(finished, as_tuple=False).flatten()
+                finished_env_ids = torch.nonzero(finished, as_tuple=False).flatten()
                 episode_start_steps[finished_env_ids] = eval_motion.time_steps[finished_env_ids]
                 reset_obs, _, _ = _build_policy_state(
                     env,
@@ -1109,14 +1000,6 @@ def main() -> None:
             "min_ep_length": float(np.min(finished_ep_lengths)) if finished_ep_lengths else 0.0,
             "video_dir": str(video_dir) if args.video else None,
             "student_data_tar": str(student_data_tar) if student_data_tar is not None else None,
-            "init_data_tar": (
-                str(args.init_data or student_data_tar)
-                if args.align_init_from_processed
-                else None
-            ),
-            "init_trajectory_index": args.init_traj_idx if args.align_init_from_processed else None,
-            "init_frame_index": args.init_frame_idx if args.align_init_from_processed else None,
-            "initial_state_alignment": init_alignment_info,
             "object_condition_source": "motion_reference",
             "object_condition_timestep_offset": object_condition_timestep_offset,
             "obs_point_counts": {

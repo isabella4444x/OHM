@@ -14,8 +14,8 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
 
-CHECKPOINT="${CHECKPOINT:-}"
-NUM_ENVS="${NUM_ENVS:-1}"
+CHECKPOINT="${CHECKPOINT:-/root/OHM/logs/dp3/2026.07.20/21.28.45_train_ohm_dp3_ohm_processed/checkpoints/latest.ckpt}"
+NUM_ENVS="${NUM_ENVS:-4}"
 NUM_EVAL_STEPS="${NUM_EVAL_STEPS:-500}"
 DEVICE="${DEVICE:-}"
 HEADLESS="${HEADLESS:-True}"
@@ -25,8 +25,10 @@ EXP_PRESET="${EXP_PRESET:-exp:g1-29dof-wbt-w-object}"
 LOGGER_PRESET="${LOGGER_PRESET:-logger:disabled}"
 VIEWER_CAMERA_PRESET="${VIEWER_CAMERA_PRESET:-simulator.config.viewer.camera:fixed-camera-config}"
 RANDOMIZATION_MODE="${RANDOMIZATION_MODE:-none}"
-MOTION_FILE="${MOTION_FILE:-data/retargeting/converted_res/object_interaction/sub3_woodchair_002_mj_w_obj.npz}"
-OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/objects/woodchair/woodchair.urdf}"
+# MOTION_FILE="${MOTION_FILE:-data/retargeting/converted_res/object_interaction/sub3_woodchair_002_mj_w_obj.npz}"
+# OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/objects/woodchair/woodchair.urdf}"
+MOTION_FILE="${MOTION_FILE:-data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz}"
+OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/objects/largebox/largebox.urdf}"
 CONTACT_ENABLED="${CONTACT_ENABLED:-True}"
 CONTACT_FILE="${CONTACT_FILE:-}"
 ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-2.5}"
@@ -50,16 +52,11 @@ VIDEO_TRACKING_BODY="${VIDEO_TRACKING_BODY:-pelvis}"
 VIDEO_CAMERA_SMOOTHING="${VIDEO_CAMERA_SMOOTHING:-0.0}"
 
 OUTPUT_DIR="${OUTPUT_DIR:-}"
-OBJECT_POINTCLOUD_PATH="${OBJECT_POINTCLOUD_PATH:-assets/objects/woodchair/woodchair_pc.npz}"
+OBJECT_POINTCLOUD_PATH="${OBJECT_POINTCLOUD_PATH:-assets/objects/largebox/largebox_pc.npz}"
 ROBOT_POINTCLOUD_PATH="${ROBOT_POINTCLOUD_PATH:-assets/robots/g1/pointclouds/main_mesh_collision_halfspherehand_links_pc.npz}"
 ROBOT_POINTCLOUD_MODE="${ROBOT_POINTCLOUD_MODE:-}"
-DATASET_NAME="${DATASET_NAME:-V3_woodchair_002_w_hands_contact_dr}"
+DATASET_NAME="${DATASET_NAME:-sub3_largebox_003_w_hands_contact_dr}"
 export OHM_DP3_DATA="${OHM_DP3_DATA:-$PROJECT_ROOT/data/collect/processed/$DATASET_NAME/data.tar}"
-INIT_DATA="${INIT_DATA:-}"
-INIT_TRAJ_IDX="${INIT_TRAJ_IDX:-0}"
-INIT_FRAME_IDX="${INIT_FRAME_IDX:-0}"
-ALIGN_INIT_FROM_PROCESSED="${ALIGN_INIT_FROM_PROCESSED:-False}"
-REQUIRE_EXACT_INIT_STATE="${REQUIRE_EXACT_INIT_STATE:-True}"
 START_AT_TIMESTEP_ZERO_PROB="${START_AT_TIMESTEP_ZERO_PROB:-1.0}"
 METRICS_JSON="${METRICS_JSON:-}"
 NO_EMA="${NO_EMA:-False}"
@@ -80,11 +77,6 @@ fi
 for path in "$CHECKPOINT" "$OHM_DP3_DATA" "$MOTION_FILE" "$OBJECT_URDF_FILE" "$OBJECT_POINTCLOUD_PATH" "$ROBOT_POINTCLOUD_PATH"; do
   [[ -e "$path" ]] || { echo "Missing required file: $path" >&2; exit 1; }
 done
-if [[ "${ALIGN_INIT_FROM_PROCESSED,,}" == "true" || "$ALIGN_INIT_FROM_PROCESSED" == "1" ]]; then
-  if [[ -n "$INIT_DATA" ]]; then
-    [[ -e "$INIT_DATA" ]] || { echo "Missing processed init data: $INIT_DATA" >&2; exit 1; }
-  fi
-fi
 
 case "${CONTACT_ENABLED,,}" in
   true|1)
@@ -167,22 +159,8 @@ ARGS=(
 [[ -n "$ROBOT_POINTCLOUD_PATH" ]] && ARGS+=(--robot-pointcloud-path "$ROBOT_POINTCLOUD_PATH")
 [[ -n "$ROBOT_POINTCLOUD_MODE" ]] && ARGS+=(--robot-pointcloud-mode "$ROBOT_POINTCLOUD_MODE")
 [[ -n "$METRICS_JSON" ]] && ARGS+=(--metrics-json "$METRICS_JSON")
-if [[ "${ALIGN_INIT_FROM_PROCESSED,,}" == "true" || "$ALIGN_INIT_FROM_PROCESSED" == "1" ]]; then
-  [[ -n "$INIT_DATA" ]] && ARGS+=(--init-data "$INIT_DATA")
-  ARGS+=(--init-traj-idx "$INIT_TRAJ_IDX" --init-frame-idx "$INIT_FRAME_IDX")
-fi
 [[ "${VIDEO_ENABLED,,}" == "true" || "$VIDEO_ENABLED" == "1" ]] && ARGS+=(--video)
 [[ "${NO_EMA,,}" == "true" || "$NO_EMA" == "1" ]] && ARGS+=(--no-ema)
-case "${ALIGN_INIT_FROM_PROCESSED,,}" in
-  true|1) ARGS+=(--align-init-from-processed) ;;
-  false|0) ARGS+=(--no-align-init-from-processed) ;;
-  *) echo "ALIGN_INIT_FROM_PROCESSED must be true/false or 1/0" >&2; exit 2 ;;
-esac
-case "${REQUIRE_EXACT_INIT_STATE,,}" in
-  true|1) ARGS+=(--require-exact-init-state) ;;
-  false|0) ARGS+=(--no-require-exact-init-state) ;;
-  *) echo "REQUIRE_EXACT_INIT_STATE must be true/false or 1/0" >&2; exit 2 ;;
-esac
 case "${HEADLESS,,}" in
   true|1)
     HEADLESS_TYRO=True
@@ -223,7 +201,6 @@ echo "Dataset name: $DATASET_NAME"
 echo "Student distill data: $OHM_DP3_DATA"
 echo "DP3 checkpoint: $CHECKPOINT"
 echo "Initial state: motion/reference start (start_at_timestep_zero_prob=$START_AT_TIMESTEP_ZERO_PROB)"
-echo "Processed-state replay override: enabled=$ALIGN_INIT_FROM_PROCESSED required=$REQUIRE_EXACT_INIT_STATE data=${INIT_DATA:-<infer-from-checkpoint>} trajectory=$INIT_TRAJ_IDX frame=$INIT_FRAME_IDX"
 echo "Motion file: $MOTION_FILE"
 echo "Object URDF: $OBJECT_URDF_FILE"
 echo "Object point cloud: $OBJECT_POINTCLOUD_PATH"

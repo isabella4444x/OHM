@@ -258,6 +258,120 @@ def _contact_mask(
     return np.any(contact > 0, axis=tuple(range(1, contact.ndim))).astype(np.uint8)
 
 
+def _absolute_action_contract(
+    metadata: dict[str, object],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Resolve expert default pose, action scales, and soft joint limits.
+
+    New raw rollouts serialize these values directly.  Older G1 rollouts can be
+    migrated without recollection by rebuilding the same values from the G1
+    robot configuration after verifying the exact DOF order.
+    """
+    saved_default = metadata.get("expert_default_dof_pos")
+    saved_scales = metadata.get("expert_absolute_action_scales")
+    from ohm.rl.config_values.robot import g1_29dof_w_object
+
+    dof_names = [str(name) for name in metadata.get("dof_names", [])]
+    expected_names = [str(name) for name in g1_29dof_w_object.dof_names]
+    saved_lower = metadata.get("expert_dof_pos_lower_limits")
+    saved_upper = metadata.get("expert_dof_pos_upper_limits")
+    needs_g1_fallback = (
+        saved_default is None
+        or saved_scales is None
+        or saved_lower is None
+        or saved_upper is None
+    )
+    if needs_g1_fallback and dof_names != expected_names:
+        raise ValueError(
+            "Cannot derive normalized current-joint delta actions from this raw rollout: "
+            "its DOF order does not exactly match g1_29dof_w_object and it lacks a complete "
+            "serialized absolute-action/joint-limit contract."
+        )
+
+    if saved_default is not None and saved_scales is not None:
+        default_q = np.asarray(saved_default, dtype=np.float32)
+        action_scales = np.asarray(saved_scales, dtype=np.float32)
+    else:
+        control = g1_29dof_w_object.control
+        default_q = np.asarray(
+            [g1_29dof_w_object.init_state.default_joint_angles[name] for name in dof_names],
+            dtype=np.float32,
+        )
+        if control.action_scales_by_effort_limit_over_p_gain:
+            scales: list[float] = []
+            for name, effort_limit in zip(
+                dof_names, g1_29dof_w_object.dof_effort_limit_list, strict=True
+            ):
+                matching_stiffness = [
+                    float(stiffness)
+                    for pattern, stiffness in control.stiffness.items()
+                    if pattern in name
+                ]
+                if len(matching_stiffness) != 1 or matching_stiffness[0] == 0.0:
+                    raise ValueError(f"Cannot uniquely resolve PD stiffness for joint {name!r}")
+                scales.append(float(control.action_scale) * float(effort_limit) / matching_stiffness[0])
+            action_scales = np.asarray(scales, dtype=np.float32)
+        else:
+            action_scales = np.full(
+                (len(dof_names),), float(control.action_scale), dtype=np.float32
+            )
+
+    hard_lower = np.asarray(
+        saved_lower if saved_lower is not None else g1_29dof_w_object.dof_pos_lower_limit_list,
+        dtype=np.float32,
+    )
+    hard_upper = np.asarray(
+        saved_upper if saved_upper is not None else g1_29dof_w_object.dof_pos_upper_limit_list,
+        dtype=np.float32,
+    )
+    soft_factor = float(
+        metadata.get("expert_soft_dof_pos_limit", g1_29dof_w_object.soft_dof_pos_limit)
+    )
+    midpoint = 0.5 * (hard_lower + hard_upper)
+    half_range = 0.5 * (hard_upper - hard_lower) * soft_factor
+    return default_q, action_scales, midpoint - half_range, midpoint + half_range
+
+
+def _derive_joint_position_delta_action(
+    channels: dict[str, np.ndarray],
+    metadata: dict[str, object],
+    action_field: str,
+) -> np.ndarray:
+    """Reconstruct normalized, soft-limit-safe delta actions."""
+    if action_field not in channels:
+        raise KeyError(
+            f"Cannot derive delta action because absolute field {action_field!r} is missing"
+        )
+    if "robot_joint_pos" not in channels:
+        raise KeyError("Cannot derive delta action because robot_joint_pos is missing")
+
+    absolute_action = np.asarray(channels[action_field], dtype=np.float32)
+    current_q = np.asarray(channels["robot_joint_pos"], dtype=np.float32)
+    if absolute_action.shape != current_q.shape:
+        raise ValueError(
+            "Absolute expert actions and robot_joint_pos must have identical shapes, got "
+            f"{absolute_action.shape} and {current_q.shape}"
+        )
+    default_q, action_scales, lower_limits, upper_limits = _absolute_action_contract(metadata)
+    if (
+        default_q.shape != (absolute_action.shape[1],)
+        or action_scales.shape != default_q.shape
+        or lower_limits.shape != default_q.shape
+        or upper_limits.shape != default_q.shape
+    ):
+        raise ValueError(
+            "Absolute action contract does not match rollout action dimension: "
+            f"default={default_q.shape}, scales={action_scales.shape}, "
+            f"lower={lower_limits.shape}, upper={upper_limits.shape}, "
+            f"action={absolute_action.shape}"
+        )
+    if np.any(action_scales == 0):
+        raise ValueError("Cannot normalize delta action because an action scale is zero")
+    expert_q_target = default_q[None, :] + action_scales[None, :] * absolute_action
+    bounded_target = np.clip(expert_q_target, lower_limits[None, :], upper_limits[None, :])
+    return ((bounded_target - current_q) / action_scales[None, :]).astype(np.float32)
+
+
 def process_episode(
     raw: RawRolloutEpisode,
     action_field: str = "action",
@@ -389,6 +503,40 @@ def process_episode(
         channels, raw.metadata, camera_pose
     )
     selected_action_field = "target_delta_action" if use_delta_action else action_field
+    delta_action_source = "unavailable"
+    delta_action_scales: np.ndarray | None = None
+    delta_target_lower_limits: np.ndarray | None = None
+    delta_target_upper_limits: np.ndarray | None = None
+    if use_delta_action:
+        (
+            _,
+            delta_action_scales,
+            delta_target_lower_limits,
+            delta_target_upper_limits,
+        ) = _absolute_action_contract(raw.metadata)
+        if selected_action_field in channels:
+            delta_reference = raw.metadata.get("delta_action_reference")
+            delta_units = raw.metadata.get("action_units")
+            delta_scaling = raw.metadata.get("delta_action_scaling")
+            delta_target_limit = raw.metadata.get("delta_target_joint_limit")
+            if (
+                delta_reference != "current_robot_joint_position"
+                or delta_units != "normalized_delta_action"
+                or delta_scaling != "expert_absolute_action_scales"
+                or delta_target_limit != "soft"
+            ):
+                raise ValueError(
+                    "This raw rollout contains target_delta_action with an obsolete delta "
+                    "contract. Re-collect it or remove that channel so the processor can "
+                    "derive a normalized, action-scaled, soft-limit-safe delta from absolute "
+                    "expert actions."
+                )
+            delta_action_source = "collected_normalized_bounded_expert_target_delta"
+        else:
+            channels[selected_action_field] = _derive_joint_position_delta_action(
+                channels, raw.metadata, action_field
+            )
+            delta_action_source = "derived_normalized_bounded_expert_target_delta"
     if selected_action_field not in channels:
         raise KeyError(
             f"Missing action field {selected_action_field!r}. Available fields: {sorted(channels)}"
@@ -496,14 +644,30 @@ def process_episode(
         "camera_pose_quaternion_convention": "xyzw",
         "action_field": selected_action_field,
         "action_type": (
-            "target_delta_action"
+            "joint_position_delta_action"
             if selected_action_field == "target_delta_action"
             else "absolute_action"
+        ),
+        "action_units": "normalized_delta_action" if use_delta_action else "normalized_absolute_target",
+        "delta_action_reference": "current_robot_joint_position" if use_delta_action else None,
+        "delta_action_scaling": "expert_absolute_action_scales" if use_delta_action else None,
+        "delta_action_scales": (
+            delta_action_scales.tolist() if delta_action_scales is not None else None
+        ),
+        "delta_target_joint_limit": "soft" if use_delta_action else None,
+        "delta_target_lower_limits": (
+            delta_target_lower_limits.tolist() if delta_target_lower_limits is not None else None
+        ),
+        "delta_target_upper_limits": (
+            delta_target_upper_limits.tolist() if delta_target_upper_limits is not None else None
+        ),
+        "delta_action_controller": (
+            "JointPositionDeltaActionTerm" if use_delta_action else None
         ),
         "requested_action_field": action_field,
         "use_delta_action": use_delta_action,
         "target_delta_action_source": (
-            "next_processed_action_minus_current_processed_control_target"
+            delta_action_source
             if selected_action_field == "target_delta_action"
             else "unavailable"
         ),
@@ -689,6 +853,17 @@ def main() -> None:
                 "skipped_short_raw_steps": skipped_raw_steps,
                 "skipped_short_processed_steps": skipped_processed_steps,
                 "use_delta_action": args.use_delta_action,
+                "action_type": (
+                    "joint_position_delta_action" if args.use_delta_action else "absolute_action"
+                ),
+                "action_units": "normalized_delta_action" if args.use_delta_action else "normalized_absolute_target",
+                "delta_action_reference": (
+                    "current_robot_joint_position" if args.use_delta_action else None
+                ),
+                "delta_action_scaling": (
+                    "expert_absolute_action_scales" if args.use_delta_action else None
+                ),
+                "delta_target_joint_limit": "soft" if args.use_delta_action else None,
                 "use_actual_object_condition": args.use_actual_object_condition,
                 "use_synthetic_robot_pointcloud": args.use_synthetic_robot_pointcloud,
                 "robot_pointcloud_mode": args.robot_pointcloud_mode,
