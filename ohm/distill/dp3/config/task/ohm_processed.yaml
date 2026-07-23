@@ -40,3 +40,4 @@ dataset:
   max_episodes: null
   action_clip: [-10.0, 10.0]
   use_synthetic_robot_pointcloud: ${task.use_synthetic_robot_pointcloud}
+  expected_use_delta_action: ${use_delta_action}

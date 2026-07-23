@@ -39,11 +39,19 @@ class Sample:
     metadata: dict[str, Any]
 
 
-def _load_processed_tar(path: Path) -> list[Sample]:
+def _load_processed_tar(path: Path) -> tuple[list[Sample], dict[str, Any]]:
     groups: dict[str, dict[str, tarfile.TarInfo]] = {}
+    dataset_metadata: dict[str, Any] = {}
     with tarfile.open(path, "r:*") as archive:
         for member in archive.getmembers():
-            if not member.isfile() or "." not in member.name:
+            if not member.isfile():
+                continue
+            if member.name == "_dataset_metadata.json":
+                source = archive.extractfile(member)
+                if source is not None:
+                    dataset_metadata = json.load(source)
+                continue
+            if "." not in member.name:
                 continue
             key, suffix = member.name.split(".", 1)
             if key.startswith("trajectory_"):
@@ -64,7 +72,49 @@ def _load_processed_tar(path: Path) -> list[Sample]:
             samples.append(Sample(key, arrays, metadata))
     if not samples:
         raise ValueError(f"No processed trajectories found in {path}")
-    return samples
+    return samples, dataset_metadata
+
+
+def _validate_action_contract(
+    samples: list[Sample], dataset_metadata: dict[str, Any], expected_delta: bool | None
+) -> tuple[bool, str]:
+    metadata = {**dataset_metadata, **samples[0].metadata}
+    actual_delta = bool(metadata.get("use_delta_action", False))
+    action_type = str(
+        metadata.get(
+            "action_type",
+            "joint_position_delta_action" if actual_delta else "absolute_action",
+        )
+    )
+    expected_type = "joint_position_delta_action" if actual_delta else "absolute_action"
+    if action_type != expected_type:
+        raise ValueError(
+            f"Processed action metadata is inconsistent: use_delta_action={actual_delta}, "
+            f"action_type={action_type!r}."
+        )
+    if expected_delta is not None and actual_delta != expected_delta:
+        raise ValueError(
+            f"Action-mode mismatch: CLI use_delta_action={expected_delta}, but the processed "
+            f"dataset declares use_delta_action={actual_delta}."
+        )
+    if actual_delta:
+        units = metadata.get("action_units")
+        reference = metadata.get("delta_action_reference")
+        scaling = metadata.get("delta_action_scaling")
+        target_limit = metadata.get("delta_target_joint_limit")
+        if (
+            units != "normalized_delta_action"
+            or reference != "current_robot_joint_position"
+            or scaling != "expert_absolute_action_scales"
+            or target_limit != "soft"
+        ):
+            raise ValueError(
+                "Delta data must be normalized by expert action scales and reconstruct a "
+                "soft-limit-clamped target; got "
+                f"units={units!r}, reference={reference!r}, scaling={scaling!r}, "
+                f"target_limit={target_limit!r}."
+            )
+    return actual_delta, action_type
 
 
 def _quat_xyzw_to_matrix(quat: np.ndarray) -> np.ndarray:
@@ -129,12 +179,20 @@ def _segments(paths: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
 
 
 class DistillVisualizer:
-    def __init__(self, samples: list[Sample], initial: int, fps: int, world: bool) -> None:
+    def __init__(
+        self,
+        samples: list[Sample],
+        initial: int,
+        fps: int,
+        world: bool,
+        action_type: str,
+    ) -> None:
         self.samples = samples
         self.sample_index = int(np.clip(initial, 0, len(samples) - 1))
         self.frame_index = 0
         self.paused = False
         self.world = world
+        self.action_type = action_type
         self.data: dict[str, Any] = {}
         self.server = viser.ViserServer()
         self.server.scene.add_grid("/world/grid", width=6.0, height=6.0)
@@ -208,6 +266,9 @@ class DistillVisualizer:
         object_pc = arrays.get("condition_object_pointcloud", empty).astype(np.float32)
         terrain_pc = arrays.get("condition_terrain_pointcloud", empty).astype(np.float32)
         camera = arrays.get("camera_pose")
+        actions = arrays.get("actions")
+        if actions is None or len(actions) != length:
+            raise KeyError(f"{sample.key} must contain one actions row per frame")
         actual = _pose_blocks(arrays["proprio"], metadata.get("proprio_layout", {}))
         target = _pose_blocks(arrays["motion_condition"], metadata.get("motion_condition_layout", {}))
         if self.world:
@@ -234,7 +295,8 @@ class DistillVisualizer:
         self.info.value = (
             f"{sample.key} | {length} frames | obs={observation.shape[1]} "
             f"robot={robot.shape[1]} object={object_pc.shape[1]} terrain={terrain_pc.shape[1]} "
-            f"| frame={'world' if self.world else 'camera'}"
+            f"| frame={'world' if self.world else 'camera'} | action={self.action_type} "
+            f"rms={float(np.sqrt(np.mean(np.square(actions)))):.4f}"
         )
         self._update_visibility("all")
         self._update_frame()
@@ -310,10 +372,22 @@ def main() -> None:
     parser.add_argument("--sample-idx", type=int, default=0)
     parser.add_argument("--fps", type=int, default=30)
     parser.add_argument("--world", action="store_true", help="Display camera-frame data in world coordinates")
+    parser.add_argument(
+        "--use-delta-action",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Validate that the processed dataset uses delta or absolute actions.",
+    )
     args = parser.parse_args()
     path = Path(args.input).expanduser()
     tar_path = path / "data.tar" if path.is_dir() else path
-    DistillVisualizer(_load_processed_tar(tar_path), args.sample_idx, args.fps, args.world).run()
+    samples, dataset_metadata = _load_processed_tar(tar_path)
+    _, action_type = _validate_action_contract(samples, dataset_metadata, args.use_delta_action)
+    print(
+        f"Loaded {len(samples)} trajectories from {tar_path}; "
+        f"action_type={action_type}."
+    )
+    DistillVisualizer(samples, args.sample_idx, args.fps, args.world, action_type).run()
 
 
 if __name__ == "__main__":

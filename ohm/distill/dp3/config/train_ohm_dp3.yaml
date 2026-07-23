@@ -12,6 +12,7 @@ n_obs_steps: 2
 n_action_steps: 1
 future_cond_offsets: [10, 20]
 message: "" # optional suffix to distinguish runs in wandb
+use_delta_action: false  # persisted in checkpoints; must match processed dataset/controller
 
 policy:
   _target_: ohm.distill.dp3.policy.dp3.DP3

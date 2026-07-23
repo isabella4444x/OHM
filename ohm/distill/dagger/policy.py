@@ -1,0 +1,111 @@
+"""Student/expert loading and checkpoint helpers for OHM DAgger."""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import Any, Sequence
+
+import dill
+import hydra
+from hydra import compose, initialize_config_module
+from omegaconf import DictConfig, OmegaConf
+import torch
+
+from ohm.distill.dp3.dataset.base_dataset import BaseDataset
+
+
+OmegaConf.register_new_resolver("eval", eval, replace=True)
+
+
+def compose_student_config(
+    config_name: str = "train_ohm_dp3",
+    overrides: Sequence[str] = (),
+) -> DictConfig:
+    """Compose the regular OHM DP3 config without launching its training workspace."""
+    with initialize_config_module(config_module="ohm.distill.dp3.config", version_base=None):
+        return compose(config_name=config_name, overrides=list(overrides))
+
+
+def load_student(
+    *,
+    checkpoint: str | Path | None,
+    device: str | torch.device,
+    config_name: str = "train_ohm_dp3",
+    config_overrides: Sequence[str] = (),
+) -> tuple[torch.nn.Module, DictConfig, dict[str, Any] | None]:
+    """Load a BC student or initialize a new DP3 model plus dataset normalizer."""
+    payload: dict[str, Any] | None = None
+    if checkpoint is not None:
+        checkpoint_path = Path(checkpoint).expanduser().resolve()
+        payload = torch.load(
+            checkpoint_path.open("rb"), pickle_module=dill, map_location="cpu"
+        )
+        cfg = payload.get("cfg", payload.get("config"))
+        if cfg is None:
+            raise KeyError(f"Student checkpoint has no cfg/config: {checkpoint_path}")
+        if isinstance(cfg, dict):
+            cfg = OmegaConf.create(cfg)
+    else:
+        cfg = compose_student_config(config_name, config_overrides)
+
+    OmegaConf.set_struct(cfg, False)
+    model = hydra.utils.instantiate(cfg.policy)
+    if payload is not None:
+        state_dicts = payload.get("state_dicts", {})
+        # Start DAgger from the deployable EMA policy when available, matching
+        # the existing eval_distill.py behavior.
+        state_key = "ema_model" if "ema_model" in state_dicts else "model"
+        if state_key not in state_dicts:
+            raise KeyError(f"Student checkpoint has no model state: {checkpoint}")
+        model.load_state_dict(state_dicts[state_key])
+    else:
+        dataset = hydra.utils.instantiate(cfg.task.dataset)
+        if not isinstance(dataset, BaseDataset):
+            raise TypeError(f"Expected BaseDataset, got {type(dataset)}")
+        model.set_normalizer(dataset.get_normalizer())
+        del dataset
+
+    model.to(device)
+    return model, cfg, payload
+
+
+def make_optimizer(model: torch.nn.Module, cfg: DictConfig, lr: float | None):
+    optimizer_cfg = copy.deepcopy(cfg.optimizer)
+    if lr is not None:
+        optimizer_cfg.lr = float(lr)
+    return hydra.utils.instantiate(optimizer_cfg, params=model.parameters())
+
+
+def save_student_checkpoint(
+    path: str | Path,
+    *,
+    model: torch.nn.Module,
+    ema_model: torch.nn.Module | None,
+    optimizer: torch.optim.Optimizer,
+    student_cfg: DictConfig,
+    dagger_cfg: dict[str, object],
+    epoch: int,
+    global_step: int,
+    replay_summary: dict[str, int],
+) -> Path:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    state_dicts = {
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+    }
+    if ema_model is not None:
+        state_dicts["ema_model"] = ema_model.state_dict()
+    payload = {
+        "cfg": student_cfg,
+        "dagger_cfg": dagger_cfg,
+        "state_dicts": state_dicts,
+        "epoch": int(epoch),
+        "global_step": int(global_step),
+        "replay_summary": replay_summary,
+    }
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, temporary.open("wb"), pickle_module=dill)
+    temporary.replace(path)
+    return path

@@ -13,4 +13,16 @@ g1_29dof_joint_pos = ActionManagerCfg(
     }
 )
 
-__all__ = ["g1_29dof_joint_pos"]
+g1_29dof_joint_pos_delta = ActionManagerCfg(
+    terms={
+        "joint_control": ActionTermCfg(
+            func="ohm.rl.managers.action.terms.joint_control:JointPositionDeltaActionTerm",
+            params={},
+            # Delta actions are normalized by the robot's per-DOF action scales.
+            scale=1.0,
+            clip=None,
+        ),
+    }
+)
+
+__all__ = ["g1_29dof_joint_pos", "g1_29dof_joint_pos_delta"]

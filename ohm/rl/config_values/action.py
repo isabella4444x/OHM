@@ -1,6 +1,9 @@
 """Default action manager configurations."""
 
-from ohm.rl.config_values.loco.g1.action import g1_29dof_joint_pos
+from ohm.rl.config_values.loco.g1.action import (
+    g1_29dof_joint_pos,
+    g1_29dof_joint_pos_delta,
+)
 from ohm.rl.config_values.loco.t1.action import t1_29dof_joint_pos
 
 none = None
@@ -9,4 +12,5 @@ DEFAULTS = {
     "none": none,
     "t1_29dof_joint_pos": t1_29dof_joint_pos,
     "g1_29dof_joint_pos": g1_29dof_joint_pos,
+    "g1_29dof_joint_pos_delta": g1_29dof_joint_pos_delta,
 }

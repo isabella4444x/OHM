@@ -335,3 +335,104 @@ class JointPositionActionTerm(ActionTermBase):
                     self.action_scales[i] = control_cfg.action_scale * effort / stiffness
         else:
             self.action_scales[:] = control_cfg.action_scale
+
+
+class JointPositionDeltaActionTerm(JointPositionActionTerm):
+    """PD position control whose action is a normalized joint-position increment.
+
+    Unlike :class:`JointPositionActionTerm`, which interprets an action as a
+    normalized offset from ``default_dof_pos``, this term applies the same
+    per-joint ``action_scales`` relative to the current position.  The absolute
+    PD target is captured once per environment step as::
+
+        q_target = clamp(
+            q_at_process_actions + action_scales * delta_action,
+            soft_joint_lower_limit,
+            soft_joint_upper_limit,
+        )
+
+    Keeping the target fixed across physics substeps is important: recomputing
+    it from the latest joint position at every substep would turn the position
+    term into a continuously moving target and remove the intended restoring
+    force.  Clamping the reconstructed absolute target is also essential:
+    repeatedly applying a relative action must never command a pose outside the
+    robot's soft joint limits.  A zero action therefore holds the joint position
+    observed when the environment action was processed (or brings an already
+    out-of-soft-limit joint back to the nearest valid target).
+
+    The original absolute-action controller is intentionally left unchanged;
+    users opt into this implementation through a separate action preset.
+    """
+
+    def __init__(self, cfg: ActionTermCfg, env: Any):
+        super().__init__(cfg, env)
+        if env.robot_config.control.control_type != "P":
+            raise ValueError(
+                "JointPositionDeltaActionTerm requires position ('P') control, "
+                f"got {env.robot_config.control.control_type!r}."
+            )
+        self._joint_position_targets = env.simulator.dof_pos.clone()
+        self._unclipped_joint_position_targets = self._joint_position_targets.clone()
+        limits = getattr(env, "dof_pos_limits", getattr(env.simulator, "dof_pos_limits", None))
+        if not isinstance(limits, torch.Tensor) or limits.shape != (self._action_dim, 2):
+            raise ValueError(
+                "JointPositionDeltaActionTerm requires soft joint limits shaped "
+                f"({self._action_dim}, 2), got {getattr(limits, 'shape', None)}."
+            )
+        self._joint_position_lower_limits = limits[:, 0]
+        self._joint_position_upper_limits = limits[:, 1]
+
+    @property
+    def joint_position_targets(self) -> torch.Tensor:
+        """Absolute joint targets frozen for the current environment step."""
+        return self._joint_position_targets
+
+    def process_actions(self, actions: torch.Tensor) -> None:
+        """Scale normalized deltas, then clamp the reconstructed absolute target."""
+        # Reuse the established raw-action clip and delay contract.  Scaling is
+        # intentionally applied after delay, exactly as in the absolute PD term.
+        super().process_actions(actions)
+        self._unclipped_joint_position_targets[:] = (
+            self.env.simulator.dof_pos + self._actions_after_delay * self.action_scales
+        )
+        self._joint_position_targets[:] = torch.maximum(
+            torch.minimum(
+                self._unclipped_joint_position_targets,
+                self._joint_position_upper_limits,
+            ),
+            self._joint_position_lower_limits,
+        )
+        self.env.log_dict["delta_target_clip_frac"] = (
+            self._joint_position_targets != self._unclipped_joint_position_targets
+        ).sum() / self._joint_position_targets.numel()
+
+    def _compute_torques(self, actions: torch.Tensor) -> torch.Tensor:
+        """Compute PD torques from the frozen absolute target."""
+        del actions
+        torques = (
+            self._kp_scale
+            * self.p_gains
+            * (self._joint_position_targets - self.env.simulator.dof_pos)
+            - self._kd_scale * self.d_gains * self.env.simulator.dof_vel
+        )
+
+        if self._randomize_torque_rfi:
+            torques = (
+                torques
+                + (torch.rand_like(torques) * 2.0 - 1.0)
+                * self._rfi_lim
+                * self._rfi_lim_scale
+                * self.env.torque_limits
+            )
+        if self.env.robot_config.control.clip_torques:
+            torques = torch.clip(torques, -self.env.torque_limits, self.env.torque_limits)
+        return torques
+
+    def reset(self, env_ids: torch.Tensor | None = None) -> None:
+        super().reset(env_ids)
+        if env_ids is None:
+            self._joint_position_targets[:] = self.env.simulator.dof_pos
+            self._unclipped_joint_position_targets[:] = self.env.simulator.dof_pos
+        else:
+            self._joint_position_targets[env_ids] = self.env.simulator.dof_pos[env_ids]
+            self._unclipped_joint_position_targets[env_ids] = self.env.simulator.dof_pos[env_ids]

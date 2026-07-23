@@ -21,18 +21,36 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
 
-DATASET_NAME="${DATASET_NAME:-V3_woodchair_002_w_hands_contact_dr}"
+USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
+ACTION_PRESET_ARGS=()
+case "${USE_DELTA_ACTION,,}" in
+  true|1|yes|y)
+    USE_DELTA_ACTION=True
+    DEFAULT_DATASET_NAME=V2_sub3_largebox_003_w_hands_contact_dr_delta
+    DELTA_ACTION_CLI=--use-delta-action
+    ACTION_PRESET_ARGS+=(action:g1-29dof-joint-pos-delta)
+    ;;
+  false|0|no|n)
+    USE_DELTA_ACTION=False
+    DEFAULT_DATASET_NAME=V2_sub3_largebox_003_w_hands_contact_dr
+    DELTA_ACTION_CLI=--no-use-delta-action
+    ;;
+  *) echo "USE_DELTA_ACTION must be true/false or 1/0" >&2; exit 2 ;;
+esac
+DATASET_NAME="${DATASET_NAME:-$DEFAULT_DATASET_NAME}"
 DATA="${DATA:-data/collect/processed/$DATASET_NAME/data.tar}"
 TRAJ_IDX="${TRAJ_IDX:-30}"
-NUM_STEPS="${NUM_STEPS:-500}"
+NUM_STEPS="${NUM_STEPS:-}"
 DEVICE="${DEVICE:-}"
 METRICS_JSON="${METRICS_JSON:-}"
 USE_PC="${USE_PC:-True}"
-REPLAY_MODE="${REPLAY_MODE:-state}"
+REPLAY_MODE="${REPLAY_MODE:-action}"
+DELTA_REPLAY_MODE="${DELTA_REPLAY_MODE:-recorded-target}"
+DISABLE_TERMINATION="${DISABLE_TERMINATION:-True}"
 LOG_INTERVAL="${LOG_INTERVAL:-10}"
 VIDEO_ENABLED="${VIDEO_ENABLED:-True}"
 VIDEO_DIR="${VIDEO_DIR:-data/collect/processed/replay_videos}"
-VIDEO_LENGTH="${VIDEO_LENGTH:-200}"
+VIDEO_LENGTH="${VIDEO_LENGTH:-}"
 VIDEO_WIDTH="${VIDEO_WIDTH:-1280}"
 VIDEO_HEIGHT="${VIDEO_HEIGHT:-720}"
 VIDEO_CAMERA_MODE="${VIDEO_CAMERA_MODE:-fixed}"
@@ -48,9 +66,9 @@ LOGGER_PRESET="${LOGGER_PRESET:-logger:disabled}"
 VIEWER_CAMERA_PRESET="${VIEWER_CAMERA_PRESET:-simulator.config.viewer.camera:fixed-camera-config}"
 RANDOMIZATION_MODE="${RANDOMIZATION_MODE:-none}"
 CONTACT_ENABLED="${CONTACT_ENABLED:-True}"
-MOTION_FILE="${MOTION_FILE:-data/retargeting/converted_res/object_interaction/sub3_woodchair_002_mj_w_obj.npz}"
+MOTION_FILE="${MOTION_FILE:-data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz}"
 CONTACT_FILE="${CONTACT_FILE:-}"
-OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/objects/woodchair/woodchair.urdf}"
+OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/objects/largebox/largebox.urdf}"
 NUM_ENVS="${NUM_ENVS:-1}"
 HEADLESS="${HEADLESS:-True}"
 ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-2.5}"
@@ -101,7 +119,26 @@ fi
 
 REPLAY_FLAGS=()
 while IFS= read -r -d '' item; do REPLAY_FLAGS+=("$item"); done < <(bool_flag "$USE_PC" "--use-pc" "--no-use-pc")
-REPLAY_FLAGS+=(--replay-mode "$REPLAY_MODE")
+while IFS= read -r -d '' item; do REPLAY_FLAGS+=("$item"); done < <(
+  bool_flag "$DISABLE_TERMINATION" "--disable-termination" "--no-disable-termination"
+)
+if [[ -n "$NUM_STEPS" ]]; then
+  [[ "$NUM_STEPS" =~ ^[1-9][0-9]*$ ]] || { echo "NUM_STEPS must be a positive integer" >&2; exit 2; }
+  REPLAY_FLAGS+=(--num-steps "$NUM_STEPS")
+fi
+if [[ -n "$VIDEO_LENGTH" ]]; then
+  [[ "$VIDEO_LENGTH" =~ ^[1-9][0-9]*$ ]] || { echo "VIDEO_LENGTH must be a positive integer" >&2; exit 2; }
+  REPLAY_FLAGS+=(--video-length "$VIDEO_LENGTH")
+fi
+case "$DELTA_REPLAY_MODE" in
+  recorded-target|recorded-delta) ;;
+  *) echo "DELTA_REPLAY_MODE must be recorded-target or recorded-delta" >&2; exit 2 ;;
+esac
+REPLAY_FLAGS+=(
+  --replay-mode "$REPLAY_MODE"
+  --delta-replay-mode "$DELTA_REPLAY_MODE"
+  "$DELTA_ACTION_CLI"
+)
 if [[ "${RANDOMIZATION_MODE,,}" == "none" ]]; then
   REPLAY_FLAGS+=(--disable-randomization)
 else
@@ -183,6 +220,7 @@ ENV_ARGS=(
   "$LOGGER_PRESET"
   "$VIEWER_CAMERA_PRESET"
   "$RANDOMIZATION_PRESET"
+  "${ACTION_PRESET_ARGS[@]}"
   --robot.object.object_urdf_path "$OBJECT_URDF_FILE"
   --command.setup-terms.motion-command.params.motion-config.motion-file "$MOTION_FILE"
   --training.num-envs "$NUM_ENVS"
@@ -204,21 +242,24 @@ ENV_ARGS=(
 echo "Replaying OHM processed distill data..."
 echo "Dataset name: $DATASET_NAME"
 echo "Data: $DATA"
-echo "Trajectory: $TRAJ_IDX; steps: $NUM_STEPS; envs: $NUM_ENVS; headless: $HEADLESS"
+echo "Action mode: $([[ "$USE_DELTA_ACTION" == True ]] && echo joint_position_delta_action || echo absolute_action)"
+echo "Trajectory: $TRAJ_IDX; steps: ${NUM_STEPS:-all recorded frames}; envs: $NUM_ENVS; headless: $HEADLESS"
 echo "Motion file: $MOTION_FILE"
 echo "Object URDF: $OBJECT_URDF_FILE"
 echo "Contact enabled: $CONTACT_ENABLED${CONTACT_FILE:+; contact file: $CONTACT_FILE}"
 echo "Randomization mode: $RANDOMIZATION_MODE"
 echo "Use PC env: $USE_PC; replay mode: $REPLAY_MODE"
+echo "Termination disabled: $DISABLE_TERMINATION"
+if [[ "$USE_DELTA_ACTION" == True ]]; then
+  echo "Delta replay mode: $DELTA_REPLAY_MODE"
+fi
 echo "Viewer camera: pos=$VIEWER_CAMERA_POS target=$VIEWER_CAMERA_TARGET tracking=$VIEWER_ENABLE_TRACKING"
-echo "Video: $VIDEO_ENABLED; dir=$VIDEO_DIR; camera=$VIDEO_CAMERA_MODE pos=$VIDEO_CAMERA_POS target=$VIDEO_CAMERA_TARGET offset=$VIDEO_CAMERA_OFFSET target_offset=$VIDEO_CAMERA_TARGET_OFFSET"
+echo "Video: $VIDEO_ENABLED; length=${VIDEO_LENGTH:-auto}; dir=$VIDEO_DIR; camera=$VIDEO_CAMERA_MODE pos=$VIDEO_CAMERA_POS target=$VIDEO_CAMERA_TARGET offset=$VIDEO_CAMERA_OFFSET target_offset=$VIDEO_CAMERA_TARGET_OFFSET"
 
 python scripts/distill/replay_distill_data.py \
   --data "$DATA" \
   --traj-idx "$TRAJ_IDX" \
-  --num-steps "$NUM_STEPS" \
   --log-interval "$LOG_INTERVAL" \
-  --video-length "$VIDEO_LENGTH" \
   --video-width "$VIDEO_WIDTH" \
   --video-height "$VIDEO_HEIGHT" \
   --video-camera-mode "$VIDEO_CAMERA_MODE" \

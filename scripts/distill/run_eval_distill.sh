@@ -14,7 +14,7 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
 
-CHECKPOINT="${CHECKPOINT:-/root/OHM/logs/dp3/2026.07.20/21.28.45_train_ohm_dp3_ohm_processed/checkpoints/latest.ckpt}"
+CHECKPOINT="${CHECKPOINT:-logs/dp3/2026.07.21/14.41.11_train_ohm_dp3_ohm_processed/checkpoints/epoch=0176-val_loss=0.005.ckpt}"
 NUM_ENVS="${NUM_ENVS:-4}"
 NUM_EVAL_STEPS="${NUM_EVAL_STEPS:-500}"
 DEVICE="${DEVICE:-}"
@@ -55,10 +55,18 @@ OUTPUT_DIR="${OUTPUT_DIR:-}"
 OBJECT_POINTCLOUD_PATH="${OBJECT_POINTCLOUD_PATH:-assets/objects/largebox/largebox_pc.npz}"
 ROBOT_POINTCLOUD_PATH="${ROBOT_POINTCLOUD_PATH:-assets/robots/g1/pointclouds/main_mesh_collision_halfspherehand_links_pc.npz}"
 ROBOT_POINTCLOUD_MODE="${ROBOT_POINTCLOUD_MODE:-}"
-DATASET_NAME="${DATASET_NAME:-sub3_largebox_003_w_hands_contact_dr}"
+USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
+case "${USE_DELTA_ACTION,,}" in
+  true|1|yes|y) DEFAULT_DATASET_NAME=V2_sub3_largebox_003_w_hands_contact_dr_delta ;;
+  false|0|no|n) DEFAULT_DATASET_NAME=V2_sub3_largebox_003_w_hands_contact_dr ;;
+  *) echo "USE_DELTA_ACTION must be true/false or 1/0" >&2; exit 2 ;;
+esac
+DATASET_NAME="${DATASET_NAME:-$DEFAULT_DATASET_NAME}"
 export OHM_DP3_DATA="${OHM_DP3_DATA:-$PROJECT_ROOT/data/collect/processed/$DATASET_NAME/data.tar}"
 START_AT_TIMESTEP_ZERO_PROB="${START_AT_TIMESTEP_ZERO_PROB:-1.0}"
 METRICS_JSON="${METRICS_JSON:-}"
+DISTRIBUTION_DUMP_NPZ="${DISTRIBUTION_DUMP_NPZ:-}"
+DISTRIBUTION_DUMP_MAX_SAMPLES="${DISTRIBUTION_DUMP_MAX_SAMPLES:-512}"
 NO_EMA="${NO_EMA:-False}"
 
 OBJECT_SCALE_RANGE="${OBJECT_SCALE_RANGE:-(0.9,1.1)}"
@@ -135,11 +143,26 @@ RANDOMIZATION_ARGS+=(
   --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.robot-rotation-noise-limit "$ROBOT_ROTATION_NOISE_LIMIT"
 )
 
+ACTION_PRESET_ARGS=()
+case "${USE_DELTA_ACTION,,}" in
+  true|1|yes|y)
+    USE_DELTA_ACTION=True
+    DELTA_ACTION_CLI=--use-delta-action
+    ACTION_PRESET_ARGS+=(action:g1-29dof-joint-pos-delta)
+    ;;
+  false|0|no|n)
+    USE_DELTA_ACTION=False
+    DELTA_ACTION_CLI=--no-use-delta-action
+    ;;
+  *) echo "USE_DELTA_ACTION must be true/false or 1/0" >&2; exit 2 ;;
+esac
+
 ARGS=(
   --checkpoint "$CHECKPOINT"
   --randomization-mode "$RANDOMIZATION_MODE"
   --num-envs "$NUM_ENVS"
   --num-eval-steps "$NUM_EVAL_STEPS"
+  --no_terminate
   --seed "$SEED"
   --video-length "$VIDEO_LENGTH"
   --video-interval "$VIDEO_INTERVAL"
@@ -152,6 +175,7 @@ ARGS=(
   --video-camera-target "$VIDEO_CAMERA_TARGET"
   --video-tracking-body "$VIDEO_TRACKING_BODY"
   --video-camera-smoothing "$VIDEO_CAMERA_SMOOTHING"
+  "$DELTA_ACTION_CLI"
 )
 [[ -n "$DEVICE" ]] && ARGS+=(--device "$DEVICE")
 [[ -n "$OUTPUT_DIR" ]] && ARGS+=(--output-dir "$OUTPUT_DIR")
@@ -159,6 +183,12 @@ ARGS=(
 [[ -n "$ROBOT_POINTCLOUD_PATH" ]] && ARGS+=(--robot-pointcloud-path "$ROBOT_POINTCLOUD_PATH")
 [[ -n "$ROBOT_POINTCLOUD_MODE" ]] && ARGS+=(--robot-pointcloud-mode "$ROBOT_POINTCLOUD_MODE")
 [[ -n "$METRICS_JSON" ]] && ARGS+=(--metrics-json "$METRICS_JSON")
+if [[ -n "$DISTRIBUTION_DUMP_NPZ" ]]; then
+  ARGS+=(
+    --distribution-dump-npz "$DISTRIBUTION_DUMP_NPZ"
+    --distribution-dump-max-samples "$DISTRIBUTION_DUMP_MAX_SAMPLES"
+  )
+fi
 [[ "${VIDEO_ENABLED,,}" == "true" || "$VIDEO_ENABLED" == "1" ]] && ARGS+=(--video)
 [[ "${NO_EMA,,}" == "true" || "$NO_EMA" == "1" ]] && ARGS+=(--no-ema)
 case "${HEADLESS,,}" in
@@ -180,6 +210,7 @@ ENV_ARGS=(
   "$LOGGER_PRESET"
   "$VIEWER_CAMERA_PRESET"
   "$RANDOMIZATION_PRESET"
+  "${ACTION_PRESET_ARGS[@]}"
   --robot.object.object_urdf_path "$OBJECT_URDF_FILE"
   --command.setup-terms.motion-command.params.motion-config.motion-file "$MOTION_FILE"
   --training.num-envs "$NUM_ENVS"
@@ -200,6 +231,7 @@ echo "Evaluating OHM DP3 distill policy..."
 echo "Dataset name: $DATASET_NAME"
 echo "Student distill data: $OHM_DP3_DATA"
 echo "DP3 checkpoint: $CHECKPOINT"
+echo "Action mode: $([[ "$USE_DELTA_ACTION" == True ]] && echo joint_position_delta_action || echo absolute_action)"
 echo "Initial state: motion/reference start (start_at_timestep_zero_prob=$START_AT_TIMESTEP_ZERO_PROB)"
 echo "Motion file: $MOTION_FILE"
 echo "Object URDF: $OBJECT_URDF_FILE"
@@ -207,6 +239,7 @@ echo "Object point cloud: $OBJECT_POINTCLOUD_PATH"
 echo "Robot link point clouds: $ROBOT_POINTCLOUD_PATH"
 echo "Contact: $CONTACT_ENABLED${CONTACT_FILE:+ ($CONTACT_FILE)}"
 echo "Randomization mode: $RANDOMIZATION_MODE"
+echo "Termination: disabled (--no_terminate)"
 if [[ "$RANDOMIZATION_MODE" == object || "$RANDOMIZATION_MODE" == both ]]; then
   echo "Object scale range (independent XYZ factors): $OBJECT_SCALE_RANGE"
   echo "Object mass scale range: $OBJECT_MASS_SCALE_RANGE"
@@ -218,6 +251,7 @@ if [[ "$RANDOMIZATION_MODE" == robot_init || "$RANDOMIZATION_MODE" == both ]]; t
 fi
 echo "Eval steps/envs: $NUM_EVAL_STEPS/$NUM_ENVS"
 echo "Video: $VIDEO_ENABLED"
+echo "Distribution dump: ${DISTRIBUTION_DUMP_NPZ:-disabled}"
 
 python scripts/distill/eval_distill.py \
   "${ARGS[@]}" \

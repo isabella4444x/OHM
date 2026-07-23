@@ -40,11 +40,14 @@ from ohm.distill.dp3.pointcloud_utils import (
     TemplateLibrary,
     build_condition_pointcloud,
     build_robot_pointcloud,
+    matrix_to_quat_xyzw,
+    quat_xyzw_to_matrix,
     transform_poses_to_camera,
 )
 from ohm.rl.config_values.experiment import AnnotatedExperimentConfig
-from ohm.rl.config_types.video import CartesianCameraConfig, FixedCameraConfig
 from ohm.rl.config_types.randomization import RandomizationManagerCfg
+from ohm.rl.config_types.termination import TerminationManagerCfg
+from ohm.rl.config_types.video import CartesianCameraConfig, FixedCameraConfig
 from ohm.rl.utils.eval_utils import init_eval_logging
 from ohm.rl.utils.sim_utils import close_simulation_app, setup_simulation_environment
 from ohm.rl.utils.tyro_utils import TYRO_CONIFG
@@ -153,6 +156,88 @@ def _read_student_dataset_metadata(cfg: Any, run_dir: Path) -> tuple[dict[str, A
     return {}, None
 
 
+def _resolve_delta_action_mode(
+    cli_value: bool | None,
+    cfg: Any,
+    student_metadata: dict[str, Any],
+) -> bool:
+    """Resolve and cross-check the checkpoint, dataset, and CLI action contract."""
+    declared: list[tuple[str, bool]] = []
+    checkpoint_value = OmegaConf.select(cfg, "use_delta_action")
+    # Checkpoints predating this field were all trained on absolute actions.
+    declared.append(("checkpoint", False if checkpoint_value is None else bool(checkpoint_value)))
+    if "use_delta_action" in student_metadata:
+        declared.append(("processed dataset", bool(student_metadata["use_delta_action"])))
+    if cli_value is not None:
+        declared.append(("CLI", bool(cli_value)))
+
+    if declared:
+        expected = declared[0][1]
+        mismatched = [(source, value) for source, value in declared[1:] if value != expected]
+        if mismatched:
+            values = ", ".join(f"{source}={value}" for source, value in declared)
+            raise ValueError(
+                "Delta-action contract mismatch. Reprocess/retrain or select the matching "
+                f"controller instead of mixing representations: {values}"
+            )
+        return expected
+    return False
+
+
+def _validate_action_controller(config: Any, use_delta_action: bool) -> None:
+    terms = getattr(getattr(config, "action", None), "terms", {})
+    funcs = [str(term.func) for term in terms.values()]
+    has_delta_controller = any(func.endswith(":JointPositionDeltaActionTerm") for func in funcs)
+    if has_delta_controller != use_delta_action:
+        expected = (
+            "action:g1-29dof-joint-pos-delta"
+            if use_delta_action
+            else "the default absolute JointPositionActionTerm"
+        )
+        raise ValueError(
+            f"Student use_delta_action={use_delta_action}, but action terms are {funcs}. "
+            f"Select {expected}."
+        )
+
+
+def _validate_runtime_delta_contract(env: Any, metadata: dict[str, Any]) -> None:
+    action_manager = getattr(env, "action_manager", None)
+    term = action_manager.get_term("joint_control") if hasattr(action_manager, "get_term") else None
+    actual_scales = getattr(term, "action_scales", None)
+    if not isinstance(actual_scales, torch.Tensor):
+        raise RuntimeError("Delta controller did not expose per-DOF action_scales")
+    expected_scales = torch.as_tensor(
+        metadata.get("delta_action_scales"), device=actual_scales.device, dtype=actual_scales.dtype
+    )
+    if expected_scales.shape != actual_scales.shape or not torch.allclose(
+        expected_scales, actual_scales, atol=1e-6, rtol=1e-6
+    ):
+        raise ValueError(
+            "Training/eval delta action scales differ: "
+            f"dataset={expected_scales.detach().cpu().tolist()}, "
+            f"controller={actual_scales.detach().cpu().tolist()}."
+        )
+
+    actual_limits = env.dof_pos_limits
+    expected_lower = torch.as_tensor(
+        metadata.get("delta_target_lower_limits"),
+        device=actual_limits.device,
+        dtype=actual_limits.dtype,
+    )
+    expected_upper = torch.as_tensor(
+        metadata.get("delta_target_upper_limits"),
+        device=actual_limits.device,
+        dtype=actual_limits.dtype,
+    )
+    if (
+        expected_lower.shape != actual_limits[:, 0].shape
+        or expected_upper.shape != actual_limits[:, 1].shape
+        or not torch.allclose(expected_lower, actual_limits[:, 0], atol=1e-6, rtol=1e-6)
+        or not torch.allclose(expected_upper, actual_limits[:, 1], atol=1e-6, rtol=1e-6)
+    ):
+        raise ValueError("Training/eval delta joint limits differ")
+
+
 def _shape_first_dim(cfg: Any, selector: str) -> int | None:
     value = OmegaConf.select(cfg, selector)
     if value is None:
@@ -176,12 +261,14 @@ def _env_origins(env: Any) -> torch.Tensor | None:
 
 
 def _camera_pose_env_local(env: Any, camera_pose: torch.Tensor) -> torch.Tensor:
-    origins = _env_origins(env)
-    if origins is None:
-        return camera_pose
-    localized = camera_pose.clone()
-    localized[:, :3] -= origins
-    return localized
+    """Return the camera pose in the same env-local frame as collected data.
+
+    ``IsaacSimPointcloud.get_ego_camera_pose`` already subtracts
+    ``scene.env_origins``. Subtracting it again here makes every non-zero-grid
+    environment use an invalid camera pose.
+    """
+    del env
+    return camera_pose
 
 
 def _localized_position(value: torch.Tensor, origins: torch.Tensor | None) -> torch.Tensor:
@@ -191,6 +278,66 @@ def _localized_position(value: torch.Tensor, origins: torch.Tensor | None) -> to
     while origin.ndim < value.ndim:
         origin = origin.unsqueeze(1)
     return value - origin
+
+
+def _reference_camera_pose_from_rigid_mount(
+    current_parent_pos: np.ndarray,
+    current_parent_quat: np.ndarray,
+    current_camera_pose: np.ndarray,
+    reference_parent_pos: np.ndarray,
+    reference_parent_quat: np.ndarray,
+) -> np.ndarray:
+    """Move the current rigid camera mount onto a reference parent-body pose.
+
+    All positions are env-local and all quaternions are XYZW. Deriving the
+    parent-to-camera transform from the live sensor pose preserves fixed-link
+    offsets as well as any configured camera extrinsic randomization.
+    """
+    current_parent_pos = np.asarray(current_parent_pos, dtype=np.float32)
+    current_parent_quat = np.asarray(current_parent_quat, dtype=np.float32)
+    current_camera_pose = np.asarray(current_camera_pose, dtype=np.float32)
+    reference_parent_pos = np.asarray(reference_parent_pos, dtype=np.float32)
+    reference_parent_quat = np.asarray(reference_parent_quat, dtype=np.float32)
+    batch_size = current_camera_pose.shape[0]
+    expected_pose_shapes = {
+        "current_parent_pos": (batch_size, 3),
+        "current_parent_quat": (batch_size, 4),
+        "current_camera_pose": (batch_size, 7),
+        "reference_parent_pos": (batch_size, 3),
+        "reference_parent_quat": (batch_size, 4),
+    }
+    actual_pose_shapes = {
+        "current_parent_pos": current_parent_pos.shape,
+        "current_parent_quat": current_parent_quat.shape,
+        "current_camera_pose": current_camera_pose.shape,
+        "reference_parent_pos": reference_parent_pos.shape,
+        "reference_parent_quat": reference_parent_quat.shape,
+    }
+    for name, expected_shape in expected_pose_shapes.items():
+        if actual_pose_shapes[name] != expected_shape:
+            raise ValueError(
+                f"{name} must have shape {expected_shape}, got {actual_pose_shapes[name]}"
+            )
+
+    current_parent_rot = quat_xyzw_to_matrix(current_parent_quat)
+    current_camera_rot = quat_xyzw_to_matrix(current_camera_pose[:, 3:7])
+    parent_rot_inv = np.swapaxes(current_parent_rot, -1, -2)
+    parent_to_camera_pos = np.einsum(
+        "bij,bj->bi",
+        parent_rot_inv,
+        current_camera_pose[:, :3] - current_parent_pos,
+    )
+    parent_to_camera_rot = parent_rot_inv @ current_camera_rot
+
+    reference_parent_rot = quat_xyzw_to_matrix(reference_parent_quat)
+    reference_camera_pos = reference_parent_pos + np.einsum(
+        "bij,bj->bi", reference_parent_rot, parent_to_camera_pos
+    )
+    reference_camera_rot = reference_parent_rot @ parent_to_camera_rot
+    reference_camera_quat = matrix_to_quat_xyzw(reference_camera_rot)
+    return np.concatenate(
+        [reference_camera_pos, reference_camera_quat], axis=-1
+    ).astype(np.float32)
 
 
 def _metadata(env: Any, motion: Any | None) -> dict[str, object]:
@@ -282,9 +429,7 @@ def _build_policy_state(
         intrinsics=camera_obs.get("intrinsics"),
         depth_valid=camera_obs.get("depth_valid", camera_obs.get("mask")),
         segmentation_labels=camera_obs.get("segmentation_labels"),
-        num_object_points=obs_object_points,
-        num_robot_points=obs_robot_points,
-        num_terrain_points=obs_terrain_points,
+        num_points_to_sample=obs_object_points + obs_robot_points + obs_terrain_points,
     )
     if obs_pc is None:
         raise RuntimeError("Failed to build observation_pointcloud from ego camera.")
@@ -323,6 +468,22 @@ def _build_policy_state(
     if not build_conditions:
         return policy_obs, {}, None
 
+    camera_attachment_body_name = getattr(sim, "_ego_pointcloud_body_name", None)
+    if not isinstance(camera_attachment_body_name, str):
+        raise RuntimeError("Ego camera attachment body is unavailable in the simulator.")
+    body_names = [str(name) for name in metadata["body_names"]]
+    tracked_body_names = [str(name) for name in metadata["tracked_body_names"]]
+    try:
+        current_camera_parent_index = body_names.index(camera_attachment_body_name)
+        reference_camera_parent_index = tracked_body_names.index(camera_attachment_body_name)
+    except ValueError as error:
+        raise RuntimeError(
+            f"Ego camera attachment body {camera_attachment_body_name!r} must be present in "
+            "both simulator body_names and motion tracked_body_names."
+        ) from error
+    current_camera_parent_pos = channels["robot_body_pos_w"][:, current_camera_parent_index]
+    current_camera_parent_quat = channels["robot_body_quat_w"][:, current_camera_parent_index]
+
     def build_condition_for_steps(step_values: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
         saved_steps = motion.time_steps.clone()
         try:
@@ -331,10 +492,21 @@ def _build_policy_state(
                 "reference_body_pos_w": _tensor_to_numpy(_localized_position(motion.body_pos_w, origins)),
                 "reference_body_quat_w": _tensor_to_numpy(motion.body_quat_w),
             }
+            # Training serializes every condition frame in the camera attached
+            # to that frame's actual robot body. At eval, reproduce that contract
+            # using the reference robot body at ``step_values`` instead of using
+            # the live camera pose for every past/future slot.
+            step_camera_pose_np = _reference_camera_pose_from_rigid_mount(
+                current_camera_parent_pos,
+                current_camera_parent_quat,
+                camera_pose_np,
+                step_channels["reference_body_pos_w"][:, reference_camera_parent_index],
+                step_channels["reference_body_quat_w"][:, reference_camera_parent_index],
+            )
             step_motion_condition, _ = _build_motion_condition(
                 step_channels,
                 metadata,
-                camera_pose_np,
+                step_camera_pose_np,
             )
             # Object conditions are rollout goals, so eval always reads them from
             # the motion/reference trajectory. The processed dataset may align an
@@ -359,7 +531,7 @@ def _build_policy_state(
                 obj_pos_cam, obj_quat_cam = transform_poses_to_camera(
                     ref_obj_pos_np,
                     ref_obj_quat_np,
-                    camera_pose_np,
+                    step_camera_pose_np,
                 )
                 step_object_pc = build_condition_pointcloud(
                     _as_object_pose(obj_pos_cam, obj_quat_cam),
@@ -649,8 +821,41 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
         choices=("none", "object", "robot_init", "both"),
         default="none",
     )
+    parser.add_argument(
+        "--no_terminate",
+        "--no-terminate",
+        action="store_true",
+        help=(
+            "Disable all termination and timeout terms. The rollout then runs until "
+            "--num-eval-steps while the motion command advances through the reference clip."
+        ),
+    )
     parser.add_argument("--no-ema", action="store_true")
+    parser.add_argument(
+        "--use-delta-action",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Use the current-joint-position delta PD controller. The explicit value must "
+            "match both checkpoint and processed-dataset metadata."
+        ),
+    )
     parser.add_argument("--metrics-json", type=Path, default=None)
+    parser.add_argument(
+        "--distribution-dump-npz",
+        type=Path,
+        default=None,
+        help=(
+            "Optional NPZ path for DP3 distribution analysis. Stores online absolute-action "
+            "predictions plus the reference motion/object conditions passed to the policy."
+        ),
+    )
+    parser.add_argument(
+        "--distribution-dump-max-samples",
+        type=int,
+        default=512,
+        help="Maximum number of env-policy samples to retain in --distribution-dump-npz.",
+    )
     return parser.parse_known_args(argv)
 
 
@@ -680,6 +885,37 @@ def main() -> None:
         )
     else:
         cprint("[WARN] Student dataset metadata tar not found; using ckpt shape_meta plus explicit CLI args.", "yellow")
+
+    use_delta_action = _resolve_delta_action_mode(args.use_delta_action, cfg, student_metadata)
+    expected_action_type = "joint_position_delta_action" if use_delta_action else "absolute_action"
+    dataset_action_type = student_metadata.get("action_type")
+    if dataset_action_type is not None and dataset_action_type != expected_action_type:
+        raise ValueError(
+            f"Processed dataset action_type={dataset_action_type!r}, expected {expected_action_type!r}"
+        )
+    if use_delta_action:
+        delta_contract = (
+            student_metadata.get("action_units"),
+            student_metadata.get("delta_action_reference"),
+            student_metadata.get("delta_action_scaling"),
+            student_metadata.get("delta_target_joint_limit"),
+        )
+        expected_delta_contract = (
+            "normalized_delta_action",
+            "current_robot_joint_position",
+            "expert_absolute_action_scales",
+            "soft",
+        )
+        if delta_contract != expected_delta_contract:
+            raise ValueError(
+                "Delta checkpoint dataset uses an obsolete/incomplete action schema: "
+                f"{delta_contract}; expected {expected_delta_contract}. Reprocess and retrain."
+            )
+    cprint(
+        f"[INFO] Student action contract: {expected_action_type}; "
+        f"controller={'clamp(current_q_plus_action_scales_times_delta)' if use_delta_action else 'default_q_plus_scaled_absolute_action'}",
+        "cyan",
+    )
 
     object_condition_timestep_offset = int(student_metadata.get("actual_condition_timestep_offset", 0))
     if object_condition_timestep_offset < 0:
@@ -740,7 +976,8 @@ def main() -> None:
         robot_pointcloud_path = str(DEFAULT_ROBOT_PC_PATH.expanduser().resolve())
     cprint(
         "[INFO] Student-aligned DP3 inputs: "
-        f"obs_pc=object:{obs_object_points}+terrain:{obs_terrain_points}+robot:{obs_robot_points}; "
+        f"obs_pc={obs_object_points + obs_terrain_points + obs_robot_points} "
+        "(merged valid ray hits, global FPS); "
         f"cond_pc=object:{cond_object_points}+terrain:{cond_terrain_points}; "
         f"synthetic_robot_pc={robot_total} mode={robot_pointcloud_mode}; "
         "object_condition_source=motion_reference; "
@@ -750,9 +987,11 @@ def main() -> None:
     )
 
     run_dir = args.output_dir or (dp3_checkpoint.parent.parent / "eval_rollout")
+    run_dir.mkdir(parents=True, exist_ok=True)
     video_dir = run_dir / "videos"
 
     config = tyro.cli(AnnotatedExperimentConfig, args=tyro_args, config=TYRO_CONIFG)
+    _validate_action_controller(config, use_delta_action)
     logger_cfg = config.logger
     if args.video:
         if args.video_camera_mode == "fixed":
@@ -805,14 +1044,22 @@ def main() -> None:
     if args.randomization_mode == "none":
         object.__setattr__(config, "randomization", RandomizationManagerCfg())
         disabled_randomization_fields = _disable_randomization(config)
+    if args.no_terminate:
+        object.__setattr__(config, "termination", TerminationManagerCfg())
+    active_termination_terms = list(config.termination.terms)
     cprint(
         "[INFO] Env config source: explicit experiment preset/CLI args; overrides are "
         f"logger/video, use_pc=True, num_envs={args.num_envs}, headless={args.headless}, "
-        f"seed={config.training.seed}, export_onnx=False, randomization_mode={args.randomization_mode}",
+        f"seed={config.training.seed}, export_onnx=False, randomization_mode={args.randomization_mode}, "
+        f"no_terminate={args.no_terminate}",
         "cyan",
     )
     if disabled_randomization_fields:
         cprint(f"[INFO] Disabled randomization fields: {disabled_randomization_fields}", "cyan")
+    cprint(
+        "[INFO] Termination terms: " + (", ".join(active_termination_terms) if active_termination_terms else "disabled"),
+        "yellow" if args.no_terminate else "cyan",
+    )
 
     env = None
     simulation_app = None
@@ -820,18 +1067,19 @@ def main() -> None:
     try:
         _install_isaaclab_51_plane_compat()
         env, device, simulation_app = setup_simulation_environment(config, device=args.device, allow_pc=True)
+        if use_delta_action:
+            _validate_runtime_delta_contract(env, student_metadata)
         _restore_default_grid_visual()
         _assert_pointcloud_env(env)
         policy.to(device)
         env.reset_all()
-        obs = _reset_eval_envs_without_advancing_motion(env)
-        del obs
+        _reset_eval_envs_without_advancing_motion(env)
         _assert_motion_starts_at_reference_start(env)
-        cprint("[INFO] Initial state source: motion/reference timestep 0", "cyan")
         eval_motion = _motion_command(env)
         if eval_motion is None:
             raise RuntimeError("DP3 rollout requires the WBT motion_command state.")
         episode_start_steps = eval_motion.time_steps.clone()
+        cprint("[INFO] Initial state source: motion/reference timestep 0", "cyan")
 
         templates = TemplateLibrary()
         if args.object_pointcloud_path:
@@ -893,6 +1141,16 @@ def main() -> None:
         finished_ep_lengths: list[float] = []
         action_chunk = None
         action_chunk_idx = 0
+        distribution_rows = 0
+        distribution_buffers: dict[str, list[np.ndarray]] = {
+            "online_action": [],
+            "online_action_pred_full": [],
+            "reference_motion_condition": [],
+            "reference_condition_pointcloud": [],
+            "reference_future_motion_condition": [],
+            "reference_future_condition_pointcloud": [],
+            "motion_timestep": [],
+        }
 
         for step_idx in range(args.num_eval_steps):
             if step_idx % 10 == 0:
@@ -915,7 +1173,9 @@ def main() -> None:
                 episode_start_steps=episode_start_steps,
                 build_conditions=needs_policy,
             )
-            proprio_buffer = torch.cat([proprio_buffer[:, 1:], current_obs["proprio"].unsqueeze(1)], dim=1)
+            proprio_buffer = torch.cat(
+                [proprio_buffer[:, 1:], current_obs["proprio"].unsqueeze(1)], dim=1
+            )
             obs_pc_buffer = torch.cat(
                 [obs_pc_buffer[:, 1:], current_obs["observation_pointcloud"].unsqueeze(1)],
                 dim=1,
@@ -943,6 +1203,41 @@ def main() -> None:
                     result = policy.predict_action(policy_obs, policy_cond, future_cond)
                 action_chunk = result["action"]
                 action_chunk_idx = 0
+
+                if (
+                    args.distribution_dump_npz is not None
+                    and distribution_rows < args.distribution_dump_max_samples
+                ):
+                    keep = min(
+                        int(env.num_envs),
+                        args.distribution_dump_max_samples - distribution_rows,
+                    )
+
+                    def append_tensor(name: str, value: torch.Tensor) -> None:
+                        distribution_buffers[name].append(
+                            value[:keep].detach().to(device="cpu", dtype=torch.float32).numpy()
+                        )
+
+                    append_tensor("online_action", result["action"][:, 0])
+                    append_tensor("online_action_pred_full", result["action_pred"])
+                    append_tensor("reference_motion_condition", policy_cond["motion_condition"])
+                    append_tensor(
+                        "reference_condition_pointcloud",
+                        policy_cond["condition_pointcloud"],
+                    )
+                    if future_cond is not None:
+                        append_tensor(
+                            "reference_future_motion_condition",
+                            future_cond["motion_condition"],
+                        )
+                        append_tensor(
+                            "reference_future_condition_pointcloud",
+                            future_cond["condition_pointcloud"],
+                        )
+                    distribution_buffers["motion_timestep"].append(
+                        eval_motion.time_steps[:keep].detach().cpu().numpy().copy()
+                    )
+                    distribution_rows += keep
 
             actions = action_chunk[:, action_chunk_idx]
             action_chunk_idx += 1
@@ -998,27 +1293,72 @@ def main() -> None:
             "mean_ep_length": float(np.mean(finished_ep_lengths)) if finished_ep_lengths else 0.0,
             "max_ep_length": float(np.max(finished_ep_lengths)) if finished_ep_lengths else 0.0,
             "min_ep_length": float(np.min(finished_ep_lengths)) if finished_ep_lengths else 0.0,
+            "live_mean_reward": float(ep_ret.mean().item()),
+            "live_mean_ep_length": float(ep_len.float().mean().item()),
             "video_dir": str(video_dir) if args.video else None,
             "student_data_tar": str(student_data_tar) if student_data_tar is not None else None,
+            "use_delta_action": use_delta_action,
+            "action_type": expected_action_type,
             "object_condition_source": "motion_reference",
             "object_condition_timestep_offset": object_condition_timestep_offset,
-            "obs_point_counts": {
+            "obs_point_budget_components": {
                 "object": obs_object_points,
                 "terrain": obs_terrain_points,
                 "robot": obs_robot_points,
             },
+            "obs_point_sampling": "merged_valid_hits_fps",
             "cond_point_counts": {
                 "object": cond_object_points,
                 "terrain": cond_terrain_points,
             },
             "robot_pointcloud_mode": robot_pointcloud_mode,
             "randomization_mode": args.randomization_mode,
+            "termination_disabled": bool(args.no_terminate),
+            "termination_terms": active_termination_terms,
         }
         cprint("==== OHM DP3 Rollout Evaluation Results ====", "magenta")
         cprint(json.dumps(metrics, indent=2), "magenta")
         metrics_path = args.metrics_json or (run_dir / "metrics.json")
         metrics_path.parent.mkdir(parents=True, exist_ok=True)
         metrics_path.write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
+        if args.distribution_dump_npz is not None:
+            if distribution_rows == 0:
+                raise RuntimeError(
+                    "Distribution dump was requested, but no policy calls were captured."
+                )
+            dump_path = args.distribution_dump_npz.expanduser()
+            dump_path.parent.mkdir(parents=True, exist_ok=True)
+            dump_arrays = {
+                name: np.concatenate(chunks, axis=0)
+                for name, chunks in distribution_buffers.items()
+                if chunks
+            }
+            dump_metadata = {
+                "format": "ohm.dp3_online_distribution.v1",
+                "checkpoint": str(dp3_checkpoint),
+                "student_data_tar": (
+                    str(student_data_tar) if student_data_tar is not None else None
+                ),
+                "action_type": expected_action_type,
+                "condition_source": "motion_reference",
+                "object_condition_timestep_offset": object_condition_timestep_offset,
+                "future_cond_offsets": [
+                    int(value) for value in (getattr(cfg.policy, "future_cond_offsets", []) or [])
+                ],
+                "num_captured_samples": distribution_rows,
+                "num_envs": int(env.num_envs),
+                "seed": args.seed,
+            }
+            dump_arrays["metadata_json"] = np.asarray(json.dumps(dump_metadata))
+            np.savez_compressed(dump_path, **dump_arrays)
+            metrics["distribution_dump_npz"] = str(dump_path)
+            metrics["distribution_dump_samples"] = distribution_rows
+            metrics_path.write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
+            cprint(
+                f"[INFO] Distribution samples written to {dump_path} "
+                f"({distribution_rows} env-policy rows)",
+                "green",
+            )
     finally:
         if video_recorder is not None:
             video_recorder.cleanup()

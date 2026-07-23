@@ -122,6 +122,117 @@ def _require_replay_arrays(arrays: dict[str, np.ndarray]) -> np.ndarray:
     return actions
 
 
+def _resolve_delta_action_mode(
+    cli_value: bool | None,
+    sample_metadata: dict[str, Any],
+    dataset_metadata: dict[str, Any],
+) -> tuple[bool, str]:
+    """Cross-check the CLI and processed-data action representation."""
+    declared: list[tuple[str, bool]] = []
+    if "use_delta_action" in dataset_metadata:
+        declared.append(("dataset metadata", bool(dataset_metadata["use_delta_action"])))
+    if "use_delta_action" in sample_metadata:
+        declared.append(("sample metadata", bool(sample_metadata["use_delta_action"])))
+    if cli_value is not None:
+        declared.append(("CLI", bool(cli_value)))
+
+    use_delta_action = declared[0][1] if declared else False
+    if any(value != use_delta_action for _, value in declared[1:]):
+        values = ", ".join(f"{source}={value}" for source, value in declared)
+        raise ValueError(f"Delta-action contract mismatch: {values}")
+
+    metadata = {**dataset_metadata, **sample_metadata}
+    action_type = str(
+        metadata.get(
+            "action_type",
+            "joint_position_delta_action" if use_delta_action else "absolute_action",
+        )
+    )
+    expected_type = "joint_position_delta_action" if use_delta_action else "absolute_action"
+    if action_type != expected_type:
+        raise ValueError(
+            f"Processed use_delta_action={use_delta_action}, but action_type={action_type!r}; "
+            f"expected {expected_type!r}."
+        )
+    if use_delta_action:
+        units = metadata.get("action_units")
+        reference = metadata.get("delta_action_reference")
+        scaling = metadata.get("delta_action_scaling")
+        target_limit = metadata.get("delta_target_joint_limit")
+        if (
+            units != "normalized_delta_action"
+            or reference != "current_robot_joint_position"
+            or scaling != "expert_absolute_action_scales"
+            or target_limit != "soft"
+        ):
+            raise ValueError(
+                "Delta replay requires normalized, action-scaled deltas and a soft-limit "
+                "target contract; got "
+                f"units={units!r}, reference={reference!r}, scaling={scaling!r}, "
+                f"target_limit={target_limit!r}."
+            )
+    return use_delta_action, action_type
+
+
+def _validate_action_controller(config: Any, use_delta_action: bool) -> None:
+    terms = getattr(getattr(config, "action", None), "terms", {})
+    funcs = [str(term.func) for term in terms.values()]
+    has_delta_controller = any(func.endswith(":JointPositionDeltaActionTerm") for func in funcs)
+    if has_delta_controller != use_delta_action:
+        expected = (
+            "action:g1-29dof-joint-pos-delta"
+            if use_delta_action
+            else "the default absolute JointPositionActionTerm"
+        )
+        raise ValueError(
+            f"Processed use_delta_action={use_delta_action}, but action terms are {funcs}. "
+            f"Select {expected}."
+        )
+
+
+def _validate_runtime_delta_contract(
+    env: Any,
+    sample_metadata: dict[str, Any],
+    dataset_metadata: dict[str, Any],
+) -> None:
+    metadata = {**dataset_metadata, **sample_metadata}
+    action_manager = getattr(env, "action_manager", None)
+    term = action_manager.get_term("joint_control") if hasattr(action_manager, "get_term") else None
+    actual_scales = getattr(term, "action_scales", None)
+    if not isinstance(actual_scales, torch.Tensor):
+        raise RuntimeError("Delta controller did not expose per-DOF action_scales")
+    expected_scales = torch.as_tensor(
+        metadata.get("delta_action_scales"), device=actual_scales.device, dtype=actual_scales.dtype
+    )
+    if expected_scales.shape != actual_scales.shape or not torch.allclose(
+        expected_scales, actual_scales, atol=1e-6, rtol=1e-6
+    ):
+        raise ValueError(
+            "Processed delta action scales do not match the replay controller: "
+            f"processed={expected_scales.detach().cpu().tolist()}, "
+            f"controller={actual_scales.detach().cpu().tolist()}."
+        )
+
+    actual_limits = env.dof_pos_limits
+    expected_lower = torch.as_tensor(
+        metadata.get("delta_target_lower_limits"),
+        device=actual_limits.device,
+        dtype=actual_limits.dtype,
+    )
+    expected_upper = torch.as_tensor(
+        metadata.get("delta_target_upper_limits"),
+        device=actual_limits.device,
+        dtype=actual_limits.dtype,
+    )
+    if (
+        expected_lower.shape != actual_limits[:, 0].shape
+        or expected_upper.shape != actual_limits[:, 1].shape
+        or not torch.allclose(expected_lower, actual_limits[:, 0], atol=1e-6, rtol=1e-6)
+        or not torch.allclose(expected_upper, actual_limits[:, 1], atol=1e-6, rtol=1e-6)
+    ):
+        raise ValueError("Processed delta target limits do not match the replay environment")
+
+
 def _parse_vec3(text: str) -> list[float]:
     values = [float(item.strip()) for item in text.split(",")]
     if len(values) != 3:
@@ -225,14 +336,35 @@ def parse_replay_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--num-steps", "--num_steps", type=int, default=None)
     parser.add_argument("--device", default=None)
     parser.add_argument("--use-pc", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--use-delta-action",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Validate processed action mode and require the matching OHM controller.",
+    )
     parser.add_argument("--replay-mode", choices=("state", "action"), default="action")
+    parser.add_argument(
+        "--delta-replay-mode",
+        choices=("recorded-target", "recorded-delta"),
+        default="recorded-target",
+        help=(
+            "For delta data, either reconstruct each recorded safe joint target and "
+            "re-anchor the delta to the live joints (recommended), or send the recorded "
+            "delta open-loop for debugging."
+        ),
+    )
     parser.add_argument("--disable-randomization", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--disable-termination", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--log-interval", type=int, default=10)
     parser.add_argument("--metrics-json", default=None)
     parser.add_argument("--video", action="store_true", default=False)
     parser.add_argument("--video-dir", default=None)
-    parser.add_argument("--video-length", type=int, default=200)
+    parser.add_argument(
+        "--video-length",
+        type=int,
+        default=None,
+        help="Recorded video length; defaults to the actual number of replayed trajectory frames.",
+    )
     parser.add_argument("--video-width", type=int, default=1280)
     parser.add_argument("--video-height", type=int, default=720)
     parser.add_argument("--video-camera-mode", choices=("fixed", "tracking"), default="fixed")
@@ -497,22 +629,26 @@ def _align_initial_state_from_processed(
 def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
     key, arrays, sample_metadata, dataset_metadata = load_processed_trajectory(args.data, args.traj_idx)
     actions_np = _require_replay_arrays(arrays)
-    action_type = sample_metadata.get("action_type")
-    use_delta_action = sample_metadata.get("use_delta_action", dataset_metadata.get("use_delta_action", False))
-    if action_type == "target_delta_action" or use_delta_action:
-        raise ValueError(
-            "This replay script sends processed actions directly to the OHM env. "
-            "Current OHM controller expects absolute 29D actions; reprocess with USE_DELTA_ACTION=False."
-        )
+    use_delta_action, action_type = _resolve_delta_action_mode(
+        args.use_delta_action, sample_metadata, dataset_metadata
+    )
 
     cprint(f"[INFO] Loaded {key} from {args.data}", "green")
     cprint(
         f"[INFO] action_field={sample_metadata.get('action_field')} "
-        f"action_type={action_type or 'absolute_action'} shape={list(actions_np.shape)}",
+        f"action_type={action_type} shape={list(actions_np.shape)}",
         "cyan",
     )
+    replay_step_count = min(actions_np.shape[0], args.num_steps or actions_np.shape[0])
+    if replay_step_count < 1:
+        raise ValueError(f"Replay must contain at least one step, got {replay_step_count}")
+    if args.video_length is None:
+        args.video_length = replay_step_count
+    elif args.video_length < 1:
+        raise ValueError(f"video_length must be positive, got {args.video_length}")
 
     config = tyro.cli(AnnotatedExperimentConfig, args=tyro_args, config=TYRO_CONIFG)
+    _validate_action_controller(config, use_delta_action)
     if args.disable_randomization:
         changed = _disable_randomization(config)
         cprint(f"[INFO] Disabled randomization flags: {len(changed)}", "yellow")
@@ -528,6 +664,8 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
     video_recorder = None
     try:
         env, device, simulation_app = setup_simulation_environment(config, device=args.device, allow_pc=args.use_pc)
+        if use_delta_action:
+            _validate_runtime_delta_contract(env, sample_metadata, dataset_metadata)
         if actions_np.shape[1] != env.dim_actions:
             raise ValueError(
                 f"Processed action dim {actions_np.shape[1]} does not match env.dim_actions {env.dim_actions}."
@@ -536,13 +674,12 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
         env.reset_all()
         alignment_info = _align_initial_state_from_processed(env, arrays, sample_metadata, dataset_metadata)
         cprint(f"[INFO] Initial state alignment: {alignment_info}", "cyan")
-
         video_recorder = getattr(env.simulator, "video_recorder", None)
         if args.video and video_recorder is not None:
             video_recorder.start_recording(episode_id=args.traj_idx)
 
         num_envs = int(env.num_envs)
-        num_steps = min(actions_np.shape[0], args.num_steps or actions_np.shape[0])
+        num_steps = replay_step_count
         if args.replay_mode == "state":
             last_alignment = alignment_info
             cprint(f"[INFO] State-replaying {num_steps} frames with num_envs={num_envs}", "cyan")
@@ -566,6 +703,8 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
                 "data": str(args.data),
                 "trajectory_key": key,
                 "replay_mode": args.replay_mode,
+                "use_delta_action": use_delta_action,
+                "action_type": action_type,
                 "steps_replayed": int(step_idx + 1 if num_steps else 0),
                 "action_dim": int(actions_np.shape[1]),
                 "num_envs": num_envs,
@@ -585,18 +724,98 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
             return metrics
 
         actions_torch = torch.as_tensor(actions_np[:num_steps], device=device, dtype=torch.float32)
+        recorded_joint_pos_np = arrays.get("robot_joint_pos")
+        recorded_joint_pos = (
+            torch.as_tensor(recorded_joint_pos_np, device=device, dtype=torch.float32)
+            if recorded_joint_pos_np is not None and len(recorded_joint_pos_np) >= num_steps
+            else None
+        )
+        recorded_joint_targets: torch.Tensor | None = None
+        delta_action_scales: torch.Tensor | None = None
+        joint_control_term = None
+        if use_delta_action:
+            if recorded_joint_pos_np is None or len(recorded_joint_pos_np) < num_steps:
+                raise KeyError(
+                    "Delta action replay requires robot_joint_pos for every replayed frame"
+                )
+            action_manager = getattr(env, "action_manager", None)
+            joint_control_term = (
+                action_manager.get_term("joint_control")
+                if hasattr(action_manager, "get_term")
+                else None
+            )
+            delta_action_scales = getattr(joint_control_term, "action_scales", None)
+            if not isinstance(delta_action_scales, torch.Tensor):
+                raise RuntimeError("Delta replay could not read controller action_scales")
+            recorded_joint_pos = torch.as_tensor(
+                recorded_joint_pos_np, device=device, dtype=torch.float32
+            )
+            recorded_joint_targets = torch.maximum(
+                torch.minimum(
+                    recorded_joint_pos[:num_steps]
+                    + actions_torch * delta_action_scales.unsqueeze(0),
+                    env.dof_pos_limits[:, 1],
+                ),
+                env.dof_pos_limits[:, 0],
+            )
+            cprint(
+                "[INFO] Delta replay mode: "
+                f"{args.delta_replay_mode}; "
+                + (
+                    "each live delta is recomputed to reproduce the recorded safe PD target"
+                    if args.delta_replay_mode == "recorded-target"
+                    else "recorded deltas are sent open-loop and may accumulate after state drift"
+                ),
+                "cyan" if args.delta_replay_mode == "recorded-target" else "yellow",
+            )
         ep_ret = torch.zeros(num_envs, device=device)
         ep_len = torch.zeros(num_envs, device=device)
         finished_returns: list[float] = []
         finished_lengths: list[float] = []
         first_done_step: int | None = None
+        stopped_on_done = False
+        target_squared_error_sum = 0.0
+        target_error_count = 0
+        max_target_limit_violation = 0.0
+        joint_squared_error_sum = 0.0
+        joint_error_count = 0
+        delta_correction_squared_sum = 0.0
+        delta_correction_count = 0
 
         cprint(f"[INFO] Replaying {num_steps} steps with num_envs={num_envs}", "cyan")
         for step_idx in range(num_steps):
             if args.log_interval > 0 and step_idx % args.log_interval == 0:
                 cprint(f"=== Step {step_idx}/{num_steps} ===", "blue")
-            action = actions_torch[step_idx].unsqueeze(0).expand(num_envs, -1)
+            recorded_action = actions_torch[step_idx].unsqueeze(0).expand(num_envs, -1)
+            action = recorded_action
+            expected_target = None
+            if use_delta_action and recorded_joint_targets is not None:
+                expected_target = recorded_joint_targets[step_idx].unsqueeze(0).expand(num_envs, -1)
+                if args.delta_replay_mode == "recorded-target":
+                    assert delta_action_scales is not None
+                    action = (expected_target - env.simulator.dof_pos) / delta_action_scales
+                    correction = action - recorded_action
+                    delta_correction_squared_sum += float(torch.sum(correction.square()).item())
+                    delta_correction_count += int(correction.numel())
             _, rewards, dones, _ = env.step({"actions": action})
+            if expected_target is not None and joint_control_term is not None:
+                actual_target = getattr(joint_control_term, "joint_position_targets", None)
+                if isinstance(actual_target, torch.Tensor):
+                    target_error = actual_target - expected_target
+                    target_squared_error_sum += float(torch.sum(target_error.square()).item())
+                    target_error_count += int(target_error.numel())
+                    lower_violation = torch.clamp(env.dof_pos_limits[:, 0] - actual_target, min=0.0)
+                    upper_violation = torch.clamp(actual_target - env.dof_pos_limits[:, 1], min=0.0)
+                    max_target_limit_violation = max(
+                        max_target_limit_violation,
+                        float(torch.maximum(lower_violation, upper_violation).max().item()),
+                    )
+            if recorded_joint_pos is not None:
+                next_q_idx = min(step_idx + 1, len(recorded_joint_pos) - 1)
+                expected_next_q = recorded_joint_pos[next_q_idx].unsqueeze(0).expand(num_envs, -1)
+                joint_error = env.simulator.dof_pos - expected_next_q
+                joint_squared_error_sum += float(torch.sum(joint_error.square()).item())
+                joint_error_count += int(joint_error.numel())
             ep_ret += rewards
             ep_len += 1
             finished = dones.bool()
@@ -607,6 +826,13 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
                 finished_lengths.extend(ep_len[finished].detach().cpu().numpy().tolist())
                 ep_ret[finished] = 0.0
                 ep_len[finished] = 0.0
+                if not args.disable_termination:
+                    stopped_on_done = True
+                    cprint(
+                        f"[INFO] Normal termination reached at step {step_idx}; ending replay episode.",
+                        "yellow",
+                    )
+                    break
             if simulation_app is not None and not simulation_app.is_running():
                 cprint("[WARNING] Simulation app stopped", "yellow")
                 break
@@ -615,15 +841,38 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
             "data": str(args.data),
             "trajectory_key": key,
             "replay_mode": args.replay_mode,
+            "use_delta_action": use_delta_action,
+            "action_type": action_type,
+            "delta_replay_mode": args.delta_replay_mode if use_delta_action else None,
+            "trajectory_frames": int(actions_np.shape[0]),
+            "requested_replay_frames": int(replay_step_count),
             "steps_replayed": int(step_idx + 1 if num_steps else 0),
             "action_dim": int(actions_np.shape[1]),
             "num_envs": num_envs,
             "finished_episodes": len(finished_returns),
             "first_done_step": first_done_step,
+            "termination_disabled": bool(args.disable_termination),
+            "stopped_on_done": stopped_on_done,
             "mean_finished_reward": float(np.mean(finished_returns)) if finished_returns else 0.0,
             "mean_finished_length": float(np.mean(finished_lengths)) if finished_lengths else 0.0,
             "live_mean_reward": float(ep_ret.mean().item()),
             "live_mean_length": float(ep_len.mean().item()),
+            "controller_target_rmse_rad": (
+                float(np.sqrt(target_squared_error_sum / target_error_count))
+                if target_error_count
+                else None
+            ),
+            "max_controller_target_limit_violation_rad": max_target_limit_violation,
+            "live_joint_tracking_rmse_rad": (
+                float(np.sqrt(joint_squared_error_sum / joint_error_count))
+                if joint_error_count
+                else None
+            ),
+            "delta_reanchor_correction_rmse": (
+                float(np.sqrt(delta_correction_squared_sum / delta_correction_count))
+                if delta_correction_count
+                else None
+            ),
             "alignment": alignment_info,
         }
         if args.metrics_json:

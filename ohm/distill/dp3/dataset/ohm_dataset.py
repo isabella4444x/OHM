@@ -58,6 +58,7 @@ class OHMDP3Dataset(BaseDataset):
         action_clip: Sequence[float] | None = None,
         cache_dir: str | None = None,
         use_synthetic_robot_pointcloud: bool = True,
+        expected_use_delta_action: bool | None = None,
     ) -> None:
         self.horizon = int(horizon)
         self.pad_before = int(pad_before)
@@ -71,8 +72,12 @@ class OHMDP3Dataset(BaseDataset):
             raise ValueError("future_cond_offsets must be non-negative")
         self._action_clip = tuple(float(v) for v in action_clip) if action_clip is not None else None
         self.use_synthetic_robot_pointcloud = bool(use_synthetic_robot_pointcloud)
+        self.use_delta_action = (
+            None if expected_use_delta_action is None else bool(expected_use_delta_action)
+        )
 
         shards = _resolve_shards(shard_pattern)
+        self._validate_action_contract(shards, self.use_delta_action)
         cache_base = Path(cache_dir).expanduser() if cache_dir else shards[0].parent / ".ohm_dp3_cache"
         signature = json.dumps(
             [(str(path), path.stat().st_size, path.stat().st_mtime_ns) for path in shards],
@@ -107,6 +112,58 @@ class OHMDP3Dataset(BaseDataset):
         self._train_episode_ids = set(int(v) for v in episode_ids[n_val:])
         self._is_validation = False
         self.index = self._build_index(self._train_episode_ids)
+
+    @staticmethod
+    def _validate_action_contract(
+        shards: list[Path], expected_use_delta_action: bool | None
+    ) -> None:
+        if expected_use_delta_action is None:
+            return
+        expected_type = (
+            "joint_position_delta_action" if expected_use_delta_action else "absolute_action"
+        )
+        for shard in shards:
+            with tarfile.open(shard, "r:*") as archive:
+                try:
+                    member = archive.getmember("_dataset_metadata.json")
+                except KeyError as error:
+                    raise KeyError(
+                        f"{shard} has no _dataset_metadata.json; cannot validate action contract"
+                    ) from error
+                source = archive.extractfile(member)
+                if source is None:
+                    raise IOError(f"Could not read action metadata from {shard}")
+                metadata = json.load(source)
+            actual_delta = bool(metadata.get("use_delta_action", False))
+            actual_type = metadata.get(
+                "action_type",
+                "joint_position_delta_action" if actual_delta else "absolute_action",
+            )
+            if actual_delta != expected_use_delta_action or actual_type != expected_type:
+                raise ValueError(
+                    "Training action contract mismatch: "
+                    f"config use_delta_action={expected_use_delta_action}, but {shard} declares "
+                    f"use_delta_action={actual_delta}, action_type={actual_type!r}."
+                )
+            if expected_use_delta_action:
+                delta_contract = (
+                    metadata.get("action_units"),
+                    metadata.get("delta_action_reference"),
+                    metadata.get("delta_action_scaling"),
+                    metadata.get("delta_target_joint_limit"),
+                )
+                expected_delta_contract = (
+                    "normalized_delta_action",
+                    "current_robot_joint_position",
+                    "expert_absolute_action_scales",
+                    "soft",
+                )
+                if delta_contract != expected_delta_contract:
+                    raise ValueError(
+                        "Training delta-action schema is obsolete or incomplete: "
+                        f"{shard} declares {delta_contract}, expected "
+                        f"{expected_delta_contract}. Reprocess the raw rollouts."
+                    )
 
     @staticmethod
     def _prepare_cache(shards: list[Path], cache_path: Path) -> None:
