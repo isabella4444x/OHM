@@ -1309,6 +1309,8 @@ def main() -> None:
         ep_len = torch.zeros(env.num_envs, device=device)
         finished_ep_returns: list[float] = []
         finished_ep_lengths: list[float] = []
+        motion_wrap_resets = 0
+        done_resets = 0
         action_chunk = None
         action_chunk_idx = 0
         distribution_rows = 0
@@ -1430,20 +1432,46 @@ def main() -> None:
                     f"DP3 action dim {actions.shape[-1]} does not match env.dim_actions {env.dim_actions}."
                 )
 
+            pre_step_motion_steps = eval_motion.time_steps.clone()
+            pre_step_motion_ids = eval_motion.motion_ids.clone()
             obs_dict, rewards, dones, extras = env.step({"actions": actions})
             del obs_dict
             ep_ret += rewards
             ep_len += 1
 
-            finished = dones.bool()
-            if torch.any(finished):
-                finished_ep_returns.extend(ep_ret[finished].detach().cpu().numpy().tolist())
-                finished_ep_lengths.extend(ep_len[finished].detach().cpu().numpy().tolist())
-                ep_ret[finished] = 0.0
-                ep_len[finished] = 0.0
+            done_reset = dones.bool()
+            motion_wrapped = (
+                (eval_motion.time_steps < pre_step_motion_steps)
+                | (eval_motion.motion_ids != pre_step_motion_ids)
+            )
+            new_rollout = done_reset | motion_wrapped
+            motion_wrap_resets += int(torch.count_nonzero(motion_wrapped & ~done_reset).item())
+            done_resets += int(torch.count_nonzero(done_reset).item())
+            if torch.any(new_rollout):
+                finished_ep_returns.extend(
+                    ep_ret[new_rollout].detach().cpu().numpy().tolist()
+                )
+                finished_ep_lengths.extend(
+                    ep_len[new_rollout].detach().cpu().numpy().tolist()
+                )
+                ep_ret[new_rollout] = 0.0
+                ep_len[new_rollout] = 0.0
                 action_chunk = None
-                finished_env_ids = torch.nonzero(finished, as_tuple=False).flatten()
-                episode_start_steps[finished_env_ids] = eval_motion.time_steps[finished_env_ids]
+                reset_env_ids = torch.nonzero(new_rollout, as_tuple=False).flatten()
+                episode_start_steps[reset_env_ids] = eval_motion.time_steps[reset_env_ids]
+                reasons: list[str] = []
+                if torch.any(motion_wrapped):
+                    reasons.append("motion_wrap")
+                if torch.any(done_reset):
+                    reasons.append("done")
+                cprint(
+                    "[INFO] Starting new student rollout: "
+                    f"env_ids={reset_env_ids.detach().cpu().tolist()}, "
+                    f"reason={'+'.join(reasons)}, "
+                    f"motion_timestep={eval_motion.time_steps[reset_env_ids].detach().cpu().tolist()}; "
+                    "clearing action chunk and observation histories.",
+                    "cyan",
+                )
                 reset_obs, _, _ = _build_policy_state(
                     env,
                     cfg,
@@ -1462,11 +1490,11 @@ def main() -> None:
                     episode_start_steps=episode_start_steps,
                     build_conditions=False,
                 )
-                proprio_buffer[finished] = reset_obs["proprio"][finished].unsqueeze(1).expand(-1, n_obs_steps, -1)
-                obs_pc_buffer[finished] = reset_obs["observation_pointcloud"][finished].unsqueeze(1).expand(
+                proprio_buffer[new_rollout] = reset_obs["proprio"][new_rollout].unsqueeze(1).expand(-1, n_obs_steps, -1)
+                obs_pc_buffer[new_rollout] = reset_obs["observation_pointcloud"][new_rollout].unsqueeze(1).expand(
                     -1, n_obs_steps, -1, -1
                 )
-                robot_pc_buffer[finished] = reset_obs["synthetic_robot_pointcloud"][finished].unsqueeze(1).expand(
+                robot_pc_buffer[new_rollout] = reset_obs["synthetic_robot_pointcloud"][new_rollout].unsqueeze(1).expand(
                     -1, n_obs_steps, -1, -1
                 )
 
@@ -1475,6 +1503,8 @@ def main() -> None:
             "num_envs": int(env.num_envs),
             "num_eval_steps": int(args.num_eval_steps),
             "finished_episodes": len(finished_ep_returns),
+            "motion_wrap_resets": motion_wrap_resets,
+            "done_resets": done_resets,
             "mean_reward": float(np.mean(finished_ep_returns)) if finished_ep_returns else 0.0,
             "mean_ep_length": float(np.mean(finished_ep_lengths)) if finished_ep_lengths else 0.0,
             "max_ep_length": float(np.max(finished_ep_lengths)) if finished_ep_lengths else 0.0,
