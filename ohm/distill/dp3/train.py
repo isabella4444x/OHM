@@ -77,7 +77,6 @@ class TrainDP3Workspace:
         self.accelerator = Accelerator(
             gradient_accumulation_steps=cfg.training.gradient_accumulate_every,
             mixed_precision=mixed_precision,
-            log_with="wandb" if cfg.logging.mode == "online" else None,
         )
         
         # set seed (ensure same seed across all processes)
@@ -199,18 +198,6 @@ class TrainDP3Workspace:
                     "output_dir": self.output_dir,
                 }
             )
-            
-            # Initialize wandb tracking in Accelerator if using wandb
-            if cfg.logging.mode == "online":
-                # Avoid passing duplicate "project" kwarg (Accelerate's project_name already sets it)
-                wandb_kwargs = OmegaConf.to_container(cfg.logging, resolve=True)
-                wandb_kwargs.pop("project", None)
-                self.accelerator.init_trackers(
-                    project_name=cfg.logging.project,
-                    config=OmegaConf.to_container(cfg, resolve=True),
-                    init_kwargs={"wandb": wandb_kwargs}
-                )
-
         # configure checkpoint (only on main process)
         topk_manager = None
         if self.accelerator.is_main_process:

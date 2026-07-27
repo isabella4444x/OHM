@@ -763,6 +763,9 @@ def main() -> None:
             'include_terrain': pc_cfg.include_terrain,
             'num_observation_points': num_observation_points,
             'observation_pointcloud_sampling': 'merged_valid_hits_fps',
+            'pointcloud_coordinate_frames': {
+                'observation_pointcloud': 'ego_camera',
+            },
             'use_delta_action': pc_cfg.use_delta_action,
             'action_type': (
                 'joint_position_delta_action' if pc_cfg.use_delta_action else 'absolute_action'

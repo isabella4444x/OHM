@@ -190,6 +190,60 @@ def _validate_action_controller(config: Any, use_delta_action: bool) -> None:
         )
 
 
+def _validate_base_pose_contract(
+    arrays: dict[str, np.ndarray],
+    sample_metadata: dict[str, Any],
+    dataset_metadata: dict[str, Any],
+) -> tuple[bool, bool]:
+    """Validate the processed-data layout without using it to drive replay state."""
+    declarations: list[tuple[str, bool]] = []
+    for source, metadata in (
+        ("dataset metadata", dataset_metadata),
+        ("sample metadata", sample_metadata),
+    ):
+        if "with_base" in metadata:
+            declarations.append((source, bool(metadata["with_base"])))
+    if declarations and any(value != declarations[0][1] for _, value in declarations[1:]):
+        values = ", ".join(f"{source}={value}" for source, value in declarations)
+        raise ValueError(f"with_base metadata mismatch: {values}")
+
+    observed_dims = {
+        name: int(np.asarray(arrays[name]).shape[-1])
+        for name in ("proprio", "proprioception", "motion_condition")
+        if name in arrays and np.asarray(arrays[name]).ndim >= 1
+    }
+    inferred_with_base = any(
+        observed_dims.get(name) == dim
+        for name, dim in (("proprio", 64), ("proprioception", 64), ("motion_condition", 62))
+    )
+    with_base = declarations[0][1] if declarations else inferred_with_base
+
+    metadata = {**dataset_metadata, **sample_metadata}
+    relative_pose_to_base = bool(metadata.get("relative_pose_to_base", False))
+    if relative_pose_to_base and not with_base:
+        raise ValueError("relative_pose_to_base=True requires with_base=True")
+
+    expected_dims = {
+        "proprio": 64 if with_base else 57,
+        "proprioception": 64 if with_base else 57,
+        "motion_condition": 62 if with_base else 58,
+    }
+    mismatches = {
+        name: (observed_dim, expected_dims[name])
+        for name, observed_dim in observed_dims.items()
+        if observed_dim != expected_dims[name]
+    }
+    if mismatches:
+        details = ", ".join(
+            f"{name}: observed {observed}, expected {expected}"
+            for name, (observed, expected) in mismatches.items()
+        )
+        raise ValueError(
+            f"Processed base-pose layout is inconsistent with with_base={with_base}: {details}"
+        )
+    return with_base, relative_pose_to_base
+
+
 def _validate_runtime_delta_contract(
     env: Any,
     sample_metadata: dict[str, Any],
@@ -343,6 +397,17 @@ def parse_replay_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
         help="Validate processed action mode and require the matching OHM controller.",
     )
     parser.add_argument("--replay-mode", choices=("state", "action"), default="action")
+    parser.add_argument(
+        "--state-reanchor-interval",
+        "--state_reanchor_interval",
+        type=int,
+        default=0,
+        help=(
+            "For action replay, restore the recorded robot/object state every N frames "
+            "before applying that frame's action. 1 validates every recorded controller "
+            "transition; 0 preserves fully open-loop action replay."
+        ),
+    )
     parser.add_argument(
         "--delta-replay-mode",
         choices=("recorded-target", "recorded-delta"),
@@ -632,11 +697,23 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
     use_delta_action, action_type = _resolve_delta_action_mode(
         args.use_delta_action, sample_metadata, dataset_metadata
     )
+    with_base, relative_pose_to_base = _validate_base_pose_contract(
+        arrays, sample_metadata, dataset_metadata
+    )
+    if args.state_reanchor_interval < 0:
+        raise ValueError(
+            f"state_reanchor_interval must be non-negative, got {args.state_reanchor_interval}"
+        )
 
     cprint(f"[INFO] Loaded {key} from {args.data}", "green")
     cprint(
         f"[INFO] action_field={sample_metadata.get('action_field')} "
         f"action_type={action_type} shape={list(actions_np.shape)}",
+        "cyan",
+    )
+    cprint(
+        f"[INFO] processed layout: with_base={with_base}, "
+        f"relative_pose_to_base={relative_pose_to_base}",
         "cyan",
     )
     replay_step_count = min(actions_np.shape[0], args.num_steps or actions_np.shape[0])
@@ -705,6 +782,10 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
                 "replay_mode": args.replay_mode,
                 "use_delta_action": use_delta_action,
                 "action_type": action_type,
+                "with_base": with_base,
+                "relative_pose_to_base": relative_pose_to_base,
+                "state_reanchor_interval": 0,
+                "state_reanchor_count": int(num_steps),
                 "steps_replayed": int(step_idx + 1 if num_steps else 0),
                 "action_dim": int(actions_np.shape[1]),
                 "num_envs": num_envs,
@@ -781,11 +862,37 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
         joint_error_count = 0
         delta_correction_squared_sum = 0.0
         delta_correction_count = 0
+        state_reanchor_count = 0
+        last_state_reanchor = alignment_info
 
-        cprint(f"[INFO] Replaying {num_steps} steps with num_envs={num_envs}", "cyan")
+        if args.state_reanchor_interval:
+            cprint(
+                f"[INFO] Replaying {num_steps} controller transitions with recorded-state "
+                f"re-anchor interval={args.state_reanchor_interval}",
+                "cyan",
+            )
+        else:
+            cprint(
+                f"[WARNING] Replaying {num_steps} recorded actions fully open-loop with "
+                f"num_envs={num_envs}; contact/dynamics drift can accumulate.",
+                "yellow",
+            )
         for step_idx in range(num_steps):
             if args.log_interval > 0 and step_idx % args.log_interval == 0:
                 cprint(f"=== Step {step_idx}/{num_steps} ===", "blue")
+            if (
+                args.state_reanchor_interval > 0
+                and step_idx > 0
+                and step_idx % args.state_reanchor_interval == 0
+            ):
+                last_state_reanchor = _align_initial_state_from_processed(
+                    env,
+                    arrays,
+                    sample_metadata,
+                    dataset_metadata,
+                    frame_idx=step_idx,
+                )
+                state_reanchor_count += 1
             recorded_action = actions_torch[step_idx].unsqueeze(0).expand(num_envs, -1)
             action = recorded_action
             expected_target = None
@@ -843,6 +950,10 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
             "replay_mode": args.replay_mode,
             "use_delta_action": use_delta_action,
             "action_type": action_type,
+            "with_base": with_base,
+            "relative_pose_to_base": relative_pose_to_base,
+            "state_reanchor_interval": int(args.state_reanchor_interval),
+            "state_reanchor_count": state_reanchor_count,
             "delta_replay_mode": args.delta_replay_mode if use_delta_action else None,
             "trajectory_frames": int(actions_np.shape[0]),
             "requested_replay_frames": int(replay_step_count),
@@ -874,6 +985,7 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
                 else None
             ),
             "alignment": alignment_info,
+            "last_state_reanchor": last_state_reanchor,
         }
         if args.metrics_json:
             metrics_path = Path(args.metrics_json)

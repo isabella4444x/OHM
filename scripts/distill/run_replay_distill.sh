@@ -26,25 +26,26 @@ ACTION_PRESET_ARGS=()
 case "${USE_DELTA_ACTION,,}" in
   true|1|yes|y)
     USE_DELTA_ACTION=True
-    DEFAULT_DATASET_NAME=V2_sub3_largebox_003_w_hands_contact_dr_delta
+    DEFAULT_DATASET_NAME=V5_sub3_largebox_003_w_hands_contact_dr_delta
     DELTA_ACTION_CLI=--use-delta-action
     ACTION_PRESET_ARGS+=(action:g1-29dof-joint-pos-delta)
     ;;
   false|0|no|n)
     USE_DELTA_ACTION=False
-    DEFAULT_DATASET_NAME=V2_sub3_largebox_003_w_hands_contact_dr
+    DEFAULT_DATASET_NAME=V5_sub3_largebox_003_w_hands_contact_dr
     DELTA_ACTION_CLI=--no-use-delta-action
     ;;
   *) echo "USE_DELTA_ACTION must be true/false or 1/0" >&2; exit 2 ;;
 esac
 DATASET_NAME="${DATASET_NAME:-$DEFAULT_DATASET_NAME}"
 DATA="${DATA:-data/collect/processed/$DATASET_NAME/data.tar}"
-TRAJ_IDX="${TRAJ_IDX:-30}"
+TRAJ_IDX="${TRAJ_IDX:-1}"
 NUM_STEPS="${NUM_STEPS:-}"
 DEVICE="${DEVICE:-}"
 METRICS_JSON="${METRICS_JSON:-}"
 USE_PC="${USE_PC:-True}"
 REPLAY_MODE="${REPLAY_MODE:-action}"
+STATE_REANCHOR_INTERVAL="${STATE_REANCHOR_INTERVAL:-1}"
 DELTA_REPLAY_MODE="${DELTA_REPLAY_MODE:-recorded-target}"
 DISABLE_TERMINATION="${DISABLE_TERMINATION:-True}"
 LOG_INTERVAL="${LOG_INTERVAL:-10}"
@@ -84,6 +85,18 @@ ROBOT_POSITION_NOISE="${ROBOT_POSITION_NOISE:-[0.01,0.01,0.01]}"
 ROBOT_POSITION_NOISE_LIMIT="${ROBOT_POSITION_NOISE_LIMIT:-[0.03,0.03,0.03]}"
 ROBOT_ROTATION_NOISE="${ROBOT_ROTATION_NOISE:-0.03}"
 ROBOT_ROTATION_NOISE_LIMIT="${ROBOT_ROTATION_NOISE_LIMIT:-0.1}"
+
+case "${HEADLESS,,}" in
+  true|1|yes|y)
+    HEADLESS_TYRO=True
+    export HEADLESS=1
+    ;;
+  false|0|no|n)
+    HEADLESS_TYRO=False
+    export HEADLESS=0
+    ;;
+  *) echo "HEADLESS must be true/false or 1/0" >&2; exit 2 ;;
+esac
 
 bool_flag() {
   local value="${1,,}"
@@ -130,12 +143,17 @@ if [[ -n "$VIDEO_LENGTH" ]]; then
   [[ "$VIDEO_LENGTH" =~ ^[1-9][0-9]*$ ]] || { echo "VIDEO_LENGTH must be a positive integer" >&2; exit 2; }
   REPLAY_FLAGS+=(--video-length "$VIDEO_LENGTH")
 fi
+[[ "$STATE_REANCHOR_INTERVAL" =~ ^[0-9]+$ ]] || {
+  echo "STATE_REANCHOR_INTERVAL must be a non-negative integer" >&2
+  exit 2
+}
 case "$DELTA_REPLAY_MODE" in
   recorded-target|recorded-delta) ;;
   *) echo "DELTA_REPLAY_MODE must be recorded-target or recorded-delta" >&2; exit 2 ;;
 esac
 REPLAY_FLAGS+=(
   --replay-mode "$REPLAY_MODE"
+  --state-reanchor-interval "$STATE_REANCHOR_INTERVAL"
   --delta-replay-mode "$DELTA_REPLAY_MODE"
   "$DELTA_ACTION_CLI"
 )
@@ -224,7 +242,7 @@ ENV_ARGS=(
   --robot.object.object_urdf_path "$OBJECT_URDF_FILE"
   --command.setup-terms.motion-command.params.motion-config.motion-file "$MOTION_FILE"
   --training.num-envs "$NUM_ENVS"
-  --training.headless "$HEADLESS"
+  --training.headless "$HEADLESS_TYRO"
   --training.export-onnx False
   --simulator.config.scene.env-spacing "$ISAAC_ENV_SPACING"
   --simulator.config.viewer.enable-tracking "$VIEWER_ENABLE_TRACKING"
@@ -243,12 +261,17 @@ echo "Replaying OHM processed distill data..."
 echo "Dataset name: $DATASET_NAME"
 echo "Data: $DATA"
 echo "Action mode: $([[ "$USE_DELTA_ACTION" == True ]] && echo joint_position_delta_action || echo absolute_action)"
-echo "Trajectory: $TRAJ_IDX; steps: ${NUM_STEPS:-all recorded frames}; envs: $NUM_ENVS; headless: $HEADLESS"
+echo "Trajectory: $TRAJ_IDX; steps: ${NUM_STEPS:-all recorded frames}; envs: $NUM_ENVS; headless: $HEADLESS_TYRO"
 echo "Motion file: $MOTION_FILE"
 echo "Object URDF: $OBJECT_URDF_FILE"
 echo "Contact enabled: $CONTACT_ENABLED${CONTACT_FILE:+; contact file: $CONTACT_FILE}"
 echo "Randomization mode: $RANDOMIZATION_MODE"
 echo "Use PC env: $USE_PC; replay mode: $REPLAY_MODE"
+if [[ "$REPLAY_MODE" == "action" && "$STATE_REANCHOR_INTERVAL" -gt 0 ]]; then
+  echo "Action replay: recorded-state re-anchor every $STATE_REANCHOR_INTERVAL frame(s)"
+elif [[ "$REPLAY_MODE" == "action" ]]; then
+  echo "Action replay: fully open-loop (contact/dynamics drift may accumulate)"
+fi
 echo "Termination disabled: $DISABLE_TERMINATION"
 if [[ "$USE_DELTA_ACTION" == True ]]; then
   echo "Delta replay mode: $DELTA_REPLAY_MODE"

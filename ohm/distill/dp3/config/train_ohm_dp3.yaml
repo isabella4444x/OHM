@@ -13,6 +13,10 @@ n_action_steps: 1
 future_cond_offsets: [10, 20]
 message: "" # optional suffix to distinguish runs in wandb
 use_delta_action: false  # persisted in checkpoints; must match processed dataset/controller
+with_base: ${task.with_base}
+relative_pose_to_base: ${task.relative_pose_to_base}
+condition_pointcloud_coordinate_frame: ${task.condition_pointcloud_coordinate_frame}
+motion_condition_remaining_coordinate_frame: ${task.motion_condition_remaining_coordinate_frame}
 
 policy:
   _target_: ohm.distill.dp3.policy.dp3.DP3

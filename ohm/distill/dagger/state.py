@@ -108,6 +108,28 @@ class PolicyStateBuilder:
         self.cfg = student_cfg
         self.contract = contract
         self.templates = TemplateLibrary()
+        self.with_base = bool(getattr(student_cfg, "with_base", False))
+        self.relative_pose_to_base = bool(
+            getattr(student_cfg, "relative_pose_to_base", False)
+        )
+        if self.relative_pose_to_base and not self.with_base:
+            raise ValueError("Student relative_pose_to_base=True requires with_base=True")
+        expected_proprio_dim = 64 if self.with_base else 57
+        actual_proprio_dim = int(student_cfg.policy.shape_meta.obs.proprio.shape[0])
+        expected_motion_dim = 62 if self.with_base else 58
+        actual_motion_dim = int(
+            student_cfg.policy.shape_meta.cond.motion_condition.shape[0]
+        )
+        if actual_proprio_dim != expected_proprio_dim:
+            raise ValueError(
+                "Student proprio shape does not match base-pose contract: "
+                f"configured={actual_proprio_dim}, expected={expected_proprio_dim}"
+            )
+        if actual_motion_dim != expected_motion_dim:
+            raise ValueError(
+                "Student motion_condition shape does not match base-pose contract: "
+                f"configured={actual_motion_dim}, expected={expected_motion_dim}"
+            )
 
         obs_pc_total = int(student_cfg.policy.shape_meta.obs.observation_pointcloud.shape[0])
         expected_obs_total = (
@@ -187,7 +209,13 @@ class PolicyStateBuilder:
         }
         camera_pose_np = _numpy(camera_pose)
         metadata = _metadata(env, motion)
-        proprio, _ = _build_proprio(channels, metadata, camera_pose_np)
+        proprio, _ = _build_proprio(
+            channels,
+            metadata,
+            camera_pose_np,
+            with_base=self.with_base,
+            relative_pose_to_base=self.relative_pose_to_base,
+        )
 
         robot_pos_cam, robot_quat_cam = transform_poses_to_camera(
             channels["robot_body_pos_w"], channels["robot_body_quat_w"], camera_pose_np
@@ -224,7 +252,11 @@ class PolicyStateBuilder:
                     "reference_body_quat_w": _numpy(motion.body_quat_w),
                 }
                 motion_condition, _ = _build_motion_condition(
-                    step_channels, metadata, camera_pose_np
+                    step_channels,
+                    metadata,
+                    camera_pose_np,
+                    with_base=self.with_base,
+                    relative_pose_to_base=self.relative_pose_to_base,
                 )
 
                 object_steps = torch.minimum(

@@ -78,6 +78,47 @@ def transform_poses_to_camera(
     return pos_camera.astype(np.float32), matrix_to_quat_xyzw(rot_camera).astype(np.float32)
 
 
+def heading_rotation_from_quat_xyzw(quaternion_xyzw: np.ndarray) -> np.ndarray:
+    """Return the yaw-only local-to-world rotation represented by a base pose."""
+    base_rotation = quat_xyzw_to_matrix(quaternion_xyzw)
+    yaw = np.arctan2(base_rotation[..., 1, 0], base_rotation[..., 0, 0])
+    cosine = np.cos(yaw)
+    sine = np.sin(yaw)
+    heading_rotation = np.zeros((*yaw.shape, 3, 3), dtype=np.float32)
+    heading_rotation[..., 0, 0] = cosine
+    heading_rotation[..., 0, 1] = -sine
+    heading_rotation[..., 1, 0] = sine
+    heading_rotation[..., 1, 1] = cosine
+    heading_rotation[..., 2, 2] = 1.0
+    return heading_rotation
+
+
+def transform_poses_to_base_heading(
+    positions_world: np.ndarray,
+    quaternions_world_xyzw: np.ndarray,
+    base_position_world: np.ndarray,
+    base_quaternion_world_xyzw: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Express poses in the yaw-only heading frame centered at ``base_position_world``."""
+    base_position = np.asarray(base_position_world, dtype=np.float32)
+    heading_rotation = heading_rotation_from_quat_xyzw(base_quaternion_world_xyzw)
+    world_rotation = quat_xyzw_to_matrix(quaternions_world_xyzw)
+    while base_position.ndim < positions_world.ndim:
+        base_position = base_position[..., None, :]
+        heading_rotation = heading_rotation[..., None, :, :]
+    heading_rotation_inv = np.swapaxes(heading_rotation, -1, -2)
+    relative_position = np.einsum(
+        "...ij,...j->...i",
+        heading_rotation_inv,
+        positions_world - base_position,
+    )
+    relative_rotation = heading_rotation_inv @ world_rotation
+    return (
+        relative_position.astype(np.float32),
+        matrix_to_quat_xyzw(relative_rotation).astype(np.float32),
+    )
+
+
 def transform_points_to_camera(points_world: np.ndarray, camera_pose_world_xyzw: np.ndarray) -> np.ndarray:
     camera_pos = camera_pose_world_xyzw[..., :3]
     camera_rot_inv = np.swapaxes(

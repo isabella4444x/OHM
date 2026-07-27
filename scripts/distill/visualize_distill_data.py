@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Replay OHM processed DP3 samples in Viser.
 
-All processed geometry is stored in ego-camera coordinates. With ``--world``
-it is transformed by ``camera_pose`` for display. The red robot cloud is read
-only from ``synthetic_robot_pointcloud.npy``; no URDF is reconstructed here.
+Observation and synthetic-robot point clouds are stored in ego-camera
+coordinates. V5 condition-object point clouds and pose blocks can additionally
+use env-local or pelvis-heading coordinates; every field is composed into the
+selected camera/world display frame from its metadata. The red robot cloud is
+read only from ``synthetic_robot_pointcloud.npy``; no URDF is reconstructed.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ COLORS = {
     "target": (255, 100, 220),
 }
 ENDPOINTS = ("left_wrist", "right_wrist", "left_ankle", "right_ankle")
+POSE_NAMES = ("base", *ENDPOINTS)
 
 
 @dataclass
@@ -69,7 +72,9 @@ def _load_processed_tar(path: Path) -> tuple[list[Sample], dict[str, Any]]:
                 source = archive.extractfile(member)
                 assert source is not None
                 arrays[suffix[:-4]] = np.load(io.BytesIO(source.read()), allow_pickle=False)
-            samples.append(Sample(key, arrays, metadata))
+            # Dataset-level declarations are the canonical fallback, while
+            # trajectory metadata carries per-field layouts and frames.
+            samples.append(Sample(key, arrays, {**dataset_metadata, **metadata}))
     if not samples:
         raise ValueError(f"No processed trajectories found in {path}")
     return samples, dataset_metadata
@@ -133,11 +138,11 @@ def _quat_xyzw_to_matrix(quat: np.ndarray) -> np.ndarray:
     return result
 
 
-def _matrix_to_wxyz(matrix: np.ndarray) -> np.ndarray:
+def _matrices_to_xyzw(matrices: np.ndarray) -> np.ndarray:
     from scipy.spatial.transform import Rotation
 
-    xyzw = Rotation.from_matrix(matrix).as_quat()
-    return np.asarray((xyzw[3], xyzw[0], xyzw[1], xyzw[2]), dtype=np.float32)
+    flat = np.asarray(matrices).reshape(-1, 3, 3)
+    return Rotation.from_matrix(flat).as_quat().reshape(*matrices.shape[:-2], 4).astype(np.float32)
 
 
 def _points_to_world(points: np.ndarray, camera_pose: np.ndarray) -> np.ndarray:
@@ -145,12 +150,125 @@ def _points_to_world(points: np.ndarray, camera_pose: np.ndarray) -> np.ndarray:
     return (np.einsum("tij,tnj->tni", rotation, points) + camera_pose[:, None, :3]).astype(np.float32)
 
 
+def _points_to_camera(points: np.ndarray, camera_pose: np.ndarray) -> np.ndarray:
+    rotation_inv = np.swapaxes(
+        _quat_xyzw_to_matrix(camera_pose[:, 3:7]), -1, -2
+    )
+    return np.einsum(
+        "tij,tnj->tni",
+        rotation_inv,
+        points - camera_pose[:, None, :3],
+    ).astype(np.float32)
+
+
+def _points_from_base_heading(points: np.ndarray, base_pose: np.ndarray) -> np.ndarray:
+    base_rotation = _quat_xyzw_to_matrix(base_pose[:, 3:7])
+    yaw = np.arctan2(base_rotation[:, 1, 0], base_rotation[:, 0, 0])
+    cosine, sine = np.cos(yaw), np.sin(yaw)
+    heading_rotation = np.zeros((len(points), 3, 3), dtype=np.float32)
+    heading_rotation[:, 0, 0] = cosine
+    heading_rotation[:, 0, 1] = -sine
+    heading_rotation[:, 1, 0] = sine
+    heading_rotation[:, 1, 1] = cosine
+    heading_rotation[:, 2, 2] = 1.0
+    return (
+        np.einsum("tij,tnj->tni", heading_rotation, points)
+        + base_pose[:, None, :3]
+    ).astype(np.float32)
+
+
+def _pointcloud_coordinate_frame(metadata: dict[str, Any], field: str) -> str:
+    frames = metadata.get("pointcloud_coordinate_frames", {})
+    if isinstance(frames, dict) and field in frames:
+        return str(frames[field])
+    explicit = metadata.get(f"{field}_coordinate_frame")
+    if explicit is not None:
+        return str(explicit)
+    if field in {"condition_pointcloud", "condition_object_pointcloud"}:
+        return str(metadata.get("condition_pointcloud_coordinate_frame", "ego_camera"))
+    return "ego_camera"
+
+
+def _pointcloud_for_display(
+    points: np.ndarray,
+    field: str,
+    metadata: dict[str, Any],
+    camera_pose: np.ndarray | None,
+    base_pose: np.ndarray | None,
+    *,
+    world: bool,
+) -> np.ndarray:
+    coordinate_frame = _pointcloud_coordinate_frame(metadata, field)
+    if coordinate_frame == "ego_camera":
+        if world:
+            if camera_pose is None:
+                raise KeyError(f"{field} uses ego_camera but camera_pose.npy is missing")
+            return _points_to_world(points, camera_pose)
+        return points
+
+    if coordinate_frame == "pelvis_heading":
+        if base_pose is None:
+            raise KeyError(
+                f"{field} uses pelvis_heading but proprio_layout has no base pose"
+            )
+        env_points = _points_from_base_heading(points, base_pose)
+    elif coordinate_frame in {"env_local", "world"}:
+        env_points = points
+    else:
+        raise ValueError(
+            f"Unsupported point-cloud coordinate frame {coordinate_frame!r} for {field!r}"
+        )
+
+    if world:
+        return env_points
+    if camera_pose is None:
+        raise KeyError(
+            f"{field} uses {coordinate_frame}, but camera_pose.npy is required "
+            "to display it in camera coordinates"
+        )
+    return _points_to_camera(env_points, camera_pose)
+
+
 def _poses_to_world(poses: np.ndarray, camera_pose: np.ndarray) -> np.ndarray:
     output = poses.copy()
     camera_rotation = _quat_xyzw_to_matrix(camera_pose[:, 3:7])
     local_rotation = _quat_xyzw_to_matrix(poses[:, 3:7])
     output[:, :3] = np.einsum("tij,tj->ti", camera_rotation, poses[:, :3]) + camera_pose[:, :3]
-    output[:, 3:7] = np.stack([_matrix_to_wxyz(r)[[1, 2, 3, 0]] for r in camera_rotation @ local_rotation])
+    output[:, 3:7] = _matrices_to_xyzw(camera_rotation @ local_rotation)
+    return output
+
+
+def _poses_to_camera(poses: np.ndarray, camera_pose: np.ndarray) -> np.ndarray:
+    output = poses.copy()
+    camera_rotation_inv = np.swapaxes(
+        _quat_xyzw_to_matrix(camera_pose[:, 3:7]), -1, -2
+    )
+    local_rotation = _quat_xyzw_to_matrix(poses[:, 3:7])
+    output[:, :3] = np.einsum(
+        "tij,tj->ti", camera_rotation_inv, poses[:, :3] - camera_pose[:, :3]
+    )
+    output[:, 3:7] = _matrices_to_xyzw(camera_rotation_inv @ local_rotation)
+    return output
+
+
+def _poses_from_base_heading(poses: np.ndarray, base_pose: np.ndarray) -> np.ndarray:
+    output = poses.copy()
+    base_rotation = _quat_xyzw_to_matrix(base_pose[:, 3:7])
+    yaw = np.arctan2(base_rotation[:, 1, 0], base_rotation[:, 0, 0])
+    cosine, sine = np.cos(yaw), np.sin(yaw)
+    heading_rotation = np.zeros((len(poses), 3, 3), dtype=np.float32)
+    heading_rotation[:, 0, 0] = cosine
+    heading_rotation[:, 0, 1] = -sine
+    heading_rotation[:, 1, 0] = sine
+    heading_rotation[:, 1, 1] = cosine
+    heading_rotation[:, 2, 2] = 1.0
+    output[:, :3] = (
+        np.einsum("tij,tj->ti", heading_rotation, poses[:, :3])
+        + base_pose[:, :3]
+    )
+    output[:, 3:7] = _matrices_to_xyzw(
+        heading_rotation @ _quat_xyzw_to_matrix(poses[:, 3:7])
+    )
     return output
 
 
@@ -158,9 +276,49 @@ def _pose_blocks(array: np.ndarray, layout: dict[str, Any]) -> dict[str, np.ndar
     slices = layout.get("slices", {})
     return {
         name: array[:, int(slices[name][0]):int(slices[name][1])]
-        for name in ENDPOINTS
+        for name in POSE_NAMES
         if name in slices and int(slices[name][1]) - int(slices[name][0]) == 7
     }
+
+
+def _pose_blocks_for_display(
+    blocks: dict[str, np.ndarray],
+    layout: dict[str, Any],
+    camera_pose: np.ndarray | None,
+    *,
+    world: bool,
+) -> dict[str, np.ndarray]:
+    coordinate_frames = layout.get("pose_coordinate_frames", {})
+    default_frame = str(layout.get("coordinate_frame", "ego_camera"))
+    base_pose = blocks.get("base")
+    output: dict[str, np.ndarray] = {}
+    for name, pose in blocks.items():
+        coordinate_frame = str(coordinate_frames.get(name, default_frame))
+        if coordinate_frame == "ego_camera":
+            output[name] = _poses_to_world(pose, camera_pose) if world else pose
+            continue
+        if coordinate_frame == "pelvis_heading":
+            if base_pose is None:
+                raise ValueError(
+                    f"Pose block {name!r} uses pelvis_heading but layout has no base pose"
+                )
+            pose_env = _poses_from_base_heading(pose, base_pose)
+        elif coordinate_frame == "env_local":
+            pose_env = pose
+        else:
+            raise ValueError(
+                f"Unsupported pose coordinate frame {coordinate_frame!r} for {name!r}"
+            )
+        if world:
+            output[name] = pose_env
+        else:
+            if camera_pose is None:
+                raise KeyError(
+                    "camera_pose.npy is required to display env-local/pelvis-heading poses "
+                    "in camera coordinates"
+                )
+            output[name] = _poses_to_camera(pose_env, camera_pose)
+    return output
 
 
 def _segments(paths: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
@@ -207,12 +365,12 @@ class DistillVisualizer:
         self.actual_frames = {
             name: self.server.scene.add_frame(
                 f"/frames/actual/{name}", axes_length=0.045, axes_radius=0.0018
-            ) for name in ENDPOINTS
+            ) for name in POSE_NAMES
         }
         self.target_frames = {
             name: self.server.scene.add_frame(
                 f"/frames/target/{name}", axes_length=0.065, axes_radius=0.0025
-            ) for name in ENDPOINTS
+            ) for name in POSE_NAMES
         }
         self.actual_path = self.server.scene.add_line_segments(
             "/trajectory/actual", points=np.zeros((0, 2, 3)), colors=np.zeros((0, 2, 3), np.uint8), line_width=1.5
@@ -269,17 +427,51 @@ class DistillVisualizer:
         actions = arrays.get("actions")
         if actions is None or len(actions) != length:
             raise KeyError(f"{sample.key} must contain one actions row per frame")
-        actual = _pose_blocks(arrays["proprio"], metadata.get("proprio_layout", {}))
-        target = _pose_blocks(arrays["motion_condition"], metadata.get("motion_condition_layout", {}))
-        if self.world:
-            if camera is None:
-                raise KeyError("--world requires camera_pose.npy")
-            observation = _points_to_world(observation, camera)
-            robot = _points_to_world(robot, camera)
-            object_pc = _points_to_world(object_pc, camera)
-            terrain_pc = _points_to_world(terrain_pc, camera)
-            actual = {name: _poses_to_world(pose, camera) for name, pose in actual.items()}
-            target = {name: _poses_to_world(pose, camera) for name, pose in target.items()}
+        if self.world and camera is None:
+            raise KeyError("--world requires camera_pose.npy")
+        proprio_layout = metadata.get("proprio_layout", {})
+        motion_layout = metadata.get("motion_condition_layout", {})
+        actual_raw = _pose_blocks(arrays["proprio"], proprio_layout)
+        target_raw = _pose_blocks(arrays["motion_condition"], motion_layout)
+        base_pose = actual_raw.get("base")
+        actual = _pose_blocks_for_display(
+            actual_raw, proprio_layout, camera, world=self.world
+        )
+        target = _pose_blocks_for_display(
+            target_raw, motion_layout, camera, world=self.world
+        )
+        observation = _pointcloud_for_display(
+            observation,
+            "observation_pointcloud",
+            metadata,
+            camera,
+            base_pose,
+            world=self.world,
+        )
+        robot = _pointcloud_for_display(
+            robot,
+            "synthetic_robot_pointcloud",
+            metadata,
+            camera,
+            base_pose,
+            world=self.world,
+        )
+        object_pc = _pointcloud_for_display(
+            object_pc,
+            "condition_object_pointcloud",
+            metadata,
+            camera,
+            base_pose,
+            world=self.world,
+        )
+        terrain_pc = _pointcloud_for_display(
+            terrain_pc,
+            "condition_terrain_pointcloud",
+            metadata,
+            camera,
+            base_pose,
+            world=self.world,
+        )
         self.data = {
             "key": sample.key, "length": length, "camera": camera,
             "observation": observation, "robot": robot, "object": object_pc,

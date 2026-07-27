@@ -393,6 +393,10 @@ def _read_processed_tar(
                 },
                 episode_metadata,
                 reference_camera,
+                with_base=bool(episode_metadata.get("with_base", False)),
+                relative_pose_to_base=bool(
+                    episode_metadata.get("relative_pose_to_base", False)
+                ),
             )
             training_motion = loaded["motion_condition"][:-1]
             training_points = loaded["condition_pointcloud"][:-1]

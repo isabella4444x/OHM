@@ -1,11 +1,15 @@
 name: ohm_processed
 task_name: ohm_processed
 use_synthetic_robot_pointcloud: true
+with_base: true
+relative_pose_to_base: true
+condition_pointcloud_coordinate_frame: pelvis_heading
+motion_condition_remaining_coordinate_frame: pelvis_heading
 
 shape_meta:
   obs:
     proprio:
-      shape: [57]
+      shape: ["${eval:'64 if ${task.with_base} else 57'}"]
       type: low_dim
     observation_pointcloud:
       shape: [2048, 3]
@@ -15,7 +19,7 @@ shape_meta:
       type: point_cloud
   cond:
     motion_condition:
-      shape: [58]
+      shape: ["${eval:'62 if ${task.with_base} else 58'}"]
       type: low_dim
     condition_pointcloud:
       shape: [1024, 3]
@@ -41,3 +45,5 @@ dataset:
   action_clip: [-10.0, 10.0]
   use_synthetic_robot_pointcloud: ${task.use_synthetic_robot_pointcloud}
   expected_use_delta_action: ${use_delta_action}
+  expected_with_base: ${task.with_base}
+  expected_relative_pose_to_base: ${task.relative_pose_to_base}

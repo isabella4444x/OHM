@@ -27,7 +27,7 @@ REQUIRED_FIELDS = (
     "condition_pointcloud",
 )
 OPTIONAL_FIELDS = ("action_loss_mask", "synthetic_robot_pointcloud")
-CACHE_VERSION = 2
+CACHE_VERSION = 5
 
 
 def _resolve_shards(patterns: str | Sequence[str] | ListConfig) -> list[Path]:
@@ -59,6 +59,8 @@ class OHMDP3Dataset(BaseDataset):
         cache_dir: str | None = None,
         use_synthetic_robot_pointcloud: bool = True,
         expected_use_delta_action: bool | None = None,
+        expected_with_base: bool | None = None,
+        expected_relative_pose_to_base: bool | None = None,
     ) -> None:
         self.horizon = int(horizon)
         self.pad_before = int(pad_before)
@@ -75,9 +77,22 @@ class OHMDP3Dataset(BaseDataset):
         self.use_delta_action = (
             None if expected_use_delta_action is None else bool(expected_use_delta_action)
         )
+        self.with_base = None if expected_with_base is None else bool(expected_with_base)
+        self.relative_pose_to_base = (
+            None
+            if expected_relative_pose_to_base is None
+            else bool(expected_relative_pose_to_base)
+        )
+        if self.relative_pose_to_base and not self.with_base:
+            raise ValueError("expected_relative_pose_to_base=True requires expected_with_base=True")
 
         shards = _resolve_shards(shard_pattern)
-        self._validate_action_contract(shards, self.use_delta_action)
+        self._validate_dataset_contract(
+            shards,
+            self.use_delta_action,
+            self.with_base,
+            self.relative_pose_to_base,
+        )
         cache_base = Path(cache_dir).expanduser() if cache_dir else shards[0].parent / ".ohm_dp3_cache"
         signature = json.dumps(
             [(str(path), path.stat().st_size, path.stat().st_mtime_ns) for path in shards],
@@ -97,6 +112,23 @@ class OHMDP3Dataset(BaseDataset):
         if not self.episodes:
             raise RuntimeError("No episodes found in processed OHM data")
         self.contract = self._validate_contract()
+        expected_proprio_shape = (64 if self.with_base else 57,)
+        expected_motion_shape = (62 if self.with_base else 58,)
+        if self.with_base is not None and self.contract["proprio"] != expected_proprio_shape:
+            raise ValueError(
+                "Processed proprio shape does not match base-pose contract: "
+                f"with_base={self.with_base}, actual={self.contract['proprio']}, "
+                f"expected={expected_proprio_shape}"
+            )
+        if (
+            self.with_base is not None
+            and self.contract["motion_condition"] != expected_motion_shape
+        ):
+            raise ValueError(
+                "Processed motion_condition shape does not match base-pose contract: "
+                f"with_base={self.with_base}, actual={self.contract['motion_condition']}, "
+                f"expected={expected_motion_shape}"
+            )
         if self.use_synthetic_robot_pointcloud and "synthetic_robot_pointcloud" not in self.contract:
             raise KeyError("Dataset config enables synthetic robot PC, but the processed tar has none")
 
@@ -114,37 +146,47 @@ class OHMDP3Dataset(BaseDataset):
         self.index = self._build_index(self._train_episode_ids)
 
     @staticmethod
-    def _validate_action_contract(
-        shards: list[Path], expected_use_delta_action: bool | None
+    def _validate_dataset_contract(
+        shards: list[Path],
+        expected_use_delta_action: bool | None,
+        expected_with_base: bool | None,
+        expected_relative_pose_to_base: bool | None,
     ) -> None:
-        if expected_use_delta_action is None:
+        if (
+            expected_use_delta_action is None
+            and expected_with_base is None
+            and expected_relative_pose_to_base is None
+        ):
             return
-        expected_type = (
-            "joint_position_delta_action" if expected_use_delta_action else "absolute_action"
-        )
         for shard in shards:
             with tarfile.open(shard, "r:*") as archive:
                 try:
                     member = archive.getmember("_dataset_metadata.json")
                 except KeyError as error:
                     raise KeyError(
-                        f"{shard} has no _dataset_metadata.json; cannot validate action contract"
+                        f"{shard} has no _dataset_metadata.json; cannot validate dataset contract"
                     ) from error
                 source = archive.extractfile(member)
                 if source is None:
                     raise IOError(f"Could not read action metadata from {shard}")
                 metadata = json.load(source)
-            actual_delta = bool(metadata.get("use_delta_action", False))
-            actual_type = metadata.get(
-                "action_type",
-                "joint_position_delta_action" if actual_delta else "absolute_action",
-            )
-            if actual_delta != expected_use_delta_action or actual_type != expected_type:
-                raise ValueError(
-                    "Training action contract mismatch: "
-                    f"config use_delta_action={expected_use_delta_action}, but {shard} declares "
-                    f"use_delta_action={actual_delta}, action_type={actual_type!r}."
+            if expected_use_delta_action is not None:
+                expected_type = (
+                    "joint_position_delta_action"
+                    if expected_use_delta_action
+                    else "absolute_action"
                 )
+                actual_delta = bool(metadata.get("use_delta_action", False))
+                actual_type = metadata.get(
+                    "action_type",
+                    "joint_position_delta_action" if actual_delta else "absolute_action",
+                )
+                if actual_delta != expected_use_delta_action or actual_type != expected_type:
+                    raise ValueError(
+                        "Training action contract mismatch: "
+                        f"config use_delta_action={expected_use_delta_action}, but {shard} declares "
+                        f"use_delta_action={actual_delta}, action_type={actual_type!r}."
+                    )
             if expected_use_delta_action:
                 delta_contract = (
                     metadata.get("action_units"),
@@ -163,6 +205,49 @@ class OHMDP3Dataset(BaseDataset):
                         "Training delta-action schema is obsolete or incomplete: "
                         f"{shard} declares {delta_contract}, expected "
                         f"{expected_delta_contract}. Reprocess the raw rollouts."
+                    )
+            actual_with_base = bool(metadata.get("with_base", False))
+            actual_relative = bool(metadata.get("relative_pose_to_base", False))
+            actual_condition_pc_frame = metadata.get(
+                "condition_pointcloud_coordinate_frame",
+                "ego_camera",
+            )
+            actual_motion_remaining_frame = metadata.get(
+                "motion_condition_remaining_coordinate_frame",
+                "ego_camera",
+            )
+            if (
+                expected_with_base is not None
+                and actual_with_base != expected_with_base
+            ):
+                raise ValueError(
+                    "Training base-pose contract mismatch: "
+                    f"config with_base={expected_with_base}, but {shard} declares "
+                    f"with_base={actual_with_base}."
+                )
+            if (
+                expected_relative_pose_to_base is not None
+                and actual_relative != expected_relative_pose_to_base
+            ):
+                raise ValueError(
+                    "Training relative-pose contract mismatch: "
+                    f"config relative_pose_to_base={expected_relative_pose_to_base}, "
+                    f"but {shard} declares relative_pose_to_base={actual_relative}."
+                )
+            if expected_relative_pose_to_base:
+                if actual_condition_pc_frame != "pelvis_heading":
+                    raise ValueError(
+                        "Training condition-pointcloud frame mismatch: "
+                        "relative_pose_to_base=True requires pelvis_heading, but "
+                        f"{shard} declares {actual_condition_pc_frame!r}. Reprocess the data."
+                    )
+                if actual_motion_remaining_frame != "pelvis_heading":
+                    raise ValueError(
+                        "Training motion-condition frame mismatch: "
+                        "relative_pose_to_base=True requires remaining tracked-body "
+                        "positions in pelvis_heading, but "
+                        f"{shard} declares {actual_motion_remaining_frame!r}. "
+                        "Reprocess the data."
                     )
 
     @staticmethod

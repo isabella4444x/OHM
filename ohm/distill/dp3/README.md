@@ -5,9 +5,22 @@ WebDataset-style tar files.
 
 ## Data contract
 
-- observation: `proprio` `(T,57)` and camera `observation_pointcloud` `(T,2048,3)`
-- reference condition: `motion_condition` `(T,58)` and `condition_pointcloud` `(T,1024,3)`
+- observation: `proprio` `(T,64)` and camera `observation_pointcloud` `(T,2048,3)`
+- reference condition: `motion_condition` `(T,62)` and `condition_pointcloud` `(T,1024,3)`
 - target: expert `actions` `(T,29)` with `action_loss_mask`
+
+The default base-pose contract uses `WITH_BASE=True` and
+`RELATIVE_POSE_TO_BASE=True`:
+
+- `proprio`: pelvis pose 7, four wrist/ankle poses 28, joint positions 29.
+- `motion_condition`: pelvis pose 7, four wrist/ankle poses 28, and the
+  positions of the nine remaining tracked bodies 27.
+- Pelvis poses are env-local XYZW poses. Wrist/ankle poses are relative to the
+  corresponding actual/reference pelvis yaw-only heading frame. Point clouds
+  and remaining tracked-body positions stay in the ego-camera frame.
+
+Set both switches to `False` to retain the legacy `(57,58)` contract. Setting
+`RELATIVE_POSE_TO_BASE=True` without `WITH_BASE=True` is rejected.
 
 The action representation is selected consistently across processing, training,
 and evaluation with `USE_DELTA_ACTION`:
@@ -27,15 +40,11 @@ and `delta_action_reference`. Training and evaluation reject mismatched
 datasets/checkpoints/controllers instead of silently applying the wrong action
 semantics.
 
-`motion_condition` is reference-trajectory data, not measured robot state. Its
-layout is left/right wrist pose, left/right ankle pose, then the positions of
-the remaining tracked bodies. The exact slices and body names are recorded in
-each episode's `motion_condition_layout` metadata.
-
-All geometric inputs are expressed in the ego-camera frame: motion poses,
-object/terrain condition clouds, depth observation clouds, and synthetic robot
-clouds. `pointcloud_utils.py` owns pose conversion, template loading, FPS, and
-the `build_condition_pointcloud` / `build_robot_pointcloud` implementations.
+`motion_condition` is reference-trajectory data, not measured robot state. The
+exact slices, body names, and per-pose coordinate frames are recorded in each
+episode's `motion_condition_layout` metadata. `pointcloud_utils.py` owns pose
+conversion, template loading, FPS, and the `build_condition_pointcloud` /
+`build_robot_pointcloud` implementations.
 
 The synthetic robot cloud is built from actual robot link poses and per-link
 URDF/NPZ surface templates. It is an optional observation source, not a
@@ -55,9 +64,11 @@ decompressing the tar.
 ```bash
 INPUT_DIR=data/collect/raw/woodchair_002_w_hands \
 OUTPUT=data/collect/processed/woodchair_002_w_hands/data.tar \
+WITH_BASE=True RELATIVE_POSE_TO_BASE=True \
 bash scripts/collect/run_process_distill_data.sh
 
 OHM_DP3_DATA=/home/salty/OHM/data/collect/processed/woodchair_002_w_hands/data.tar \
+WITH_BASE=True RELATIVE_POSE_TO_BASE=True \
 NUM_GPUS=1 MIXED_PRECISION=no \
 bash scripts/distill/train_ddp.sh
 ```

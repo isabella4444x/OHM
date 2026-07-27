@@ -42,23 +42,83 @@ def _camera_points_to_env(points: np.ndarray, camera_pose: np.ndarray | None) ->
     return points @ rotation.T + camera_pose[:3]
 
 
+def _pelvis_heading_points_to_env(
+    points: np.ndarray,
+    base_pose: np.ndarray,
+) -> np.ndarray:
+    base_rotation = _quat_xyzw_to_matrix(base_pose[3:7])
+    yaw = float(np.arctan2(base_rotation[1, 0], base_rotation[0, 0]))
+    cosine, sine = np.cos(yaw), np.sin(yaw)
+    heading_rotation = np.array(
+        [
+            [cosine, -sine, 0.0],
+            [sine, cosine, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float32,
+    )
+    return points @ heading_rotation.T + base_pose[:3]
+
+
 def _valid_points(points: np.ndarray) -> np.ndarray:
     points = points.reshape(-1, 3).copy()
     valid = np.isfinite(points).all(axis=-1) & (np.linalg.norm(points, axis=-1) > 1e-6)
     return points[valid]
 
 
-def _visualize_camera_frame_points(
+_CAMERA_POINTCLOUD_FIELDS = frozenset(
+    {
+        "observation_pointcloud",
+        "condition_pointcloud",
+        "condition_object_pointcloud",
+        "condition_terrain_pointcloud",
+        "synthetic_robot_pointcloud",
+    }
+)
+
+
+def _pointcloud_coordinate_frame(metadata: dict, field: str) -> str:
+    """Resolve one point cloud's frame without relying on mixed pose metadata."""
+    frames = metadata.get("pointcloud_coordinate_frames", {})
+    if isinstance(frames, dict) and field in frames:
+        return str(frames[field])
+    explicit = metadata.get(f"{field}_coordinate_frame")
+    if explicit is not None:
+        return str(explicit)
+    # Older OHM files without per-field declarations used the ego-camera
+    # x-forward/y-left/z-up frame.
+    if field in _CAMERA_POINTCLOUD_FIELDS:
+        return "ego_camera"
+    return str(metadata.get("coordinate_frame", "unknown"))
+
+
+def _visualize_pointcloud(
     points: np.ndarray,
     sensor_pose: np.ndarray | None,
+    base_pose: np.ndarray | None,
     xy_offset: np.ndarray,
     *,
-    to_world: bool = True,
+    coordinate_frame: str,
+    transform_camera_frame: bool,
 ) -> np.ndarray:
-    if to_world:
+    if coordinate_frame == "ego_camera":
+        if not transform_camera_frame or sensor_pose is None:
+            return points
         points = _camera_points_to_env(points, sensor_pose)
-    points[..., :2] -= xy_offset[:2]
-    return points
+        points[..., :2] -= xy_offset[:2]
+        return points
+    if coordinate_frame == "pelvis_heading":
+        if base_pose is None:
+            raise ValueError(
+                "A pelvis-heading point cloud requires the actual pelvis/base pose"
+            )
+        points = _pelvis_heading_points_to_env(points, base_pose)
+        points[..., :2] -= xy_offset[:2]
+        return points
+    if coordinate_frame in {"env_local", "world"}:
+        points[..., :2] -= xy_offset[:2]
+        return points
+    raise ValueError(f"Unsupported point-cloud coordinate frame {coordinate_frame!r}")
 
 
 def _sensor_pose_for_frame(channels: dict[str, np.ndarray], frame: int) -> np.ndarray | None:
@@ -73,6 +133,32 @@ def _sensor_pose_for_frame(channels: dict[str, np.ndarray], frame: int) -> np.nd
     sensor_quat = channels.get("ego_sensor_quat_w")
     if sensor_pos is not None and sensor_quat is not None:
         return np.concatenate([sensor_pos[frame], sensor_quat[frame]], axis=0)
+    return None
+
+
+def _base_pose_for_frame(
+    channels: dict[str, np.ndarray],
+    metadata: dict,
+    frame: int,
+) -> np.ndarray | None:
+    positions, quaternions, _ = _actual_robot_body_fields(channels)
+    body_names = [str(name) for name in metadata.get("body_names", [])]
+    base_name = str(metadata.get("base_body_name", "pelvis"))
+    if positions is not None and quaternions is not None and body_names:
+        normalized = [name.rsplit("/", 1)[-1] for name in body_names]
+        try:
+            index = normalized.index(base_name.rsplit("/", 1)[-1])
+        except ValueError:
+            index = -1
+        if 0 <= index < positions.shape[1]:
+            return np.concatenate(
+                [positions[frame, index], quaternions[frame, index]],
+                axis=0,
+            ).astype(np.float32)
+
+    root_state = channels.get("robot_root_state")
+    if root_state is not None and root_state.shape[-1] >= 7:
+        return np.asarray(root_state[frame, :7], dtype=np.float32)
     return None
 
 
@@ -220,7 +306,7 @@ class RolloutReplay:
             )
             self.align_xy_checkbox = self.server.gui.add_checkbox("Align XY To Origin", initial_value=True)
             self.transform_camera_pc_checkbox = self.server.gui.add_checkbox(
-                "Transform Camera PC", initial_value=True
+                "Transform Camera-frame PCs", initial_value=True
             )
             self.show_camera_frame_pc_checkbox = self.server.gui.add_checkbox(
                 "Show Camera-frame PC", initial_value=False
@@ -319,7 +405,7 @@ class RolloutReplay:
 
         observation_pointcloud = channels.get("observation_pointcloud")
         sensor_pose = _sensor_pose_for_frame(channels, frame)
-        camera_frame_data = episode.metadata.get("coordinate_frame") == "ego_camera"
+        base_pose = _base_pose_for_frame(channels, episode.metadata, frame)
         if sensor_pose is not None:
             camera_position = sensor_pose[:3].copy()
             camera_position[:2] -= xy_offset[:2]
@@ -338,11 +424,15 @@ class RolloutReplay:
             self.camera_frame_pointcloud.colors = np.tile(
                 np.array([[80, 210, 255]], np.uint8), (points.shape[0], 1)
             )
-            points = _visualize_camera_frame_points(
+            points = _visualize_pointcloud(
                 points,
                 sensor_pose,
+                base_pose,
                 xy_offset,
-                to_world=bool(self.transform_camera_pc_checkbox.value),
+                coordinate_frame=_pointcloud_coordinate_frame(
+                    episode.metadata, "observation_pointcloud"
+                ),
+                transform_camera_frame=bool(self.transform_camera_pc_checkbox.value),
             )
             self.observation_pointcloud.points = points
             self.observation_pointcloud.colors = np.tile(
@@ -356,11 +446,15 @@ class RolloutReplay:
         condition_object_pointcloud = channels.get("condition_object_pointcloud")
         if condition_object_pointcloud is not None:
             points = _valid_points(condition_object_pointcloud[frame])
-            points = _visualize_camera_frame_points(
+            points = _visualize_pointcloud(
                 points,
                 sensor_pose,
+                base_pose,
                 xy_offset,
-                to_world=camera_frame_data,
+                coordinate_frame=_pointcloud_coordinate_frame(
+                    episode.metadata, "condition_object_pointcloud"
+                ),
+                transform_camera_frame=bool(self.transform_camera_pc_checkbox.value),
             )
             self.condition_object_pointcloud.points = points
             self.condition_object_pointcloud.colors = np.tile(
@@ -373,11 +467,15 @@ class RolloutReplay:
         condition_terrain_pointcloud = channels.get("condition_terrain_pointcloud")
         if condition_terrain_pointcloud is not None:
             points = _valid_points(condition_terrain_pointcloud[frame])
-            points = _visualize_camera_frame_points(
+            points = _visualize_pointcloud(
                 points,
                 sensor_pose,
+                base_pose,
                 xy_offset,
-                to_world=camera_frame_data,
+                coordinate_frame=_pointcloud_coordinate_frame(
+                    episode.metadata, "condition_terrain_pointcloud"
+                ),
+                transform_camera_frame=bool(self.transform_camera_pc_checkbox.value),
             )
             self.condition_terrain_pointcloud.points = points
             self.condition_terrain_pointcloud.colors = np.tile(
@@ -390,11 +488,15 @@ class RolloutReplay:
         synthetic_robot_pointcloud = channels.get("synthetic_robot_pointcloud")
         if synthetic_robot_pointcloud is not None:
             points = _valid_points(synthetic_robot_pointcloud[frame])
-            points = _visualize_camera_frame_points(
+            points = _visualize_pointcloud(
                 points,
                 sensor_pose,
+                base_pose,
                 xy_offset,
-                to_world=camera_frame_data,
+                coordinate_frame=_pointcloud_coordinate_frame(
+                    episode.metadata, "synthetic_robot_pointcloud"
+                ),
+                transform_camera_frame=bool(self.transform_camera_pc_checkbox.value),
             )
             self.synthetic_robot_pointcloud.points = points
             self.synthetic_robot_pointcloud.colors = np.tile(
@@ -411,7 +513,7 @@ class RolloutReplay:
         self.info.value = (
             f"trajectory={self.episode_index}/{len(self.episodes) - 1} frame={frame}/{self._length() - 1} "
             f"length={self._length()} end={reason} actual_bodies={actual_source} "
-            f"condition_frame={episode.metadata.get('coordinate_frame', 'unknown')} "
+            f"pc_frame={_pointcloud_coordinate_frame(episode.metadata, 'observation_pointcloud')} "
             f"robot_pc={episode.metadata.get('robot_pointcloud_mode', 'n/a')} {camera_info}"
         )
 

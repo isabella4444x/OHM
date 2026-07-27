@@ -14,7 +14,7 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
 
-DATASET_NAME="${DATASET_NAME:-test_new_raycaster_woodchair_002_w_hands_contact_dr}"
+DATASET_NAME="${DATASET_NAME:-V5_sub3_largebox_003_w_hands_contact_dr}"
 EPISODE="${EPISODE:-data/collect/processed/$DATASET_NAME/data.tar}"
 ROBOT_URDF="${ROBOT_URDF:-assets/robots/g1/main_mesh_collision_halfspherehand.urdf}"
 FPS="${FPS:-50}"

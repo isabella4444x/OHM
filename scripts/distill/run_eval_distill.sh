@@ -14,7 +14,7 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
 
-CHECKPOINT="${CHECKPOINT:-logs/dp3/2026.07.21/14.41.11_train_ohm_dp3_ohm_processed/checkpoints/epoch=0176-val_loss=0.005.ckpt}"
+CHECKPOINT="${CHECKPOINT:-logs/dp3/2026.07.27/10.08.16_train_ohm_dp3_ohm_processed/checkpoints/latest.ckpt}"
 NUM_ENVS="${NUM_ENVS:-4}"
 NUM_EVAL_STEPS="${NUM_EVAL_STEPS:-500}"
 DEVICE="${DEVICE:-}"
@@ -57,8 +57,8 @@ ROBOT_POINTCLOUD_PATH="${ROBOT_POINTCLOUD_PATH:-assets/robots/g1/pointclouds/mai
 ROBOT_POINTCLOUD_MODE="${ROBOT_POINTCLOUD_MODE:-}"
 USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
 case "${USE_DELTA_ACTION,,}" in
-  true|1|yes|y) DEFAULT_DATASET_NAME=V2_sub3_largebox_003_w_hands_contact_dr_delta ;;
-  false|0|no|n) DEFAULT_DATASET_NAME=V2_sub3_largebox_003_w_hands_contact_dr ;;
+  true|1|yes|y) DEFAULT_DATASET_NAME=V5_sub3_largebox_003_w_hands_contact_dr_delta ;;
+  false|0|no|n) DEFAULT_DATASET_NAME=V5_sub3_largebox_003_w_hands_contact_dr ;;
   *) echo "USE_DELTA_ACTION must be true/false or 1/0" >&2; exit 2 ;;
 esac
 DATASET_NAME="${DATASET_NAME:-$DEFAULT_DATASET_NAME}"
@@ -68,6 +68,8 @@ METRICS_JSON="${METRICS_JSON:-}"
 DISTRIBUTION_DUMP_NPZ="${DISTRIBUTION_DUMP_NPZ:-}"
 DISTRIBUTION_DUMP_MAX_SAMPLES="${DISTRIBUTION_DUMP_MAX_SAMPLES:-512}"
 NO_EMA="${NO_EMA:-False}"
+WITH_BASE="${WITH_BASE:-}"
+RELATIVE_POSE_TO_BASE="${RELATIVE_POSE_TO_BASE:-}"
 
 OBJECT_SCALE_RANGE="${OBJECT_SCALE_RANGE:-(0.9,1.1)}"
 OBJECT_MASS_SCALE_RANGE="${OBJECT_MASS_SCALE_RANGE:-[0.9,1.1]}"
@@ -183,6 +185,20 @@ ARGS=(
 [[ -n "$ROBOT_POINTCLOUD_PATH" ]] && ARGS+=(--robot-pointcloud-path "$ROBOT_POINTCLOUD_PATH")
 [[ -n "$ROBOT_POINTCLOUD_MODE" ]] && ARGS+=(--robot-pointcloud-mode "$ROBOT_POINTCLOUD_MODE")
 [[ -n "$METRICS_JSON" ]] && ARGS+=(--metrics-json "$METRICS_JSON")
+if [[ -n "$WITH_BASE" ]]; then
+  case "${WITH_BASE,,}" in
+    true|1|yes|y|on) ARGS+=(--with-base) ;;
+    false|0|no|n|off) ARGS+=(--no-with-base) ;;
+    *) echo "WITH_BASE must be empty or a boolean" >&2; exit 2 ;;
+  esac
+fi
+if [[ -n "$RELATIVE_POSE_TO_BASE" ]]; then
+  case "${RELATIVE_POSE_TO_BASE,,}" in
+    true|1|yes|y|on) ARGS+=(--relative-pose-to-base) ;;
+    false|0|no|n|off) ARGS+=(--no-relative-pose-to-base) ;;
+    *) echo "RELATIVE_POSE_TO_BASE must be empty or a boolean" >&2; exit 2 ;;
+  esac
+fi
 if [[ -n "$DISTRIBUTION_DUMP_NPZ" ]]; then
   ARGS+=(
     --distribution-dump-npz "$DISTRIBUTION_DUMP_NPZ"
@@ -232,6 +248,7 @@ echo "Dataset name: $DATASET_NAME"
 echo "Student distill data: $OHM_DP3_DATA"
 echo "DP3 checkpoint: $CHECKPOINT"
 echo "Action mode: $([[ "$USE_DELTA_ACTION" == True ]] && echo joint_position_delta_action || echo absolute_action)"
+echo "Base-pose contract override: with_base=${WITH_BASE:-from checkpoint}; relative_pose_to_base=${RELATIVE_POSE_TO_BASE:-from checkpoint}"
 echo "Initial state: motion/reference start (start_at_timestep_zero_prob=$START_AT_TIMESTEP_ZERO_PROB)"
 echo "Motion file: $MOTION_FILE"
 echo "Object URDF: $OBJECT_URDF_FILE"

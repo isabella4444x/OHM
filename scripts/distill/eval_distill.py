@@ -35,6 +35,7 @@ from ohm.collect.process import (
     _as_object_pose,
     _build_motion_condition,
     _build_proprio,
+    _find_body_index,
 )
 from ohm.distill.dp3.pointcloud_utils import (
     TemplateLibrary,
@@ -42,6 +43,7 @@ from ohm.distill.dp3.pointcloud_utils import (
     build_robot_pointcloud,
     matrix_to_quat_xyzw,
     quat_xyzw_to_matrix,
+    transform_poses_to_base_heading,
     transform_poses_to_camera,
 )
 from ohm.rl.config_values.experiment import AnnotatedExperimentConfig
@@ -57,6 +59,17 @@ DEFAULT_ROBOT_PC_PATH = Path("assets/robots/g1/main_mesh_collision_halfspherehan
 
 
 OmegaConf.register_new_resolver("eval", eval, replace=True)
+
+
+def _parse_bool(value: str | bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "y", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "n", "off"}:
+        return False
+    raise argparse.ArgumentTypeError(f"Expected a boolean value, got {value!r}")
 
 
 def _set_all_seed(seed: int | None) -> None:
@@ -182,6 +195,39 @@ def _resolve_delta_action_mode(
             )
         return expected
     return False
+
+
+def _resolve_base_pose_contract(
+    cli_with_base: bool | None,
+    cli_relative_pose_to_base: bool | None,
+    cfg: Any,
+    student_metadata: dict[str, Any],
+) -> tuple[bool, bool]:
+    def resolve(name: str, cli_value: bool | None) -> bool:
+        declared: list[tuple[str, bool]] = []
+        checkpoint_value = OmegaConf.select(cfg, name)
+        declared.append(
+            ("checkpoint", False if checkpoint_value is None else bool(checkpoint_value))
+        )
+        if name in student_metadata:
+            declared.append(("processed dataset", bool(student_metadata[name])))
+        if cli_value is not None:
+            declared.append(("CLI", bool(cli_value)))
+        expected = declared[0][1]
+        if any(value != expected for _, value in declared[1:]):
+            values = ", ".join(f"{source}={value}" for source, value in declared)
+            raise ValueError(
+                f"{name} contract mismatch. Reprocess/retrain with one representation: {values}"
+            )
+        return expected
+
+    with_base = resolve("with_base", cli_with_base)
+    relative_pose_to_base = resolve(
+        "relative_pose_to_base", cli_relative_pose_to_base
+    )
+    if relative_pose_to_base and not with_base:
+        raise ValueError("relative_pose_to_base=True requires with_base=True")
+    return with_base, relative_pose_to_base
 
 
 def _validate_action_controller(config: Any, use_delta_action: bool) -> None:
@@ -410,6 +456,8 @@ def _build_policy_state(
     cond_object_points: int,
     cond_terrain_points: int,
     object_condition_timestep_offset: int,
+    with_base: bool,
+    relative_pose_to_base: bool,
     episode_start_steps: torch.Tensor | None = None,
     build_conditions: bool = True,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor] | None]:
@@ -444,7 +492,13 @@ def _build_policy_state(
     }
     camera_pose_np = _tensor_to_numpy(camera_pose)
     metadata = _metadata(env, motion)
-    proprio, _ = _build_proprio(channels, metadata, camera_pose_np)
+    proprio, _ = _build_proprio(
+        channels,
+        metadata,
+        camera_pose_np,
+        with_base=with_base,
+        relative_pose_to_base=relative_pose_to_base,
+    )
 
     robot_pos_cam, robot_quat_cam = transform_poses_to_camera(
         channels["robot_body_pos_w"],
@@ -473,6 +527,7 @@ def _build_policy_state(
         raise RuntimeError("Ego camera attachment body is unavailable in the simulator.")
     body_names = [str(name) for name in metadata["body_names"]]
     tracked_body_names = [str(name) for name in metadata["tracked_body_names"]]
+    reference_base_index = _find_body_index(tracked_body_names)
     try:
         current_camera_parent_index = body_names.index(camera_attachment_body_name)
         reference_camera_parent_index = tracked_body_names.index(camera_attachment_body_name)
@@ -492,6 +547,8 @@ def _build_policy_state(
                 "reference_body_pos_w": _tensor_to_numpy(_localized_position(motion.body_pos_w, origins)),
                 "reference_body_quat_w": _tensor_to_numpy(motion.body_quat_w),
             }
+            reference_base_pos = step_channels["reference_body_pos_w"][:, reference_base_index]
+            reference_base_quat = step_channels["reference_body_quat_w"][:, reference_base_index]
             # Training serializes every condition frame in the camera attached
             # to that frame's actual robot body. At eval, reproduce that contract
             # using the reference robot body at ``step_values`` instead of using
@@ -507,6 +564,8 @@ def _build_policy_state(
                 step_channels,
                 metadata,
                 step_camera_pose_np,
+                with_base=with_base,
+                relative_pose_to_base=relative_pose_to_base,
             )
             # Object conditions are rollout goals, so eval always reads them from
             # the motion/reference trajectory. The processed dataset may align an
@@ -528,13 +587,14 @@ def _build_policy_state(
                     ref_obj_pos_np = ref_obj_pos_np[:, None, :]
                 if ref_obj_quat_np.ndim == 2:
                     ref_obj_quat_np = ref_obj_quat_np[:, None, :]
-                obj_pos_cam, obj_quat_cam = transform_poses_to_camera(
+                obj_pos_condition, obj_quat_condition = transform_poses_to_base_heading(
                     ref_obj_pos_np,
                     ref_obj_quat_np,
-                    step_camera_pose_np,
+                    reference_base_pos,
+                    reference_base_quat,
                 )
                 step_object_pc = build_condition_pointcloud(
-                    _as_object_pose(obj_pos_cam, obj_quat_cam),
+                    _as_object_pose(obj_pos_condition, obj_quat_condition),
                     object_mesh_paths,
                     templates,
                     sample_count=cond_object_points,
@@ -840,6 +900,38 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
             "match both checkpoint and processed-dataset metadata."
         ),
     )
+    parser.add_argument(
+        "--with-base",
+        "--with_base",
+        type=_parse_bool,
+        nargs="?",
+        const=True,
+        default=None,
+        help="Cross-check and use the checkpoint's pelvis-pose input contract.",
+    )
+    parser.add_argument(
+        "--no-with-base",
+        "--no_with_base",
+        dest="with_base",
+        action="store_false",
+        default=None,
+    )
+    parser.add_argument(
+        "--relative-pose-to-base",
+        "--relative_pose_to_base",
+        type=_parse_bool,
+        nargs="?",
+        const=True,
+        default=None,
+        help="Cross-check and use pelvis-heading-relative wrist/ankle poses.",
+    )
+    parser.add_argument(
+        "--no-relative-pose-to-base",
+        "--no_relative_pose_to_base",
+        dest="relative_pose_to_base",
+        action="store_false",
+        default=None,
+    )
     parser.add_argument("--metrics-json", type=Path, default=None)
     parser.add_argument(
         "--distribution-dump-npz",
@@ -887,6 +979,74 @@ def main() -> None:
         cprint("[WARN] Student dataset metadata tar not found; using ckpt shape_meta plus explicit CLI args.", "yellow")
 
     use_delta_action = _resolve_delta_action_mode(args.use_delta_action, cfg, student_metadata)
+    with_base, relative_pose_to_base = _resolve_base_pose_contract(
+        args.with_base,
+        args.relative_pose_to_base,
+        cfg,
+        student_metadata,
+    )
+    checkpoint_condition_pointcloud_frame = OmegaConf.select(
+        cfg,
+        "condition_pointcloud_coordinate_frame",
+    )
+    if checkpoint_condition_pointcloud_frame is None:
+        checkpoint_condition_pointcloud_frame = "ego_camera"
+    condition_pointcloud_frame = student_metadata.get(
+        "condition_pointcloud_coordinate_frame",
+        "ego_camera",
+    )
+    if condition_pointcloud_frame != checkpoint_condition_pointcloud_frame:
+        raise ValueError(
+            "Checkpoint/data condition-pointcloud frame mismatch: "
+            f"checkpoint={checkpoint_condition_pointcloud_frame!r}, "
+            f"processed_dataset={condition_pointcloud_frame!r}."
+        )
+    if relative_pose_to_base and condition_pointcloud_frame != "pelvis_heading":
+        raise ValueError(
+            "Checkpoint/data use relative_pose_to_base=True, but the processed "
+            f"condition point cloud is {condition_pointcloud_frame!r}, not "
+            "'pelvis_heading'. Reprocess and retrain before evaluation."
+        )
+    checkpoint_motion_remaining_frame = OmegaConf.select(
+        cfg,
+        "motion_condition_remaining_coordinate_frame",
+    )
+    if checkpoint_motion_remaining_frame is None:
+        checkpoint_motion_remaining_frame = "ego_camera"
+    motion_remaining_frame = student_metadata.get(
+        "motion_condition_remaining_coordinate_frame",
+        "ego_camera",
+    )
+    if motion_remaining_frame != checkpoint_motion_remaining_frame:
+        raise ValueError(
+            "Checkpoint/data remaining motion-condition frame mismatch: "
+            f"checkpoint={checkpoint_motion_remaining_frame!r}, "
+            f"processed_dataset={motion_remaining_frame!r}."
+        )
+    if relative_pose_to_base and motion_remaining_frame != "pelvis_heading":
+        raise ValueError(
+            "relative_pose_to_base=True requires all non-base motion-condition "
+            "targets in pelvis_heading, but the remaining tracked-body positions "
+            f"use {motion_remaining_frame!r}. Reprocess and retrain."
+        )
+    expected_proprio_dim = 64 if with_base else 57
+    expected_motion_condition_dim = 62 if with_base else 58
+    configured_proprio_dim = _shape_first_dim(cfg, "policy.shape_meta.obs.proprio")
+    configured_motion_condition_dim = _shape_first_dim(
+        cfg, "policy.shape_meta.cond.motion_condition"
+    )
+    if configured_proprio_dim != expected_proprio_dim:
+        raise ValueError(
+            "Checkpoint proprio shape does not match base-pose contract: "
+            f"with_base={with_base}, configured={configured_proprio_dim}, "
+            f"expected={expected_proprio_dim}"
+        )
+    if configured_motion_condition_dim != expected_motion_condition_dim:
+        raise ValueError(
+            "Checkpoint motion_condition shape does not match base-pose contract: "
+            f"with_base={with_base}, configured={configured_motion_condition_dim}, "
+            f"expected={expected_motion_condition_dim}"
+        )
     expected_action_type = "joint_position_delta_action" if use_delta_action else "absolute_action"
     dataset_action_type = student_metadata.get("action_type")
     if dataset_action_type is not None and dataset_action_type != expected_action_type:
@@ -914,6 +1074,14 @@ def main() -> None:
     cprint(
         f"[INFO] Student action contract: {expected_action_type}; "
         f"controller={'clamp(current_q_plus_action_scales_times_delta)' if use_delta_action else 'default_q_plus_scaled_absolute_action'}",
+        "cyan",
+    )
+    cprint(
+        "[INFO] Student base-pose contract: "
+        f"with_base={with_base}, relative_pose_to_base={relative_pose_to_base}, "
+        f"proprio={expected_proprio_dim}D, motion_condition={expected_motion_condition_dim}D, "
+        f"condition_pc_frame={condition_pointcloud_frame}, "
+        f"motion_remaining_frame={motion_remaining_frame}",
         "cyan",
     )
 
@@ -1128,6 +1296,8 @@ def main() -> None:
             cond_object_points,
             cond_terrain_points,
             object_condition_timestep_offset,
+            with_base,
+            relative_pose_to_base,
             episode_start_steps=episode_start_steps,
             build_conditions=False,
         )
@@ -1143,6 +1313,9 @@ def main() -> None:
         action_chunk_idx = 0
         distribution_rows = 0
         distribution_buffers: dict[str, list[np.ndarray]] = {
+            "online_proprio": [],
+            "online_observation_pointcloud": [],
+            "online_synthetic_robot_pointcloud": [],
             "online_action": [],
             "online_action_pred_full": [],
             "reference_motion_condition": [],
@@ -1170,6 +1343,8 @@ def main() -> None:
                 cond_object_points,
                 cond_terrain_points,
                 object_condition_timestep_offset,
+                with_base,
+                relative_pose_to_base,
                 episode_start_steps=episode_start_steps,
                 build_conditions=needs_policy,
             )
@@ -1218,6 +1393,15 @@ def main() -> None:
                             value[:keep].detach().to(device="cpu", dtype=torch.float32).numpy()
                         )
 
+                    append_tensor("online_proprio", policy_obs["proprio"])
+                    append_tensor(
+                        "online_observation_pointcloud",
+                        policy_obs["observation_pointcloud"],
+                    )
+                    append_tensor(
+                        "online_synthetic_robot_pointcloud",
+                        policy_obs["synthetic_robot_pointcloud"],
+                    )
                     append_tensor("online_action", result["action"][:, 0])
                     append_tensor("online_action_pred_full", result["action_pred"])
                     append_tensor("reference_motion_condition", policy_cond["motion_condition"])
@@ -1273,6 +1457,8 @@ def main() -> None:
                     cond_object_points,
                     cond_terrain_points,
                     object_condition_timestep_offset,
+                    with_base,
+                    relative_pose_to_base,
                     episode_start_steps=episode_start_steps,
                     build_conditions=False,
                 )
@@ -1299,6 +1485,10 @@ def main() -> None:
             "student_data_tar": str(student_data_tar) if student_data_tar is not None else None,
             "use_delta_action": use_delta_action,
             "action_type": expected_action_type,
+            "with_base": with_base,
+            "relative_pose_to_base": relative_pose_to_base,
+            "condition_pointcloud_frame": condition_pointcloud_frame,
+            "motion_condition_remaining_frame": motion_remaining_frame,
             "object_condition_source": "motion_reference",
             "object_condition_timestep_offset": object_condition_timestep_offset,
             "obs_point_budget_components": {

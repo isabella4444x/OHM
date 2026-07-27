@@ -16,6 +16,7 @@ from ohm.distill.dp3.pointcloud_utils import (
     build_condition_pointcloud,
     build_robot_pointcloud,
     build_terrain_pointcloud,
+    transform_poses_to_base_heading,
     transform_points_to_camera,
     transform_poses_to_camera,
 )
@@ -29,6 +30,17 @@ _EXACT_STATE_FIELDS = (
     "object_root_state",
     "motion_timestep",
 )
+
+
+def _parse_bool(value: str | bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "y", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "n", "off"}:
+        return False
+    raise argparse.ArgumentTypeError(f"Expected a boolean value, got {value!r}")
 
 
 def _array_to_npy_bytes(array: np.ndarray) -> bytes:
@@ -76,7 +88,7 @@ class _ProcessedTarWriter:
         if self._committed:
             return self.output_path
         dataset_metadata = {
-            "format": "ohm.distill_tar.v7",
+            "format": "ohm.distill_tar.v9",
             "num_trajectories": len(self.episode_lengths),
             "total_steps": sum(self.episode_lengths),
             "episode_lengths": self.episode_lengths,
@@ -118,10 +130,37 @@ def _as_object_pose(pos: np.ndarray, quat: np.ndarray) -> np.ndarray:
     return np.concatenate([pos, quat], axis=-1).astype(np.float32)
 
 
+def _find_body_index(body_names: list[str], requested_name: str = "pelvis") -> int:
+    requested = requested_name.lower()
+    exact = [index for index, name in enumerate(body_names) if name.lower() == requested]
+    if exact:
+        return exact[0]
+    matches = [index for index, name in enumerate(body_names) if requested in name.lower()]
+    if matches:
+        return matches[0]
+    raise KeyError(f"No {requested_name!r} body in {body_names}")
+
+
+def _validate_base_pose_options(with_base: bool, relative_pose_to_base: bool) -> None:
+    if relative_pose_to_base and not with_base:
+        raise ValueError("relative_pose_to_base=True requires with_base=True")
+
+
 def _build_proprio(
-    channels: dict[str, np.ndarray], metadata: dict[str, object], camera_pose: np.ndarray
+    channels: dict[str, np.ndarray],
+    metadata: dict[str, object],
+    camera_pose: np.ndarray,
+    *,
+    with_base: bool = False,
+    relative_pose_to_base: bool = False,
 ) -> tuple[np.ndarray, dict[str, object]]:
-    """Vid2Dex-style actual robot state: endpoint poses plus joint positions."""
+    """Build actual base/endpoint poses plus joint positions.
+
+    The optional pelvis pose stays in env-local/world orientation so it retains
+    the robot's global motion. Endpoint poses are either camera-frame (legacy)
+    or relative to the yaw-only pelvis heading frame.
+    """
+    _validate_base_pose_options(with_base, relative_pose_to_base)
     positions = np.asarray(channels.get("robot_body_pos_w"), dtype=np.float32)
     quaternions = np.asarray(channels.get("robot_body_quat_w"), dtype=np.float32)
     joint_pos = np.asarray(channels.get("robot_joint_pos"), dtype=np.float32)
@@ -130,9 +169,23 @@ def _build_proprio(
         raise ValueError("proprio requires robot_body_pos_w/quat_w and robot_joint_pos")
     if positions.shape[:2] != quaternions.shape[:2] or positions.shape[1] != len(body_names):
         raise ValueError("Actual robot body poses do not match metadata body_names")
-    positions, quaternions = transform_poses_to_camera(
+    positions_camera, quaternions_camera = transform_poses_to_camera(
         positions, quaternions, camera_pose
     )
+    base_index = _find_body_index(body_names) if with_base else None
+    if relative_pose_to_base:
+        assert base_index is not None
+        endpoint_positions, endpoint_quaternions = transform_poses_to_base_heading(
+            positions,
+            quaternions,
+            positions[:, base_index],
+            quaternions[:, base_index],
+        )
+        endpoint_coordinate_frame = "pelvis_heading"
+    else:
+        endpoint_positions = positions_camera
+        endpoint_quaternions = quaternions_camera
+        endpoint_coordinate_frame = "ego_camera"
 
     def endpoint(side: str, part: str, preferred: str) -> int:
         candidates = [
@@ -154,31 +207,60 @@ def _build_proprio(
     )
     parts: list[np.ndarray] = []
     slices: dict[str, list[int]] = {}
+    pose_coordinate_frames: dict[str, str] = {}
     cursor = 0
+    if with_base:
+        assert base_index is not None
+        parts.append(
+            np.concatenate(
+                [positions[:, base_index], quaternions[:, base_index]],
+                axis=-1,
+            )
+        )
+        slices["base"] = [cursor, cursor + 7]
+        pose_coordinate_frames["base"] = "env_local"
+        cursor += 7
     for label, body_index in endpoints:
-        parts.append(np.concatenate((positions[:, body_index], quaternions[:, body_index]), axis=-1))
+        parts.append(
+            np.concatenate(
+                [endpoint_positions[:, body_index], endpoint_quaternions[:, body_index]],
+                axis=-1,
+            )
+        )
         slices[label] = [cursor, cursor + 7]
+        pose_coordinate_frames[label] = endpoint_coordinate_frame
         cursor += 7
     parts.append(joint_pos)
     slices["robot_joint_pos"] = [cursor, cursor + joint_pos.shape[1]]
     cursor += joint_pos.shape[1]
     return np.concatenate(parts, axis=-1).astype(np.float32), {
         "dimension": cursor,
-        "coordinate_frame": "ego_camera",
+        "coordinate_frame": "mixed" if with_base else "ego_camera",
         "quaternion_convention": "xyzw",
+        "with_base": bool(with_base),
+        "relative_pose_to_base": bool(relative_pose_to_base),
+        "base_body_name": body_names[base_index] if base_index is not None else None,
+        "base_heading_definition": "world_up_yaw_only" if relative_pose_to_base else None,
+        "pose_coordinate_frames": pose_coordinate_frames,
         "endpoint_body_names": {label: body_names[index] for label, index in endpoints},
         "slices": slices,
     }
 
 
 def _build_motion_condition(
-    channels: dict[str, np.ndarray], metadata: dict[str, object], camera_pose: np.ndarray
+    channels: dict[str, np.ndarray],
+    metadata: dict[str, object],
+    camera_pose: np.ndarray,
+    *,
+    with_base: bool = False,
+    relative_pose_to_base: bool = False,
 ) -> tuple[np.ndarray, dict[str, object]]:
-    """Build a camera-frame target from retargeted reference body poses.
+    """Build a reference base/endpoint target from retargeted body poses.
 
     ``reference_body_*`` contains the subset selected by the WBT command's
     ``body_names_to_track`` and sampled from the retargeted demo trajectory.
     """
+    _validate_base_pose_options(with_base, relative_pose_to_base)
     positions = channels.get("reference_body_pos_w")
     quaternions = channels.get("reference_body_quat_w")
     tracked_names = [str(name) for name in metadata.get("tracked_body_names", [])]
@@ -195,7 +277,23 @@ def _build_motion_condition(
             f"Reference body arrays/names disagree: {positions.shape}, {quaternions.shape}, "
             f"{len(tracked_names)} names"
         )
-    positions, quaternions = transform_poses_to_camera(positions, quaternions, camera_pose)
+    positions_camera, quaternions_camera = transform_poses_to_camera(
+        positions, quaternions, camera_pose
+    )
+    base_index = _find_body_index(tracked_names) if with_base else None
+    if relative_pose_to_base:
+        assert base_index is not None
+        endpoint_positions, endpoint_quaternions = transform_poses_to_base_heading(
+            positions,
+            quaternions,
+            positions[:, base_index],
+            quaternions[:, base_index],
+        )
+        endpoint_coordinate_frame = "pelvis_heading"
+    else:
+        endpoint_positions = positions_camera
+        endpoint_quaternions = quaternions_camera
+        endpoint_coordinate_frame = "ego_camera"
 
     def find_endpoint(side: str, part: str, preferred: str) -> int:
         candidates = [
@@ -214,17 +312,35 @@ def _build_motion_condition(
     )
     parts: list[np.ndarray] = []
     slices: dict[str, list[int]] = {}
+    pose_coordinate_frames: dict[str, str] = {}
     cursor = 0
+    if with_base:
+        assert base_index is not None
+        parts.append(
+            np.concatenate(
+                [positions[:, base_index], quaternions[:, base_index]],
+                axis=-1,
+            )
+        )
+        slices["base"] = [cursor, cursor + 7]
+        pose_coordinate_frames["base"] = "env_local"
+        cursor += 7
     endpoint_indices = {index for _, index in endpoints}
     for label, body_index in endpoints:
-        parts.append(np.concatenate([positions[:, body_index], quaternions[:, body_index]], axis=-1))
+        parts.append(
+            np.concatenate(
+                [endpoint_positions[:, body_index], endpoint_quaternions[:, body_index]],
+                axis=-1,
+            )
+        )
         slices[label] = [cursor, cursor + 7]
+        pose_coordinate_frames[label] = endpoint_coordinate_frame
         cursor += 7
     remaining_names: list[str] = []
     for body_index, body_name in enumerate(tracked_names):
-        if body_index in endpoint_indices:
+        if body_index in endpoint_indices or (with_base and body_index == base_index):
             continue
-        parts.append(positions[:, body_index])
+        parts.append(endpoint_positions[:, body_index])
         slices[f"{body_name}_position"] = [cursor, cursor + 3]
         remaining_names.append(body_name)
         cursor += 3
@@ -233,8 +349,14 @@ def _build_motion_condition(
         "endpoint_body_names": {label: tracked_names[index] for label, index in endpoints},
         "remaining_position_body_names": remaining_names,
         "slices": slices,
-        "coordinate_frame": "ego_camera",
+        "coordinate_frame": "mixed" if with_base else "ego_camera",
         "quaternion_convention": "xyzw",
+        "with_base": bool(with_base),
+        "relative_pose_to_base": bool(relative_pose_to_base),
+        "base_body_name": tracked_names[base_index] if base_index is not None else None,
+        "base_heading_definition": "world_up_yaw_only" if relative_pose_to_base else None,
+        "remaining_position_coordinate_frame": endpoint_coordinate_frame,
+        "pose_coordinate_frames": pose_coordinate_frames,
     }
 
 
@@ -386,8 +508,11 @@ def process_episode(
     robot_pointcloud_mode: str = "both",
     use_synthetic_robot_pointcloud: bool = True,
     use_actual_object_condition: bool = False,
+    with_base: bool = False,
+    relative_pose_to_base: bool = False,
 ) -> tuple[dict[str, np.ndarray], dict[str, object]]:
     """Build one named-array distillation sample from a raw rollout."""
+    _validate_base_pose_options(with_base, relative_pose_to_base)
     include_terrain = bool(
         raw.metadata.get("include_terrain", raw.metadata.get("use_terrain", False))
     )
@@ -461,17 +586,39 @@ def process_episode(
         raise ValueError(f"ego_camera_pose must be (T,7) XYZW, got {camera_pose.shape}")
     templates = _TEMPLATES
     if object_point_count > 0 and object_mesh_paths:
-        object_pos_cam, object_quat_cam = transform_poses_to_camera(
-            condition_pos, condition_quat, camera_pose
-        )
+        if relative_pose_to_base:
+            if apply_actual_object_condition:
+                base_positions = np.asarray(channels["robot_body_pos_w"], dtype=np.float32)
+                base_quaternions = np.asarray(channels["robot_body_quat_w"], dtype=np.float32)
+                base_names = [str(name) for name in raw.metadata.get("body_names", [])]
+            else:
+                base_positions = np.asarray(channels["reference_body_pos_w"], dtype=np.float32)
+                base_quaternions = np.asarray(channels["reference_body_quat_w"], dtype=np.float32)
+                base_names = [str(name) for name in raw.metadata.get("tracked_body_names", [])]
+            base_index = _find_body_index(base_names)
+            object_pos_condition, object_quat_condition = transform_poses_to_base_heading(
+                condition_pos,
+                condition_quat,
+                base_positions[:, base_index],
+                base_quaternions[:, base_index],
+            )
+            condition_object_pointcloud_frame = "pelvis_heading"
+        else:
+            object_pos_condition, object_quat_condition = transform_poses_to_camera(
+                condition_pos, condition_quat, camera_pose
+            )
+            condition_object_pointcloud_frame = "ego_camera"
         condition_object_pointcloud = build_condition_pointcloud(
-            _as_object_pose(object_pos_cam, object_quat_cam),
+            _as_object_pose(object_pos_condition, object_quat_condition),
             object_mesh_paths,
             templates,
             sample_count=object_point_count,
         )
     else:
         condition_object_pointcloud = None
+        condition_object_pointcloud_frame = (
+            "pelvis_heading" if relative_pose_to_base else "ego_camera"
+        )
     center_source = channels.get("reference_root_pos_w", channels.get("reference_object_pos_w"))
     centers = (
         center_source[:, 0] if center_source is not None and center_source.ndim == 3
@@ -498,9 +645,19 @@ def process_episode(
         [condition_object_pointcloud, condition_terrain_pointcloud], axis=1
     ).astype(np.float32)
 
-    proprio, proprio_layout = _build_proprio(channels, raw.metadata, camera_pose)
+    proprio, proprio_layout = _build_proprio(
+        channels,
+        raw.metadata,
+        camera_pose,
+        with_base=with_base,
+        relative_pose_to_base=relative_pose_to_base,
+    )
     motion_condition, motion_condition_layout = _build_motion_condition(
-        channels, raw.metadata, camera_pose
+        channels,
+        raw.metadata,
+        camera_pose,
+        with_base=with_base,
+        relative_pose_to_base=relative_pose_to_base,
     )
     selected_action_field = "target_delta_action" if use_delta_action else action_field
     delta_action_source = "unavailable"
@@ -636,12 +793,27 @@ def process_episode(
 
     metadata = {
         **raw.metadata,
-        "format": "ohm.distill_episode.v7",
+        "format": "ohm.distill_episode.v9",
         "source_length": source_length,
-        "proprio_source": "actual_robot_endpoint_poses_and_joint_positions",
-        "motion_condition_source": "retargeted_reference_trajectory_camera_frame",
-        "coordinate_frame": "ego_camera",
+        "proprio_source": "actual_robot_base_endpoint_poses_and_joint_positions",
+        "motion_condition_source": "retargeted_reference_base_and_body_trajectory",
+        "coordinate_frame": "mixed" if with_base else "ego_camera",
         "camera_pose_quaternion_convention": "xyzw",
+        "pointcloud_coordinate_frames": {
+            "observation_pointcloud": "ego_camera",
+            "condition_pointcloud": condition_object_pointcloud_frame,
+            "condition_object_pointcloud": condition_object_pointcloud_frame,
+            "condition_terrain_pointcloud": "ego_camera",
+            "synthetic_robot_pointcloud": "ego_camera",
+        },
+        "with_base": bool(with_base),
+        "relative_pose_to_base": bool(relative_pose_to_base),
+        "base_body_name": proprio_layout.get("base_body_name"),
+        "base_pose_coordinate_frame": "env_local" if with_base else None,
+        "base_heading_definition": "world_up_yaw_only" if relative_pose_to_base else None,
+        "motion_condition_remaining_coordinate_frame": (
+            motion_condition_layout["remaining_position_coordinate_frame"]
+        ),
         "action_field": selected_action_field,
         "action_type": (
             "joint_position_delta_action"
@@ -702,6 +874,41 @@ def main() -> None:
     parser.add_argument("--action-field", default="action")
     parser.add_argument("--use-delta-action", action="store_true", default=False)
     parser.add_argument(
+        "--with-base",
+        "--with_base",
+        type=_parse_bool,
+        nargs="?",
+        const=True,
+        default=False,
+        help="Add the pelvis pose to proprio and motion_condition.",
+    )
+    parser.add_argument(
+        "--no-with-base",
+        "--no_with_base",
+        dest="with_base",
+        action="store_false",
+        default=False,
+    )
+    parser.add_argument(
+        "--relative-pose-to-base",
+        "--relative_pose_to_base",
+        type=_parse_bool,
+        nargs="?",
+        const=True,
+        default=False,
+        help=(
+            "Express wrist/ankle poses in the pelvis yaw-only heading frame. "
+            "Only valid together with --with-base."
+        ),
+    )
+    parser.add_argument(
+        "--no-relative-pose-to-base",
+        "--no_relative_pose_to_base",
+        dest="relative_pose_to_base",
+        action="store_false",
+        default=False,
+    )
+    parser.add_argument(
         "--min-epi-len",
         type=int,
         default=20,
@@ -745,6 +952,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.min_epi_len < 0:
         parser.error("--min-epi-len must be non-negative")
+    if args.relative_pose_to_base and not args.with_base:
+        parser.error("--relative-pose-to-base requires --with-base")
 
     input_path = Path(args.input)
     input_tar_path = input_path / "data.tar" if input_path.is_dir() else input_path
@@ -812,6 +1021,8 @@ def main() -> None:
                 robot_pointcloud_mode=args.robot_pointcloud_mode,
                 use_synthetic_robot_pointcloud=args.use_synthetic_robot_pointcloud,
                 use_actual_object_condition=args.use_actual_object_condition,
+                with_base=args.with_base,
+                relative_pose_to_base=args.relative_pose_to_base,
             )
             expected_point_counts = {
                 "observation_pointcloud": int(metadata.get("num_observation_points", 0)),
@@ -865,6 +1076,19 @@ def main() -> None:
                 ),
                 "delta_target_joint_limit": "soft" if args.use_delta_action else None,
                 "use_actual_object_condition": args.use_actual_object_condition,
+                "with_base": args.with_base,
+                "relative_pose_to_base": args.relative_pose_to_base,
+                "base_body_name": "pelvis" if args.with_base else None,
+                "base_pose_coordinate_frame": "env_local" if args.with_base else None,
+                "base_heading_definition": (
+                    "world_up_yaw_only" if args.relative_pose_to_base else None
+                ),
+                "condition_pointcloud_coordinate_frame": (
+                    "pelvis_heading" if args.relative_pose_to_base else "ego_camera"
+                ),
+                "motion_condition_remaining_coordinate_frame": (
+                    "pelvis_heading" if args.relative_pose_to_base else "ego_camera"
+                ),
                 "use_synthetic_robot_pointcloud": args.use_synthetic_robot_pointcloud,
                 "robot_pointcloud_mode": args.robot_pointcloud_mode,
                 "require_exact_state": args.require_exact_state,

@@ -14,17 +14,18 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
 
-DATASET_NAME="${DATASET_NAME:-test_new_raycaster_woodchair_002_w_hands_contact_dr}"
+DATASET_NAME="${DATASET_NAME:-V3_sub3_largebox_003_w_hands_contact_dr}"
 INPUT_DIR="${INPUT_DIR:-data/collect/raw/$DATASET_NAME}"
+OUTPUT_DATASET_NAME="${OUTPUT_DATASET_NAME:-${DATASET_NAME/V3_/V5_}}"
 USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
 case "${USE_DELTA_ACTION,,}" in
   true|1|yes|y)
     DELTA_ACTION_ENABLED=true
-    DEFAULT_PROCESSED_DATASET_NAME="${DATASET_NAME}_delta"
+    DEFAULT_PROCESSED_DATASET_NAME="${OUTPUT_DATASET_NAME}_delta"
     ;;
   false|0|no|n)
     DELTA_ACTION_ENABLED=false
-    DEFAULT_PROCESSED_DATASET_NAME="$DATASET_NAME"
+    DEFAULT_PROCESSED_DATASET_NAME="$OUTPUT_DATASET_NAME"
     ;;
   *) echo "USE_DELTA_ACTION must be true/false or 1/0" >&2; exit 2 ;;
 esac
@@ -32,10 +33,12 @@ OUTPUT="${OUTPUT:-${OUTPUT_DIR:-data/collect/processed/$DEFAULT_PROCESSED_DATASE
 NUM_CONDITION_POINTS="${NUM_CONDITION_POINTS:-1024}"
 NUM_OBJECT_CONDITION_POINTS="${NUM_OBJECT_CONDITION_POINTS:-1024}"
 NUM_TERRAIN_CONDITION_POINTS="${NUM_TERRAIN_CONDITION_POINTS:-}"
-OBJECT_POINTCLOUD_PATHS="${OBJECT_POINTCLOUD_PATHS:-${OBJECT_MESH_PATHS:-assets/objects/woodchair/woodchair_pc.npz}}"
+OBJECT_POINTCLOUD_PATHS="${OBJECT_POINTCLOUD_PATHS:-${OBJECT_MESH_PATHS:-assets/objects/largebox/largebox_pc.npz}}"
 TERRAIN_MESH_PATHS="${TERRAIN_MESH_PATHS:-}"
 USE_ACTUAL_OBJECT_CONDITION="${USE_ACTUAL_OBJECT_CONDITION:-True}"
 USE_SYNTHETIC_ROBOT_POINTCLOUD="${USE_SYNTHETIC_ROBOT_POINTCLOUD:-True}"
+WITH_BASE="${WITH_BASE:-True}"
+RELATIVE_POSE_TO_BASE="${RELATIVE_POSE_TO_BASE:-True}"
 NUM_ROBOT_POINTS="${NUM_ROBOT_POINTS:-1024}"
 # ROBOT_POINTCLOUD_MODE="${ROBOT_POINTCLOUD_MODE:-both}"
 ROBOT_POINTCLOUD_MODE="${ROBOT_POINTCLOUD_MODE:-hands}"
@@ -43,12 +46,36 @@ ROBOT_POINTCLOUD_PATH="${ROBOT_POINTCLOUD_PATH:-assets/robots/g1/pointclouds/mai
 ACTION_FIELD="${ACTION_FIELD:-action}"
 MIN_EPI_LEN="${MIN_EPI_LEN:-15}"
 
+normalize_bool() {
+  case "${1,,}" in
+    true|1|yes|y|on) echo true ;;
+    false|0|no|n|off) echo false ;;
+    *) echo "Expected a boolean value, got '$1'" >&2; return 2 ;;
+  esac
+}
+
+WITH_BASE_ENABLED="$(normalize_bool "$WITH_BASE")"
+RELATIVE_POSE_TO_BASE_ENABLED="$(normalize_bool "$RELATIVE_POSE_TO_BASE")"
+if [[ "$RELATIVE_POSE_TO_BASE_ENABLED" == true && "$WITH_BASE_ENABLED" != true ]]; then
+  echo "RELATIVE_POSE_TO_BASE=True requires WITH_BASE=True" >&2
+  exit 2
+fi
+if [[ "$RELATIVE_POSE_TO_BASE_ENABLED" == true ]]; then
+  CONDITION_POINTCLOUD_FRAME=pelvis_heading
+else
+  CONDITION_POINTCLOUD_FRAME=ego_camera
+fi
+
 if ! [[ "$MIN_EPI_LEN" =~ ^[0-9]+$ ]]; then
   echo "MIN_EPI_LEN must be a non-negative integer, got '$MIN_EPI_LEN'" >&2
   exit 2
 fi
 
 extra_args=(--min-epi-len "$MIN_EPI_LEN")
+extra_args+=(
+  --with-base "$WITH_BASE_ENABLED"
+  --relative-pose-to-base "$RELATIVE_POSE_TO_BASE_ENABLED"
+)
 if [[ -n "$NUM_CONDITION_POINTS" ]]; then
   extra_args+=(--num-condition-points "$NUM_CONDITION_POINTS")
 fi
@@ -93,8 +120,16 @@ echo "Processing distillation data..."
 echo "Dataset name: $DATASET_NAME"
 echo "Input: $INPUT_DIR"
 echo "Output tar: $OUTPUT"
-echo "Proprio: actual wrist/ankle camera-frame poses + robot joint positions (57D)"
-echo "Motion condition: retargeted reference wrists/ankles pose + remaining tracked-body positions"
+if [[ "$WITH_BASE_ENABLED" == true ]]; then
+  echo "Proprio: actual pelvis env-local pose + wrist/ankle poses + robot joint positions (64D)"
+  echo "Motion condition: reference pelvis pose + wrists/ankles pose + remaining tracked-body positions (62D)"
+else
+  echo "Proprio: actual wrist/ankle camera-frame poses + robot joint positions (57D)"
+  echo "Motion condition: retargeted reference wrists/ankles pose + remaining tracked-body positions (58D)"
+fi
+echo "With base / relative endpoint poses: $WITH_BASE_ENABLED / $RELATIVE_POSE_TO_BASE_ENABLED"
+echo "Condition object point-cloud frame: $CONDITION_POINTCLOUD_FRAME"
+echo "Remaining motion-condition position frame: $CONDITION_POINTCLOUD_FRAME"
 echo "Condition points: total=$NUM_CONDITION_POINTS object=$NUM_OBJECT_CONDITION_POINTS terrain=${NUM_TERRAIN_CONDITION_POINTS:-0}"
 echo "Use actual object condition: $USE_ACTUAL_OBJECT_CONDITION"
 echo "Object condition point cloud: $OBJECT_POINTCLOUD_PATHS"

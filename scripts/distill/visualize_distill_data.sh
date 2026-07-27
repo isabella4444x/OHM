@@ -13,11 +13,11 @@ fi
 USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
 case "${USE_DELTA_ACTION,,}" in
   true|1|yes|y)
-    DEFAULT_DATASET_NAME=V2_sub3_largebox_003_w_hands_contact_dr_delta
+    DEFAULT_DATASET_NAME=V5_sub3_largebox_003_w_hands_contact_dr_delta
     DELTA_ACTION_FLAG=--use-delta-action
     ;;
   false|0|no|n)
-    DEFAULT_DATASET_NAME=V2_sub3_largebox_003_w_hands_contact_dr
+    DEFAULT_DATASET_NAME=V5_sub3_largebox_003_w_hands_contact_dr
     DELTA_ACTION_FLAG=--no-use-delta-action
     ;;
   *) echo "USE_DELTA_ACTION must be true/false or 1/0" >&2; exit 2 ;;
