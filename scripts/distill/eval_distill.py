@@ -616,10 +616,12 @@ def _build_policy_state(
             episode_start_steps.to(device=device, dtype=current_steps.dtype),
         )
     motion_end_steps = motion.motion.motion_end_idx[motion.motion_ids] - 1
-    # Match OHMDP3Dataset/SequenceSampler alignment. The observation history at
-    # step t represents [t - n_obs_steps + 1, ..., t], so condition frame zero
-    # must use that same sequence start rather than t itself.
-    condition_start_steps = current_steps - int(cfg.n_obs_steps) + 1
+    # Match OHMDP3Dataset alignment. Observation samples are separated by
+    # temporal_stride dense control steps, so at step t the history represents
+    # [t-(n_obs_steps-1)*temporal_stride, ..., t].
+    temporal_stride = int(getattr(cfg.policy, "temporal_stride", 1))
+    observation_history_span = (int(cfg.n_obs_steps) - 1) * temporal_stride
+    condition_start_steps = current_steps - observation_history_span
     for offset in range(horizon):
         window_step = torch.maximum(condition_start_steps + int(offset), motion_start_steps)
         window_step = torch.minimum(window_step, motion_end_steps)
@@ -695,15 +697,26 @@ def _reset_eval_envs_without_advancing_motion(env: Any) -> dict[str, torch.Tenso
     return env.obs_buf_dict
 
 
-def _assert_motion_starts_at_reference_start(env: Any) -> None:
+def _validate_motion_initialization(env: Any) -> None:
     motion = _motion_command(env)
     if motion is None:
         raise RuntimeError("DP3 rollout requires the WBT motion_command state.")
-    expected = motion.motion.motion_start_idx[motion.motion_ids]
-    if not torch.equal(motion.time_steps, expected):
+    start_steps = motion.motion.motion_start_idx[motion.motion_ids]
+    end_steps = motion.motion.motion_end_idx[motion.motion_ids]
+    valid = (motion.time_steps >= start_steps) & (motion.time_steps < end_steps)
+    if not torch.all(valid):
+        invalid_env_ids = torch.nonzero(~valid, as_tuple=False).flatten()
         raise RuntimeError(
-            "Motion-file initialization did not start at the reference beginning: "
-            f"time_steps={motion.time_steps.tolist()}, expected={expected.tolist()}"
+            "Motion-file initialization sampled out-of-range timestep(s): "
+            f"env_ids={invalid_env_ids.tolist()}, time_steps={motion.time_steps.tolist()}, "
+            f"starts={start_steps.tolist()}, ends={end_steps.tolist()}"
+        )
+    start_at_zero_prob = float(motion.motion_cfg.start_at_timestep_zero_prob)
+    if start_at_zero_prob >= 1.0 and not torch.equal(motion.time_steps, start_steps):
+        raise RuntimeError(
+            "Motion-file initialization did not start at the reference beginning despite "
+            f"start_at_timestep_zero_prob={start_at_zero_prob}: "
+            f"time_steps={motion.time_steps.tolist()}, expected={start_steps.tolist()}"
         )
 
 
@@ -840,6 +853,15 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
     parser.add_argument("--checkpoint", type=Path, required=True, help="OHM DP3 .ckpt path.")
     parser.add_argument("--num_envs", "--num-envs", type=int, default=1)
     parser.add_argument("--num_eval_steps", "--num-eval-steps", type=int, default=200)
+    parser.add_argument(
+        "--execution-action-steps",
+        type=int,
+        default=None,
+        help=(
+            "Override only the number of predicted actions executed before replanning. "
+            "The checkpoint and trained policy remain unchanged."
+        ),
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default=None)
     parser.add_argument("--headless", action=argparse.BooleanOptionalAction, default=True)
@@ -947,6 +969,22 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
         type=int,
         default=512,
         help="Maximum number of env-policy samples to retain in --distribution-dump-npz.",
+    )
+    parser.add_argument(
+        "--temporal-trace-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional JSON trace of every eval step and policy prediction. Records the "
+            "motion timesteps used by observation history, local/future conditions, and "
+            "the action-prediction index actually executed."
+        ),
+    )
+    parser.add_argument(
+        "--temporal-trace-max-steps",
+        type=int,
+        default=64,
+        help="Maximum number of per-step rows retained in --temporal-trace-json.",
     )
     return parser.parse_known_args(argv)
 
@@ -1242,12 +1280,18 @@ def main() -> None:
         policy.to(device)
         env.reset_all()
         _reset_eval_envs_without_advancing_motion(env)
-        _assert_motion_starts_at_reference_start(env)
+        _validate_motion_initialization(env)
         eval_motion = _motion_command(env)
         if eval_motion is None:
             raise RuntimeError("DP3 rollout requires the WBT motion_command state.")
         episode_start_steps = eval_motion.time_steps.clone()
-        cprint("[INFO] Initial state source: motion/reference timestep 0", "cyan")
+        cprint(
+            "[INFO] Initial state source: motion/reference; "
+            f"time_steps={episode_start_steps.detach().cpu().tolist()}, "
+            "start_at_timestep_zero_prob="
+            f"{float(eval_motion.motion_cfg.start_at_timestep_zero_prob)}",
+            "cyan",
+        )
 
         templates = TemplateLibrary()
         if args.object_pointcloud_path:
@@ -1275,11 +1319,36 @@ def main() -> None:
 
         n_obs_steps = int(cfg.n_obs_steps)
         horizon = int(cfg.horizon)
-        n_action_steps = int(cfg.n_action_steps)
+        checkpoint_n_action_steps = int(cfg.n_action_steps)
+        n_action_steps = (
+            checkpoint_n_action_steps
+            if args.execution_action_steps is None
+            else int(args.execution_action_steps)
+        )
+        temporal_stride = int(getattr(cfg.policy, "temporal_stride", 1))
+        observation_history_span = (n_obs_steps - 1) * temporal_stride
+        if n_action_steps < 1:
+            raise ValueError("--execution-action-steps must be positive.")
+        if observation_history_span + n_action_steps > horizon:
+            raise ValueError(
+                "Requested execution chunk exceeds the predicted action horizon: "
+                f"start={observation_history_span}, steps={n_action_steps}, horizon={horizon}"
+            )
+        observation_history_length = observation_history_span + 1
+        observation_sample_indices = tuple(
+            range(0, observation_history_length, temporal_stride)
+        )
+        if len(observation_sample_indices) != n_obs_steps:
+            raise RuntimeError(
+                "Invalid strided observation layout: "
+                f"indices={observation_sample_indices}, n_obs_steps={n_obs_steps}"
+            )
         action_dim = int(cfg.policy.shape_meta.action.shape[0])
         cprint(
             f"[INFO] Eval config: n_obs_steps={n_obs_steps}, horizon={horizon}, "
-            f"n_action_steps={n_action_steps}, action_dim={action_dim}",
+            f"checkpoint_n_action_steps={checkpoint_n_action_steps}, "
+            f"execution_n_action_steps={n_action_steps}, temporal_stride={temporal_stride}, "
+            f"action_start_index={observation_history_span}, action_dim={action_dim}",
             "cyan",
         )
 
@@ -1301,9 +1370,18 @@ def main() -> None:
             episode_start_steps=episode_start_steps,
             build_conditions=False,
         )
-        proprio_buffer = first_obs["proprio"].unsqueeze(1).expand(-1, n_obs_steps, -1).clone()
-        obs_pc_buffer = first_obs["observation_pointcloud"].unsqueeze(1).expand(-1, n_obs_steps, -1, -1).clone()
-        robot_pc_buffer = first_obs["synthetic_robot_pointcloud"].unsqueeze(1).expand(-1, n_obs_steps, -1, -1).clone()
+        proprio_buffer = first_obs["proprio"].unsqueeze(1).expand(
+            -1, observation_history_length, -1
+        ).clone()
+        obs_pc_buffer = first_obs["observation_pointcloud"].unsqueeze(1).expand(
+            -1, observation_history_length, -1, -1
+        ).clone()
+        robot_pc_buffer = first_obs["synthetic_robot_pointcloud"].unsqueeze(1).expand(
+            -1, observation_history_length, -1, -1
+        ).clone()
+        motion_step_buffer = eval_motion.time_steps.unsqueeze(1).expand(
+            -1, observation_history_length
+        ).clone()
 
         ep_ret = torch.zeros(env.num_envs, device=device)
         ep_len = torch.zeros(env.num_envs, device=device)
@@ -1313,6 +1391,9 @@ def main() -> None:
         done_resets = 0
         action_chunk = None
         action_chunk_idx = 0
+        active_prediction_call_index = -1
+        policy_predict_calls = 0
+        temporal_trace_rows: list[dict[str, Any]] = []
         distribution_rows = 0
         distribution_buffers: dict[str, list[np.ndarray]] = {
             "online_proprio": [],
@@ -1331,7 +1412,11 @@ def main() -> None:
             if step_idx % 10 == 0:
                 cprint(f"=== Step {step_idx}/{args.num_eval_steps} ===", "blue")
 
-            needs_policy = action_chunk is None or action_chunk_idx >= n_action_steps
+            current_motion_steps = eval_motion.time_steps.clone()
+            needs_policy = (
+                action_chunk is None
+                or action_chunk_idx >= int(action_chunk.shape[1])
+            )
             current_obs, current_cond, current_future_cond = _build_policy_state(
                 env,
                 cfg,
@@ -1361,12 +1446,25 @@ def main() -> None:
                 [robot_pc_buffer[:, 1:], current_obs["synthetic_robot_pointcloud"].unsqueeze(1)],
                 dim=1,
             )
+            motion_step_buffer = torch.cat(
+                [motion_step_buffer[:, 1:], current_motion_steps.unsqueeze(1)],
+                dim=1,
+            )
+
+            condition_steps_for_trace = None
+            condition_object_steps_for_trace = None
+            future_steps_for_trace = None
+            future_object_steps_for_trace = None
 
             if needs_policy:
                 policy_obs = {
-                    "proprio": proprio_buffer,
-                    "observation_pointcloud": obs_pc_buffer,
-                    "synthetic_robot_pointcloud": robot_pc_buffer,
+                    "proprio": proprio_buffer[:, observation_sample_indices],
+                    "observation_pointcloud": obs_pc_buffer[
+                        :, observation_sample_indices
+                    ],
+                    "synthetic_robot_pointcloud": robot_pc_buffer[
+                        :, observation_sample_indices
+                    ],
                 }
                 policy_cond = {
                     "motion_condition": current_cond["motion_condition"],
@@ -1378,8 +1476,79 @@ def main() -> None:
                     future_cond = None
                 with torch.no_grad():
                     result = policy.predict_action(policy_obs, policy_cond, future_cond)
-                action_chunk = result["action"]
+                active_prediction_call_index = policy_predict_calls
+                policy_predict_calls += 1
+                if args.execution_action_steps is None:
+                    action_chunk = result["action"]
+                else:
+                    action_chunk = result["action_pred"][
+                        :,
+                        observation_history_span : observation_history_span + n_action_steps,
+                    ]
+                if int(action_chunk.shape[1]) != n_action_steps:
+                    raise RuntimeError(
+                        "Policy returned an unexpected action chunk length: "
+                        f"{int(action_chunk.shape[1])} != configured {n_action_steps}"
+                    )
                 action_chunk_idx = 0
+
+                motion_start_steps = eval_motion.motion.motion_start_idx[
+                    eval_motion.motion_ids
+                ]
+                motion_start_steps = torch.maximum(
+                    motion_start_steps,
+                    episode_start_steps.to(
+                        device=device,
+                        dtype=current_motion_steps.dtype,
+                    ),
+                )
+                motion_end_steps = (
+                    eval_motion.motion.motion_end_idx[eval_motion.motion_ids] - 1
+                )
+                condition_start_steps = (
+                    current_motion_steps - observation_history_span
+                )
+                condition_steps_for_trace = torch.stack(
+                    [
+                        torch.minimum(
+                            torch.maximum(
+                                condition_start_steps + offset,
+                                motion_start_steps,
+                            ),
+                            motion_end_steps,
+                        )
+                        for offset in range(horizon)
+                    ],
+                    dim=1,
+                )
+                condition_object_steps_for_trace = torch.minimum(
+                    condition_steps_for_trace + object_condition_timestep_offset,
+                    motion_end_steps.unsqueeze(1),
+                )
+                future_offsets = [
+                    int(value)
+                    for value in (
+                        getattr(cfg.policy, "future_cond_offsets", []) or []
+                    )
+                ]
+                if future_offsets:
+                    future_steps_for_trace = torch.stack(
+                        [
+                            torch.minimum(
+                                torch.maximum(
+                                    condition_start_steps + offset,
+                                    motion_start_steps,
+                                ),
+                                motion_end_steps,
+                            )
+                            for offset in future_offsets
+                        ],
+                        dim=1,
+                    )
+                    future_object_steps_for_trace = torch.minimum(
+                        future_steps_for_trace + object_condition_timestep_offset,
+                        motion_end_steps.unsqueeze(1),
+                    )
 
                 if (
                     args.distribution_dump_npz is not None
@@ -1425,12 +1594,60 @@ def main() -> None:
                     )
                     distribution_rows += keep
 
-            actions = action_chunk[:, action_chunk_idx]
+            executed_chunk_slot = action_chunk_idx
+            actions = action_chunk[:, executed_chunk_slot]
             action_chunk_idx += 1
             if actions.shape[-1] != env.dim_actions:
                 raise RuntimeError(
                     f"DP3 action dim {actions.shape[-1]} does not match env.dim_actions {env.dim_actions}."
                 )
+
+            if (
+                args.temporal_trace_json is not None
+                and len(temporal_trace_rows) < args.temporal_trace_max_steps
+            ):
+                selected_motion_steps = motion_step_buffer[
+                    :, observation_sample_indices
+                ]
+                trace_row: dict[str, Any] = {
+                    "env_step_before_action": step_idx,
+                    "predict_called": bool(needs_policy),
+                    "prediction_call_index": active_prediction_call_index,
+                    "motion_timestep": current_motion_steps.detach().cpu().tolist(),
+                    "observation_timesteps": (
+                        selected_motion_steps.detach().cpu().tolist()
+                    ),
+                    "executed_chunk_slot": executed_chunk_slot,
+                    "executed_action_pred_index": (
+                        observation_history_span + executed_chunk_slot
+                    ),
+                }
+                if needs_policy:
+                    trace_row.update(
+                        {
+                            "condition_timesteps": (
+                                condition_steps_for_trace.detach().cpu().tolist()
+                            ),
+                            "condition_object_timesteps": (
+                                condition_object_steps_for_trace.detach()
+                                .cpu()
+                                .tolist()
+                            ),
+                            "future_condition_timesteps": (
+                                future_steps_for_trace.detach().cpu().tolist()
+                                if future_steps_for_trace is not None
+                                else []
+                            ),
+                            "future_condition_object_timesteps": (
+                                future_object_steps_for_trace.detach()
+                                .cpu()
+                                .tolist()
+                                if future_object_steps_for_trace is not None
+                                else []
+                            ),
+                        }
+                    )
+                temporal_trace_rows.append(trace_row)
 
             pre_step_motion_steps = eval_motion.time_steps.clone()
             pre_step_motion_ids = eval_motion.motion_ids.clone()
@@ -1490,18 +1707,30 @@ def main() -> None:
                     episode_start_steps=episode_start_steps,
                     build_conditions=False,
                 )
-                proprio_buffer[new_rollout] = reset_obs["proprio"][new_rollout].unsqueeze(1).expand(-1, n_obs_steps, -1)
+                proprio_buffer[new_rollout] = reset_obs["proprio"][new_rollout].unsqueeze(1).expand(
+                    -1, observation_history_length, -1
+                )
                 obs_pc_buffer[new_rollout] = reset_obs["observation_pointcloud"][new_rollout].unsqueeze(1).expand(
-                    -1, n_obs_steps, -1, -1
+                    -1, observation_history_length, -1, -1
                 )
                 robot_pc_buffer[new_rollout] = reset_obs["synthetic_robot_pointcloud"][new_rollout].unsqueeze(1).expand(
-                    -1, n_obs_steps, -1, -1
+                    -1, observation_history_length, -1, -1
                 )
+                motion_step_buffer[new_rollout] = eval_motion.time_steps[
+                    new_rollout
+                ].unsqueeze(1).expand(-1, observation_history_length)
 
         metrics = {
             "checkpoint": str(dp3_checkpoint),
             "num_envs": int(env.num_envs),
             "num_eval_steps": int(args.num_eval_steps),
+            "policy_predict_calls": policy_predict_calls,
+            "checkpoint_n_action_steps": checkpoint_n_action_steps,
+            "execution_n_action_steps": n_action_steps,
+            "n_obs_steps": n_obs_steps,
+            "horizon": horizon,
+            "temporal_stride": temporal_stride,
+            "action_start_index": observation_history_span,
             "finished_episodes": len(finished_ep_returns),
             "motion_wrap_resets": motion_wrap_resets,
             "done_resets": done_resets,
@@ -1541,6 +1770,49 @@ def main() -> None:
         metrics_path = args.metrics_json or (run_dir / "metrics.json")
         metrics_path.parent.mkdir(parents=True, exist_ok=True)
         metrics_path.write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
+        if args.temporal_trace_json is not None:
+            trace_path = args.temporal_trace_json.expanduser()
+            trace_path.parent.mkdir(parents=True, exist_ok=True)
+            trace_payload = {
+                "format": "ohm.dp3_eval_temporal_trace.v1",
+                "checkpoint": str(dp3_checkpoint),
+                "num_envs": int(env.num_envs),
+                "num_eval_steps": int(args.num_eval_steps),
+                "policy_predict_calls": policy_predict_calls,
+                "n_obs_steps": n_obs_steps,
+                "horizon": horizon,
+                "checkpoint_n_action_steps": checkpoint_n_action_steps,
+                "execution_n_action_steps": n_action_steps,
+                "temporal_stride": temporal_stride,
+                "observation_sample_indices": list(observation_sample_indices),
+                "action_start_index": observation_history_span,
+                "future_cond_offsets": [
+                    int(value)
+                    for value in (
+                        getattr(cfg.policy, "future_cond_offsets", []) or []
+                    )
+                ],
+                "object_condition_timestep_offset": (
+                    object_condition_timestep_offset
+                ),
+                "trace_rows": temporal_trace_rows,
+            }
+            trace_path.write_text(
+                json.dumps(trace_payload, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            metrics["temporal_trace_json"] = str(trace_path)
+            metrics["temporal_trace_rows"] = len(temporal_trace_rows)
+            metrics_path.write_text(
+                json.dumps(metrics, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            cprint(
+                f"[INFO] Temporal trace written to {trace_path}: "
+                f"{policy_predict_calls} batched policy calls over "
+                f"{args.num_eval_steps} env steps.",
+                "green",
+            )
         if args.distribution_dump_npz is not None:
             if distribution_rows == 0:
                 raise RuntimeError(

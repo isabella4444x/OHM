@@ -52,6 +52,9 @@ class OHMDP3Dataset(BaseDataset):
         pad_after: int,
         future_cond_offsets: Sequence[int] | None = None,
         n_obs_steps: int = 2,
+        n_action_steps: int = 1,
+        temporal_stride: int = 1,
+        cover_valid_action_chunks: bool = False,
         seed: int = 42,
         val_ratio: float = 0.1,
         max_episodes: int | None = None,
@@ -66,12 +69,46 @@ class OHMDP3Dataset(BaseDataset):
         self.pad_before = int(pad_before)
         self.pad_after = int(pad_after)
         self.n_obs_steps = int(n_obs_steps)
+        self.n_action_steps = int(n_action_steps)
+        self.temporal_stride = int(temporal_stride)
+        self.action_start_index = (self.n_obs_steps - 1) * self.temporal_stride
+        self.cover_valid_action_chunks = bool(cover_valid_action_chunks)
         self.future_cond_offsets = tuple(sorted({int(v) for v in (future_cond_offsets or [])}))
-        self.sample_horizon = max(self.horizon, max(self.future_cond_offsets, default=-1) + 1)
-        if self.horizon < 1 or self.n_obs_steps < 1:
-            raise ValueError("horizon and n_obs_steps must be positive")
+        self.sample_horizon = (
+            self.horizon
+            if self.cover_valid_action_chunks
+            else max(self.horizon, max(self.future_cond_offsets, default=-1) + 1)
+        )
+        if (
+            self.horizon < 1
+            or self.n_obs_steps < 1
+            or self.n_action_steps < 1
+            or self.temporal_stride < 1
+        ):
+            raise ValueError(
+                "horizon, n_obs_steps, n_action_steps and temporal_stride must be positive"
+            )
         if any(v < 0 for v in self.future_cond_offsets):
             raise ValueError("future_cond_offsets must be non-negative")
+        if self.action_start_index + self.n_action_steps > self.horizon:
+            raise ValueError(
+                "Dense action horizon is too short for the strided observation history and "
+                "execution chunk: "
+                f"action_start_index={self.action_start_index}, "
+                f"n_action_steps={self.n_action_steps}, horizon={self.horizon}"
+            )
+        if self.cover_valid_action_chunks:
+            expected_pad_before = self.action_start_index
+            expected_pad_after = (
+                self.horizon - self.action_start_index - self.n_action_steps
+            )
+            if self.pad_before != expected_pad_before or self.pad_after != expected_pad_after:
+                raise ValueError(
+                    "cover_valid_action_chunks=True requires padding that enumerates every "
+                    "fully executable action chunk: "
+                    f"pad_before={expected_pad_before}, pad_after={expected_pad_after}, "
+                    f"got {self.pad_before}, {self.pad_after}"
+                )
         self._action_clip = tuple(float(v) for v in action_clip) if action_clip is not None else None
         self.use_synthetic_robot_pointcloud = bool(use_synthetic_robot_pointcloud)
         self.use_delta_action = (
@@ -324,8 +361,22 @@ class OHMDP3Dataset(BaseDataset):
         episode_id, start = self.index[idx]
         episode = self.episodes[episode_id]
         length = episode["actions"].shape[0]
-        seq_idx = np.clip(start + np.arange(self.horizon), 0, length - 1)
-        obs_idx = seq_idx[: self.n_obs_steps]
+        raw_seq_idx = start + np.arange(self.horizon)
+        seq_idx = np.clip(raw_seq_idx, 0, length - 1)
+        raw_obs_idx = start + np.arange(self.n_obs_steps) * self.temporal_stride
+        obs_idx = np.clip(raw_obs_idx, 0, length - 1)
+        if self.cover_valid_action_chunks:
+            action_loss_mask = (
+                np.asarray(episode["action_loss_mask"][seq_idx], dtype=np.float32)
+                if "action_loss_mask" in episode
+                else np.ones((self.horizon, *episode["actions"].shape[1:]), dtype=np.float32)
+            )
+            temporal_valid = ((raw_seq_idx >= 0) & (raw_seq_idx < length)).astype(
+                np.float32
+            )
+            action_loss_mask = action_loss_mask * temporal_valid.reshape(
+                self.horizon, *([1] * (action_loss_mask.ndim - 1))
+            )
         data: dict = {
             "obs": {
                 "proprio": np.asarray(episode["proprio"][obs_idx], dtype=np.float32),
@@ -353,8 +404,12 @@ class OHMDP3Dataset(BaseDataset):
                     episode["condition_pointcloud"][future_idx], dtype=np.float32
                 ),
             }
-        if "action_loss_mask" in episode:
-            data["action_loss_mask"] = np.asarray(episode["action_loss_mask"][seq_idx], dtype=np.float32)
+        if self.cover_valid_action_chunks:
+            data["action_loss_mask"] = action_loss_mask
+        elif "action_loss_mask" in episode:
+            data["action_loss_mask"] = np.asarray(
+                episode["action_loss_mask"][seq_idx], dtype=np.float32
+            )
         return dict_apply(data, torch.from_numpy)
 
     def _clip(self, action: np.ndarray) -> np.ndarray:

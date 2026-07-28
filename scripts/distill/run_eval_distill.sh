@@ -14,9 +14,10 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
 
-CHECKPOINT="${CHECKPOINT:-logs/dp3/2026.07.27/10.08.16_train_ohm_dp3_ohm_processed/checkpoints/latest.ckpt}"
+CHECKPOINT="${CHECKPOINT:-logs/dp3/2026.07.27/20.39.49_train_ohm_dp3_obs4_ohm_processed/checkpoints/latest.ckpt}"
 NUM_ENVS="${NUM_ENVS:-4}"
 NUM_EVAL_STEPS="${NUM_EVAL_STEPS:-500}"
+EXECUTION_ACTION_STEPS="${EXECUTION_ACTION_STEPS:-4}"
 DEVICE="${DEVICE:-}"
 HEADLESS="${HEADLESS:-True}"
 SEED="${SEED:-42}"
@@ -67,6 +68,8 @@ START_AT_TIMESTEP_ZERO_PROB="${START_AT_TIMESTEP_ZERO_PROB:-1.0}"
 METRICS_JSON="${METRICS_JSON:-}"
 DISTRIBUTION_DUMP_NPZ="${DISTRIBUTION_DUMP_NPZ:-}"
 DISTRIBUTION_DUMP_MAX_SAMPLES="${DISTRIBUTION_DUMP_MAX_SAMPLES:-512}"
+TEMPORAL_TRACE_JSON="${TEMPORAL_TRACE_JSON:-}"
+TEMPORAL_TRACE_MAX_STEPS="${TEMPORAL_TRACE_MAX_STEPS:-64}"
 NO_EMA="${NO_EMA:-False}"
 WITH_BASE="${WITH_BASE:-}"
 RELATIVE_POSE_TO_BASE="${RELATIVE_POSE_TO_BASE:-}"
@@ -180,6 +183,7 @@ ARGS=(
   "$DELTA_ACTION_CLI"
 )
 [[ -n "$DEVICE" ]] && ARGS+=(--device "$DEVICE")
+[[ -n "$EXECUTION_ACTION_STEPS" ]] && ARGS+=(--execution-action-steps "$EXECUTION_ACTION_STEPS")
 [[ -n "$OUTPUT_DIR" ]] && ARGS+=(--output-dir "$OUTPUT_DIR")
 [[ -n "$OBJECT_POINTCLOUD_PATH" ]] && ARGS+=(--object-pointcloud-path "$OBJECT_POINTCLOUD_PATH")
 [[ -n "$ROBOT_POINTCLOUD_PATH" ]] && ARGS+=(--robot-pointcloud-path "$ROBOT_POINTCLOUD_PATH")
@@ -203,6 +207,12 @@ if [[ -n "$DISTRIBUTION_DUMP_NPZ" ]]; then
   ARGS+=(
     --distribution-dump-npz "$DISTRIBUTION_DUMP_NPZ"
     --distribution-dump-max-samples "$DISTRIBUTION_DUMP_MAX_SAMPLES"
+  )
+fi
+if [[ -n "$TEMPORAL_TRACE_JSON" ]]; then
+  ARGS+=(
+    --temporal-trace-json "$TEMPORAL_TRACE_JSON"
+    --temporal-trace-max-steps "$TEMPORAL_TRACE_MAX_STEPS"
   )
 fi
 [[ "${VIDEO_ENABLED,,}" == "true" || "$VIDEO_ENABLED" == "1" ]] && ARGS+=(--video)
@@ -267,8 +277,10 @@ if [[ "$RANDOMIZATION_MODE" == robot_init || "$RANDOMIZATION_MODE" == both ]]; t
   echo "Robot yaw Gaussian std/limit: $ROBOT_ROTATION_NOISE / $ROBOT_ROTATION_NOISE_LIMIT"
 fi
 echo "Eval steps/envs: $NUM_EVAL_STEPS/$NUM_ENVS"
+echo "Execution action steps: ${EXECUTION_ACTION_STEPS:-from checkpoint}"
 echo "Video: $VIDEO_ENABLED"
 echo "Distribution dump: ${DISTRIBUTION_DUMP_NPZ:-disabled}"
+echo "Temporal trace: ${TEMPORAL_TRACE_JSON:-disabled}"
 
 python scripts/distill/eval_distill.py \
   "${ARGS[@]}" \

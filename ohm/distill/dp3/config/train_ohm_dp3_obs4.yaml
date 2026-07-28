@@ -1,0 +1,18 @@
+defaults:
+  - train_ohm_dp3
+  - _self_
+
+name: train_ohm_dp3_obs4
+
+# Dense 50 Hz temporal layout:
+# - observations are four consecutive frames [t-3, t-2, t-1, t]
+# - the diffusion trajectory remains eight consecutive action/condition frames
+# - only action_pred[:, 3] is executed before replanning
+horizon: 8
+n_obs_steps: 4
+n_action_steps: 1
+
+# Offsets are relative to the shared sequence start (t-3), not current time t.
+# [12, 22] preserves the original obs2 model's current-relative landmarks
+# at [t+9, t+19].
+future_cond_offsets: [12, 22]

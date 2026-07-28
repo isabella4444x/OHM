@@ -48,6 +48,8 @@ class DP3(BasePolicy):
             use_pointcloud_source_mask: bool = True,
             use_synthetic_robot_pointcloud: bool = True,
             future_cond_offsets: Sequence[int] | None = None,
+            temporal_stride: int = 1,
+            apply_action_loss_mask: bool = False,
             augmentation: dict | None = None,
             # parameters passed to step
             **kwargs):
@@ -91,6 +93,9 @@ class DP3(BasePolicy):
         cond_feature_dim = cond_encoder.output_shape()
         
         offsets = tuple(sorted({int(offset) for offset in (future_cond_offsets or [])}))
+        temporal_stride = int(temporal_stride)
+        if temporal_stride < 1:
+            raise ValueError("temporal_stride must be positive.")
         if any(offset < 0 for offset in offsets):
             raise ValueError("future_cond_offsets must be non-negative integers.")
         if offsets and "cross_attention" in self.condition_type:
@@ -145,7 +150,9 @@ class DP3(BasePolicy):
             )
             self.register_buffer(
                 "future_cond_offset_tensor",
-                torch.tensor(offsets, dtype=torch.float32).view(1, len(offsets), 1),
+                (
+                    torch.tensor(offsets, dtype=torch.float32) / float(temporal_stride)
+                ).view(1, len(offsets), 1),
                 persistent=False,
             )
         else:
@@ -170,6 +177,16 @@ class DP3(BasePolicy):
         self.action_dim = action_dim
         self.n_action_steps = n_action_steps
         self.n_obs_steps = n_obs_steps
+        self.temporal_stride = temporal_stride
+        self.apply_action_loss_mask = bool(apply_action_loss_mask)
+        self.action_start_index = (self.n_obs_steps - 1) * self.temporal_stride
+        if self.action_start_index + self.n_action_steps > self.horizon:
+            raise ValueError(
+                "Dense action horizon is too short for the strided observation history and "
+                "execution chunk: "
+                f"action_start_index={self.action_start_index}, "
+                f"n_action_steps={self.n_action_steps}, horizon={self.horizon}"
+            )
         self.kwargs = kwargs
         self.aug_cfg = augmentation or {}
 
@@ -289,8 +306,10 @@ class DP3(BasePolicy):
         naction_pred = nsample[..., :Da]
         action_pred = self.normalizer['action'].unnormalize(naction_pred)
 
-        # Get action (from To-1 to To-1+n_action_steps)
-        start = To - 1
+        # Observation samples are separated by temporal_stride dense control
+        # steps. The newest observation therefore aligns with this dense action
+        # index rather than n_obs_steps - 1.
+        start = self.action_start_index
         end = start + self.n_action_steps
         action = action_pred[:, start:end]
 
@@ -367,6 +386,18 @@ class DP3(BasePolicy):
 
         # Compute loss mask
         loss_mask = (~condition_mask).type(nactions.dtype)
+        batch_action_loss_mask = batch.get("action_loss_mask")
+        if self.apply_action_loss_mask and batch_action_loss_mask is not None:
+            batch_action_loss_mask = batch_action_loss_mask.to(
+                device=nactions.device,
+                dtype=nactions.dtype,
+            )
+            if batch_action_loss_mask.shape != nactions.shape:
+                raise ValueError(
+                    "action_loss_mask shape "
+                    f"{batch_action_loss_mask.shape} must match action shape {nactions.shape}"
+                )
+            loss_mask = loss_mask * batch_action_loss_mask
         if inactive_hand_loss_mask is not None:
             inactive_hand_loss_mask = inactive_hand_loss_mask.to(
                 device=nactions.device,
