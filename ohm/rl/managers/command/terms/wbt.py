@@ -21,6 +21,7 @@ from ohm.rl.utils.rotations import (
     quat_from_euler_xyz,
     quat_inverse,
     quat_mul,
+    quat_to_angle_axis,
     slerp,
     yaw_quat,
 )
@@ -643,6 +644,76 @@ class MotionCommand(CommandTermBase):
         self.tracked_body_indexes = self._get_index_of_a_in_b(
             self.motion_cfg.body_names_to_track, robot_body_names, self.device
         )
+        self._trajectory_wrist_names = ("left_wrist_yaw_link", "right_wrist_yaw_link")
+        self._trajectory_ankle_names = ("left_ankle_roll_link", "right_ankle_roll_link")
+        trajectory_features_enabled = (
+            self.motion_cfg.randomize_trajectory or self.motion_cfg.validate_trajectory
+        )
+        required_augmentation_bodies = (*self._trajectory_wrist_names, *self._trajectory_ankle_names)
+        missing_augmentation_bodies = [
+            name for name in required_augmentation_bodies if name not in self.motion_cfg.body_names_to_track
+        ]
+        if missing_augmentation_bodies and trajectory_features_enabled:
+            raise ValueError(
+                "Trajectory augmentation bodies must be tracked: "
+                f"{missing_augmentation_bodies}"
+            )
+        if missing_augmentation_bodies:
+            self._trajectory_wrist_tracked_indices = torch.empty(
+                0, dtype=torch.long, device=self.device
+            )
+            self._trajectory_ankle_tracked_indices = torch.empty(
+                0, dtype=torch.long, device=self.device
+            )
+        else:
+            self._trajectory_wrist_tracked_indices = torch.tensor(
+                [self.motion_cfg.body_names_to_track.index(name) for name in self._trajectory_wrist_names],
+                dtype=torch.long,
+                device=self.device,
+            )
+            self._trajectory_ankle_tracked_indices = torch.tensor(
+                [self.motion_cfg.body_names_to_track.index(name) for name in self._trajectory_ankle_names],
+                dtype=torch.long,
+                device=self.device,
+            )
+        root_tracked_indices = torch.where(self.tracked_body_indexes == 0)[0]
+        if root_tracked_indices.numel() != 1 and trajectory_features_enabled:
+            raise ValueError(
+                "Trajectory root augmentation requires the articulation root body to appear "
+                "exactly once in body_names_to_track"
+            )
+        self._trajectory_root_tracked_index = (
+            int(root_tracked_indices.item()) if root_tracked_indices.numel() == 1 else 0
+        )
+        ref_body_name = self.motion_cfg.body_name_ref[0]
+        if ref_body_name not in self.motion_cfg.body_names_to_track and trajectory_features_enabled:
+            raise ValueError(
+                "Trajectory augmentation requires body_name_ref to be present in "
+                f"body_names_to_track: {ref_body_name}"
+            )
+        self._trajectory_ref_tracked_index = (
+            self.motion_cfg.body_names_to_track.index(ref_body_name)
+            if ref_body_name in self.motion_cfg.body_names_to_track
+            else 0
+        )
+        if trajectory_features_enabled:
+            (
+                self._trajectory_global_rotation_centers,
+                self._trajectory_interaction_rotation_centers,
+                self._trajectory_root_rotation_centers,
+                self._trajectory_ankle_rotation_centers,
+            ) = self._compute_trajectory_rotation_centers()
+        else:
+            zero_centers = torch.zeros(
+                self.motion.num_motions,
+                3,
+                dtype=self.motion.body_pos_w.dtype,
+                device=self.device,
+            )
+            self._trajectory_global_rotation_centers = zero_centers
+            self._trajectory_interaction_rotation_centers = zero_centers.clone()
+            self._trajectory_root_rotation_centers = zero_centers.clone()
+            self._trajectory_ankle_rotation_centers = zero_centers.clone()
 
         # 3. get the name of the object, or indices of the object
         if self.motion.has_object:
@@ -673,9 +744,12 @@ class MotionCommand(CommandTermBase):
         env_ids = self._ensure_index_tensor(env_ids)
         if env_ids.numel() == 0:
             return
+        validating = getattr(self, "_trajectory_validation_in_progress", False)
 
         # 0. Sample the time steps
-        if self.motion_cfg.use_adaptive_timesteps_sampler:
+        if validating:
+            phase = torch.zeros(env_ids.numel(), device=self.device)
+        elif self.motion_cfg.use_adaptive_timesteps_sampler:
             # Match BeyondMimic behavior: update failed bins from environments
             # that terminated before this reset, then sample new phases.
             episode_failed = self._env.termination_manager.terminated[env_ids]
@@ -686,15 +760,23 @@ class MotionCommand(CommandTermBase):
         else:
             phase = torch.rand(env_ids.numel(), device=self.device)
 
-        if self._env.is_evaluating:
+        if self._env.is_evaluating or validating:
             phase = torch.zeros_like(phase)
 
         # For multi-motion: randomly assign each env to a motion, sample within that motion's range
         n = env_ids.numel()
         num_motions = self.motion.num_motions
-        self.motion_ids[env_ids] = torch.randint(0, num_motions, (n,), device=self.device)
+        if not validating and not getattr(self, "_trajectory_validation_completed", False):
+            self.motion_ids[env_ids] = torch.randint(0, num_motions, (n,), device=self.device)
         start_idx = self.motion.motion_start_idx[self.motion_ids[env_ids]]
-        end_idx = self.motion.motion_end_idx[self.motion_ids[env_ids]]
+        source_end_idx = self.motion.motion_end_idx[self.motion_ids[env_ids]]
+        if not getattr(self, "_trajectory_validation_completed", False):
+            self.trajectory_end_steps[env_ids] = source_end_idx
+        end_idx = torch.where(
+            self.trajectory_end_steps[env_ids] > start_idx + 1,
+            self.trajectory_end_steps[env_ids],
+            source_end_idx,
+        )
         motion_len = end_idx - start_idx
 
         self.time_steps[env_ids] = start_idx + (phase * (motion_len - 1).float()).long()
@@ -714,6 +796,10 @@ class MotionCommand(CommandTermBase):
         already_last_timestep_mask = self.time_steps[env_ids] >= end_idx - 1
         self.time_steps[env_ids] = torch.where(already_last_timestep_mask, end_idx - 2, self.time_steps[env_ids])
 
+        # Sample one hierarchy for the complete reference trajectory:
+        # T_global for the scene, T_interaction for object+wrists, then micro-residuals.
+        self._sample_trajectory_randomization(env_ids)
+
         # 1. Get the root/body poses from the motion data
         root_pos = self.root_pos_w[env_ids].clone()
         root_rot = self.root_quat_w[env_ids].clone()
@@ -725,34 +811,35 @@ class MotionCommand(CommandTermBase):
 
         # 2. Adding noise
         # 2.1 prepare the noise scale
-        dof_pos_noise = self.init_pose_cfg.dof_pos * self.init_pose_cfg.overall_noise_scale  # float
+        initial_noise_scale = 0.0 if validating else self.init_pose_cfg.overall_noise_scale
+        dof_pos_noise = self.init_pose_cfg.dof_pos * initial_noise_scale  # float
         root_pos_noise = (
             torch.tensor(
                 self.init_pose_cfg.root_pos,
                 device=self.device,
             )
-            * self.init_pose_cfg.overall_noise_scale
+            * initial_noise_scale
         )  # (3,)
         root_rot_noise_rpy = (
             torch.tensor(
                 self.init_pose_cfg.root_rot,
                 device=self.device,
             )
-            * self.init_pose_cfg.overall_noise_scale
+            * initial_noise_scale
         )  # (3,)
         root_vel_noise = (
             torch.tensor(
                 self.init_pose_cfg.root_lin_vel,
                 device=self.device,
             )
-            * self.init_pose_cfg.overall_noise_scale
+            * initial_noise_scale
         )  # (3,)
         root_ang_vel_noise_rpy = (
             torch.tensor(
                 self.init_pose_cfg.root_ang_vel,
                 device=self.device,
             )
-            * self.init_pose_cfg.overall_noise_scale
+            * initial_noise_scale
         )  # (3,)
 
         # 2.2 Adding noise to dof_pos, root_pos, root_vel, root_ang_vel, root_rot
@@ -788,7 +875,7 @@ class MotionCommand(CommandTermBase):
             torch.rand(root_ang_vel.shape, device=self.device) - 0.5
         ) * 2 * root_ang_vel_noise_rpy.unsqueeze(0)  # (num_envs, 3)
 
-        if self.init_pose_cfg.randomize_robot_initial_pose:
+        if self.init_pose_cfg.randomize_robot_initial_pose and not validating:
             # Keep joints and velocities exactly on the reference. Only root XYZ
             # and yaw receive clipped Gaussian augmentation.
             target_dof_pos = dof_pos
@@ -853,14 +940,14 @@ class MotionCommand(CommandTermBase):
                 [self.init_pose_cfg.object_pos],
                 device=self.device,
             )
-            obj_pos_noise = obj_pos_noise * self.init_pose_cfg.overall_noise_scale  # (3,)
+            obj_pos_noise = obj_pos_noise * initial_noise_scale  # (3,)
             target_obj_pos = obj_pos + (torch.rand(obj_pos.shape, device=self.device) - 0.5) * 2 * obj_pos_noise
 
             obj_rot_noise_rpy = torch.tensor(
                 self.init_pose_cfg.object_rot,
                 device=self.device,
             )
-            obj_rot_noise_rpy = obj_rot_noise_rpy * self.init_pose_cfg.overall_noise_scale  # (3,)
+            obj_rot_noise_rpy = obj_rot_noise_rpy * initial_noise_scale  # (3,)
             if torch.any(obj_rot_noise_rpy != 0):
                 rand_obj_rpy = (torch.rand((len(env_ids), 3), device=self.device) - 0.5) * 2 * obj_rot_noise_rpy
                 obj_orientations_delta = quat_from_euler_xyz(
@@ -895,7 +982,12 @@ class MotionCommand(CommandTermBase):
 
         # BeyondMimic-style behavior: when the clip ends, resample motion and
         # reset robot/object state without terminating the whole episode.
-        per_motion_end = self.motion.motion_end_idx[self.motion_ids]
+        source_end = self.motion.motion_end_idx[self.motion_ids]
+        per_motion_end = torch.where(
+            self.trajectory_end_steps > self.motion.motion_start_idx[self.motion_ids] + 1,
+            self.trajectory_end_steps,
+            source_end,
+        )
         ended_env_ids = torch.where(self.time_steps >= per_motion_end)[0]
         if ended_env_ids.numel() > 0:
             self.reset(ended_env_ids)
@@ -912,6 +1004,16 @@ class MotionCommand(CommandTermBase):
         # If I take this motion data and adapt it to where my robot currently is
         # (accounting for position(x, y) offset and yaw difference of a reference body),
         # what should each body part's target pose be?
+
+        # Grouped augmentation deliberately deforms only root, wrists, and ankles.
+        # Those targets are already expressed in world coordinates and must not
+        # receive the legacy reference-body re-anchoring a second time.
+        if self.motion_cfg.randomize_trajectory:
+            self.body_pos_relative_w = self.body_pos_w
+            self.body_quat_relative_w = self.body_quat_w
+            if self.motion_cfg.use_adaptive_timesteps_sampler:
+                self.adaptive_timesteps_sampler.update_bin_failed_count()
+            return
 
         ## 1.0 get the reference body poses
 
@@ -962,73 +1064,188 @@ class MotionCommand(CommandTermBase):
 
     @property
     def command(self) -> torch.Tensor:
+        """Joint-level policy condition for the final validated reference.
+
+        Trajectory augmentation changes the wrist/ankle targets relative to the
+        root.  The corresponding IK joint solution must therefore be used here,
+        rather than the unaugmented motion-file joints.
+        """
         return torch.cat([self.joint_pos, self.joint_vel], dim=1)
 
     #########################################################################################
     ## Robot from motion data
     #########################################################################################
     @property
+    def _has_validated_trajectory_reference(self) -> bool:
+        return bool(
+            getattr(self, "_trajectory_validation_completed", False)
+            and getattr(self, "trajectory_reference_filled", None) is not None
+        )
+
+    def _trajectory_frame_offsets(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return current per-environment local frame offsets and clip lengths."""
+        motion_start = self.motion.motion_start_idx[self.motion_ids]
+        motion_end = self.motion.motion_end_idx[self.motion_ids]
+        lengths = motion_end - motion_start
+        offsets = self.time_steps - motion_start
+        offsets = torch.maximum(offsets, torch.zeros_like(offsets))
+        offsets = torch.minimum(offsets, lengths - 1)
+        return offsets, lengths
+
+    def _gather_validated_reference(
+        self,
+        values: torch.Tensor,
+        offsets: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if offsets is None:
+            offsets, _ = self._trajectory_frame_offsets()
+        env_ids = torch.arange(self.num_envs, device=self.device)
+        return values[env_ids, offsets]
+
+    def _validated_linear_velocity(self, values: torch.Tensor) -> torch.Tensor:
+        """Finite-difference a cached validated trajectory at the current frame."""
+        offsets, lengths = self._trajectory_frame_offsets()
+        prev_offsets = torch.clamp(offsets - 1, min=0)
+        next_offsets = torch.minimum(offsets + 1, lengths - 1)
+        prev_values = self._gather_validated_reference(values, prev_offsets)
+        next_values = self._gather_validated_reference(values, next_offsets)
+        span = (next_offsets - prev_offsets).clamp_min(1).to(values.dtype)
+        span_shape = (self.num_envs,) + (1,) * (values.ndim - 2)
+        return (next_values - prev_values) * float(self.motion.fps) / span.view(span_shape)
+
+    def _validated_angular_velocity(self, quaternions: torch.Tensor) -> torch.Tensor:
+        """Finite-difference cached world-frame quaternions."""
+        offsets, lengths = self._trajectory_frame_offsets()
+        prev_offsets = torch.clamp(offsets - 1, min=0)
+        next_offsets = torch.minimum(offsets + 1, lengths - 1)
+        prev_quat = self._gather_validated_reference(quaternions, prev_offsets)
+        next_quat = self._gather_validated_reference(quaternions, next_offsets)
+        delta_quat = quat_mul(
+            next_quat,
+            quat_inverse(prev_quat, w_last=True),
+            w_last=True,
+        )
+        axis_angle = quat_to_angle_axis(delta_quat)[1]
+        span = (next_offsets - prev_offsets).clamp_min(1).to(quaternions.dtype)
+        span_shape = (self.num_envs,) + (1,) * (quaternions.ndim - 2)
+        return axis_angle * float(self.motion.fps) / span.view(span_shape)
+
+    @property
     def joint_pos(self) -> torch.Tensor:
+        if self._has_validated_trajectory_reference:
+            return self._gather_validated_reference(self.trajectory_joint_pos)
         return self.motion.joint_pos[self.time_steps]
 
     @property
     def joint_vel(self) -> torch.Tensor:
+        if self._has_validated_trajectory_reference:
+            return self._validated_linear_velocity(self.trajectory_joint_pos)
         return self.motion.joint_vel[self.time_steps]
 
     @property
     def body_pos_w(self) -> torch.Tensor:
-        return (
+        if self._has_validated_trajectory_reference:
+            return self._gather_validated_reference(
+                self.trajectory_body_pos
+            ) + self._env.simulator.scene.env_origins[:, None, :]
+        return self._transform_body_positions(
             self.motion.body_pos_w[self.time_steps][:, self.tracked_body_indexes]
-            + self._env.simulator.scene.env_origins[:, None, :]
-        )
+        ) + self._env.simulator.scene.env_origins[:, None, :]
 
     @property
     def body_quat_w(self) -> torch.Tensor:
-        return self.motion.body_quat_w[self.time_steps][:, self.tracked_body_indexes]
+        if self._has_validated_trajectory_reference:
+            return self._gather_validated_reference(self.trajectory_body_quat)
+        return self._transform_body_quaternions(
+            self.motion.body_quat_w[self.time_steps][:, self.tracked_body_indexes]
+        )
 
     @property
     def body_lin_vel_w(self) -> torch.Tensor:
-        return self.motion.body_lin_vel_w[self.time_steps][:, self.tracked_body_indexes]
+        if self._has_validated_trajectory_reference:
+            return self._validated_linear_velocity(self.trajectory_body_pos)
+        return self._transform_body_vectors(
+            self.motion.body_lin_vel_w[self.time_steps][:, self.tracked_body_indexes]
+        )
 
     @property
     def body_ang_vel_w(self) -> torch.Tensor:
-        return self.motion.body_ang_vel_w[self.time_steps][:, self.tracked_body_indexes]
+        if self._has_validated_trajectory_reference:
+            return self._validated_angular_velocity(self.trajectory_body_quat)
+        return self._transform_body_vectors(
+            self.motion.body_ang_vel_w[self.time_steps][:, self.tracked_body_indexes]
+        )
 
     @property
     def ref_pos_w(self) -> torch.Tensor:
-        return self.motion.body_pos_w[self.time_steps, self.ref_body_index] + self._env.simulator.scene.env_origins
+        if self._has_validated_trajectory_reference:
+            return self.body_pos_w[:, self._trajectory_ref_tracked_index]
+        return self._transform_global_positions(
+            self.motion.body_pos_w[self.time_steps, self.ref_body_index]
+        ) + self._env.simulator.scene.env_origins
 
     @property
     def ref_quat_w(self) -> torch.Tensor:
-        return self.motion.body_quat_w[self.time_steps, self.ref_body_index]
+        if self._has_validated_trajectory_reference:
+            return self.body_quat_w[:, self._trajectory_ref_tracked_index]
+        return self._transform_global_quaternions(
+            self.motion.body_quat_w[self.time_steps, self.ref_body_index]
+        )
 
     @property
     def ref_lin_vel_w(self) -> torch.Tensor:
-        return self.motion.body_lin_vel_w[self.time_steps, self.ref_body_index]
+        if self._has_validated_trajectory_reference:
+            return self.body_lin_vel_w[:, self._trajectory_ref_tracked_index]
+        return self._rotate_global_vectors(
+            self.motion.body_lin_vel_w[self.time_steps, self.ref_body_index]
+        )
 
     @property
     def ref_ang_vel_w(self) -> torch.Tensor:
-        return self.motion.body_ang_vel_w[self.time_steps, self.ref_body_index]
+        if self._has_validated_trajectory_reference:
+            return self.body_ang_vel_w[:, self._trajectory_ref_tracked_index]
+        return self._rotate_global_vectors(
+            self.motion.body_ang_vel_w[self.time_steps, self.ref_body_index]
+        )
 
     @property
     def root_pos_w(self) -> torch.Tensor:
-        return self.motion.body_pos_w[self.time_steps, 0] + self._env.simulator.scene.env_origins
+        if self._has_validated_trajectory_reference:
+            return self.body_pos_w[:, self._trajectory_root_tracked_index]
+        return self._transform_root_positions(
+            self.motion.body_pos_w[self.time_steps, 0]
+        ) + self._env.simulator.scene.env_origins
 
     @property
     def root_quat_w(self) -> torch.Tensor:
-        return self.motion.body_quat_w[self.time_steps, 0]
+        if self._has_validated_trajectory_reference:
+            return self.body_quat_w[:, self._trajectory_root_tracked_index]
+        return self._transform_root_quaternions(self.motion.body_quat_w[self.time_steps, 0])
 
     @property
     def root_lin_vel_w(self) -> torch.Tensor:
-        return self.motion.body_lin_vel_w[self.time_steps, 0]
+        if self._has_validated_trajectory_reference:
+            return self.body_lin_vel_w[:, self._trajectory_root_tracked_index]
+        return self._rotate_root_vectors(self.motion.body_lin_vel_w[self.time_steps, 0])
 
     @property
     def root_ang_vel_w(self) -> torch.Tensor:
-        return self.motion.body_ang_vel_w[self.time_steps, 0]
+        if self._has_validated_trajectory_reference:
+            return self.body_ang_vel_w[:, self._trajectory_root_tracked_index]
+        return self._rotate_root_vectors(self.motion.body_ang_vel_w[self.time_steps, 0])
 
     @property
     def contact(self) -> torch.Tensor:
-        """Reference contact labels at the current motion timestep."""
+        """Contact labels committed with the final validated candidate.
+
+        The planar transforms preserve the temporal contact topology: object and
+        wrists share ``T_interaction``, while ankle augmentation preserves
+        height.  We still cache/copy labels with the candidate so that a failed
+        environment replaced from another valid environment cannot retain
+        labels from its previous source motion.
+        """
+        if self._has_validated_trajectory_reference:
+            return self._gather_validated_reference(self.trajectory_contact)
         return self.motion.contact[self.time_steps]
 
     #########################################################################################
@@ -1096,15 +1313,17 @@ class MotionCommand(CommandTermBase):
     @property
     def object_pos_w(self) -> torch.Tensor:
         # Applies env origins, but ideally we should rely on the simulator
-        return self.motion.object_pos_w[self.time_steps] + self._env.simulator.scene.env_origins
+        return self._transform_trajectory_positions(
+            self.motion.object_pos_w[self.time_steps]
+        ) + self._env.simulator.scene.env_origins
 
     @property
     def object_quat_w(self) -> torch.Tensor:
-        return self.motion.object_quat_w[self.time_steps]
+        return self._transform_trajectory_quaternions(self.motion.object_quat_w[self.time_steps])
 
     @property
     def object_lin_vel_w(self) -> torch.Tensor:
-        return self.motion.object_lin_vel_w[self.time_steps]
+        return self._rotate_trajectory_vectors(self.motion.object_lin_vel_w[self.time_steps])
 
     #########################################################################################
     ## Object from simulator
@@ -1128,6 +1347,90 @@ class MotionCommand(CommandTermBase):
     def init_buffers(self):
         self.time_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.motion_ids = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        if not hasattr(self, "trajectory_rotation_quat"):
+            # Layer 1: a small shared transform for the whole person/object scene.
+            self.trajectory_global_rotation_quat = torch.zeros(self.num_envs, 4, device=self.device)
+            self.trajectory_global_rotation_quat[:, 3] = 1.0
+            self.trajectory_global_translation = torch.zeros(self.num_envs, 3, device=self.device)
+            self.trajectory_global_rotation_center = torch.zeros(self.num_envs, 3, device=self.device)
+
+            # Layer 2: a Vid2Dex-style interaction transform shared by object and wrists.
+            self.trajectory_rotation_quat = torch.zeros(self.num_envs, 4, device=self.device)
+            self.trajectory_rotation_quat[:, 3] = 1.0
+            self.trajectory_translation = torch.zeros(self.num_envs, 3, device=self.device)
+            self.trajectory_rotation_center = torch.zeros(self.num_envs, 3, device=self.device)
+
+            # Retain root/ankle deformation as optional micro-residuals.
+            self.trajectory_root_rotation_quat = torch.zeros(self.num_envs, 4, device=self.device)
+            self.trajectory_root_rotation_quat[:, 3] = 1.0
+            self.trajectory_root_translation = torch.zeros(self.num_envs, 3, device=self.device)
+            self.trajectory_root_rotation_center = torch.zeros(self.num_envs, 3, device=self.device)
+
+            self.trajectory_ankle_rotation_quat = torch.zeros(self.num_envs, 4, device=self.device)
+            self.trajectory_ankle_rotation_quat[:, 3] = 1.0
+            self.trajectory_ankle_translation = torch.zeros(self.num_envs, 3, device=self.device)
+            self.trajectory_ankle_rotation_center = torch.zeros(self.num_envs, 3, device=self.device)
+
+            self.trajectory_randomization_initialized = torch.zeros(
+                self.num_envs, dtype=torch.bool, device=self.device
+            )
+            self.trajectory_end_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+            self._trajectory_validation_completed = False
+            self._trajectory_validation_in_progress = False
+            self.trajectory_validation_stats: dict[str, int | float] = {}
+
+            self.trajectory_reference_filled: torch.Tensor | None = None
+            if self.motion_cfg.validate_trajectory:
+                # Validation produces the canonical per-environment reference
+                # used by rewards, reset state, metrics, contact supervision,
+                # and the actor motion command. Store local-frame FK poses so
+                # candidates remain copyable across different env origins.
+                max_motion_frames = int(
+                    (
+                        self.motion.motion_end_idx
+                        - self.motion.motion_start_idx
+                    ).max()
+                )
+                num_tracked_bodies = len(self.motion_cfg.body_names_to_track)
+                num_dofs = self._env.simulator.num_dof
+                contact_shape = tuple(self.motion.contact.shape[1:])
+                self.trajectory_joint_pos = torch.zeros(
+                    self.num_envs,
+                    max_motion_frames,
+                    num_dofs,
+                    dtype=self.motion.joint_pos.dtype,
+                    device=self.device,
+                )
+                self.trajectory_body_pos = torch.zeros(
+                    self.num_envs,
+                    max_motion_frames,
+                    num_tracked_bodies,
+                    3,
+                    dtype=self.motion.body_pos_w.dtype,
+                    device=self.device,
+                )
+                self.trajectory_body_quat = torch.zeros(
+                    self.num_envs,
+                    max_motion_frames,
+                    num_tracked_bodies,
+                    4,
+                    dtype=self.motion.body_quat_w.dtype,
+                    device=self.device,
+                )
+                self.trajectory_body_quat[..., 3] = 1.0
+                self.trajectory_contact = torch.zeros(
+                    self.num_envs,
+                    max_motion_frames,
+                    *contact_shape,
+                    dtype=torch.bool,
+                    device=self.device,
+                )
+                self.trajectory_reference_filled = torch.zeros(
+                    self.num_envs,
+                    max_motion_frames,
+                    dtype=torch.bool,
+                    device=self.device,
+                )
         self.body_pos_relative_w = torch.zeros(
             self.num_envs, len(self.motion_cfg.body_names_to_track), 3, device=self.device
         )  # type: ignore[arg-type]
@@ -1138,6 +1441,880 @@ class MotionCommand(CommandTermBase):
 
         if self.motion_cfg.use_adaptive_timesteps_sampler:
             self.adaptive_timesteps_sampler.init_buffers()
+
+    def _compute_trajectory_rotation_centers(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute fixed global/interaction/root/ankle planar centers per source motion."""
+        global_centers = []
+        interaction_centers = []
+        root_centers = []
+        ankle_centers = []
+        for start, end in zip(self.motion.motion_start_idx.tolist(), self.motion.motion_end_idx.tolist()):
+            wrist_body_indices = self.tracked_body_indexes[self._trajectory_wrist_tracked_indices]
+            ankle_body_indices = self.tracked_body_indexes[self._trajectory_ankle_tracked_indices]
+            wrist_pos = self.motion.body_pos_w[start:end][:, wrist_body_indices].reshape(-1, 3)
+            position_sets = [wrist_pos]
+            if self.motion.has_object:
+                position_sets.append(self.motion.object_pos_w[start:end].reshape(-1, 3))
+            interaction_pos = torch.cat(position_sets, dim=0)
+            root_pos = self.motion.body_pos_w[start:end, 0]
+            ankle_pos = self.motion.body_pos_w[start:end][:, ankle_body_indices].reshape(-1, 3)
+
+            def planar_center(points: torch.Tensor) -> torch.Tensor:
+                center = torch.zeros(3, dtype=points.dtype, device=self.device)
+                center[:2] = points[:, :2].mean(dim=0)
+                return center
+
+            interaction_centers.append(planar_center(interaction_pos))
+            root_center = planar_center(root_pos)
+            global_centers.append(root_center)
+            root_centers.append(root_center)
+            ankle_centers.append(planar_center(ankle_pos))
+        return (
+            torch.stack(global_centers),
+            torch.stack(interaction_centers),
+            torch.stack(root_centers),
+            torch.stack(ankle_centers),
+        )
+
+    def _sample_trajectory_randomization(self, env_ids: torch.Tensor, *, force: bool = False) -> None:
+        """Sample global + interaction transforms and tiny root/ankle residuals."""
+        motion_ids = self.motion_ids[env_ids]
+        self.trajectory_global_rotation_center[env_ids] = self._trajectory_global_rotation_centers[
+            motion_ids
+        ]
+        self.trajectory_rotation_center[env_ids] = self._trajectory_interaction_rotation_centers[motion_ids]
+        self.trajectory_root_rotation_center[env_ids] = self._trajectory_root_rotation_centers[motion_ids]
+        self.trajectory_ankle_rotation_center[env_ids] = self._trajectory_ankle_rotation_centers[motion_ids]
+        sample_env_ids = env_ids if force else env_ids[~self.trajectory_randomization_initialized[env_ids]]
+        if sample_env_ids.numel() == 0:
+            return
+        if self.trajectory_reference_filled is not None:
+            self.trajectory_reference_filled[sample_env_ids] = False
+
+        transform_specs = (
+            (
+                "global",
+                self.trajectory_global_rotation_quat,
+                self.trajectory_global_translation,
+                float(self.motion_cfg.trajectory_global_rotation_range),
+                self.motion_cfg.trajectory_global_translation_range,
+            ),
+            (
+                "interaction",
+                self.trajectory_rotation_quat,
+                self.trajectory_translation,
+                float(self.motion_cfg.trajectory_rotation_range),
+                self.motion_cfg.trajectory_translation_range,
+            ),
+            (
+                "root",
+                self.trajectory_root_rotation_quat,
+                self.trajectory_root_translation,
+                float(self.motion_cfg.trajectory_root_rotation_range),
+                self.motion_cfg.trajectory_root_translation_range,
+            ),
+            (
+                "ankle",
+                self.trajectory_ankle_rotation_quat,
+                self.trajectory_ankle_translation,
+                float(self.motion_cfg.trajectory_ankle_rotation_range),
+                self.motion_cfg.trajectory_ankle_translation_range,
+            ),
+        )
+        for _, rotation_quat, translation, _, _ in transform_specs:
+            rotation_quat[sample_env_ids] = 0.0
+            rotation_quat[sample_env_ids, 3] = 1.0
+            translation[sample_env_ids] = 0.0
+        if not self.motion_cfg.randomize_trajectory:
+            self.trajectory_randomization_initialized[sample_env_ids] = True
+            self._update_trajectory_visualization_if_ready()
+            return
+
+        count = sample_env_ids.numel()
+        sampled_summaries: list[str] = []
+        for name, rotation_quat, translation, rotation_range, translation_range_cfg in transform_specs:
+            translation_range = torch.as_tensor(
+                translation_range_cfg,
+                dtype=self.motion.body_pos_w.dtype,
+                device=self.device,
+            )
+            if rotation_range < 0.0:
+                raise ValueError(f"trajectory_{name}_rotation_range must be non-negative")
+            if translation_range.shape != (3,) or torch.any(translation_range < 0.0):
+                raise ValueError(
+                    f"trajectory_{name}_translation_range must contain three non-negative values"
+                )
+            yaw = (torch.rand(count, device=self.device) * 2.0 - 1.0) * rotation_range
+            sampled_translation = (
+                torch.rand(count, 3, device=self.device) * 2.0 - 1.0
+            ) * translation_range
+            zero = torch.zeros_like(yaw)
+            rotation_quat[sample_env_ids] = quat_from_euler_xyz(zero, zero, yaw)
+            translation[sample_env_ids] = sampled_translation
+            sampled_summaries.append(
+                f"{name}: yaw=[{float(yaw.min()):.4f},{float(yaw.max()):.4f}] "
+                f"translation_min={sampled_translation.amin(dim=0).tolist()} "
+                f"translation_max={sampled_translation.amax(dim=0).tolist()}"
+            )
+        self.trajectory_randomization_initialized[sample_env_ids] = True
+
+        if not getattr(self, "_logged_trajectory_randomization", False):
+            logger.info("Grouped trajectory augmentation: {}", " | ".join(sampled_summaries))
+            self._logged_trajectory_randomization = True
+        self._update_trajectory_visualization_if_ready()
+
+    def _expand_trajectory_quat(
+        self,
+        values: torch.Tensor,
+        rotation_quat: torch.Tensor,
+    ) -> torch.Tensor:
+        shape = (self.num_envs,) + (1,) * (values.ndim - 2) + (4,)
+        return rotation_quat.view(shape).expand(*values.shape[:-1], 4)
+
+    def _expand_trajectory_vector(self, values: torch.Tensor, vector: torch.Tensor) -> torch.Tensor:
+        shape = (self.num_envs,) + (1,) * (values.ndim - 2) + (3,)
+        return vector.view(shape)
+
+    def _transform_positions(
+        self,
+        positions: torch.Tensor,
+        rotation_quat: torch.Tensor,
+        translation: torch.Tensor,
+        rotation_center: torch.Tensor,
+    ) -> torch.Tensor:
+        center = self._expand_trajectory_vector(positions, rotation_center)
+        translation_expanded = self._expand_trajectory_vector(positions, translation)
+        rotation = self._expand_trajectory_quat(positions, rotation_quat)
+        return (
+            quat_apply(rotation, positions - center, w_last=True)
+            + center
+            + translation_expanded
+        )
+
+    def _transform_quaternions(
+        self,
+        quaternions: torch.Tensor,
+        rotation_quat: torch.Tensor,
+    ) -> torch.Tensor:
+        return quat_mul(
+            self._expand_trajectory_quat(quaternions, rotation_quat),
+            quaternions,
+            w_last=True,
+        )
+
+    def _rotate_vectors(
+        self,
+        vectors: torch.Tensor,
+        rotation_quat: torch.Tensor,
+    ) -> torch.Tensor:
+        return quat_apply(
+            self._expand_trajectory_quat(vectors, rotation_quat),
+            vectors,
+            w_last=True,
+        )
+
+    def _transform_trajectory_positions(self, positions: torch.Tensor) -> torch.Tensor:
+        """Apply T_global followed by the object/wrist T_interaction."""
+        global_positions = self._transform_global_positions(positions)
+        global_center = self._transform_global_positions(self.trajectory_rotation_center)
+        return self._transform_positions(
+            global_positions,
+            self.trajectory_rotation_quat,
+            self.trajectory_translation,
+            global_center,
+        )
+
+    def _transform_trajectory_quaternions(self, quaternions: torch.Tensor) -> torch.Tensor:
+        """Apply T_global followed by the object/wrist T_interaction."""
+        return self._transform_quaternions(
+            self._transform_global_quaternions(quaternions),
+            self.trajectory_rotation_quat,
+        )
+
+    def _rotate_trajectory_vectors(self, vectors: torch.Tensor) -> torch.Tensor:
+        """Apply T_global followed by the object/wrist interaction rotation."""
+        return self._rotate_vectors(
+            self._rotate_global_vectors(vectors),
+            self.trajectory_rotation_quat,
+        )
+
+    def _transform_global_positions(self, positions: torch.Tensor) -> torch.Tensor:
+        return self._transform_positions(
+            positions,
+            self.trajectory_global_rotation_quat,
+            self.trajectory_global_translation,
+            self.trajectory_global_rotation_center,
+        )
+
+    def _transform_global_quaternions(self, quaternions: torch.Tensor) -> torch.Tensor:
+        return self._transform_quaternions(quaternions, self.trajectory_global_rotation_quat)
+
+    def _rotate_global_vectors(self, vectors: torch.Tensor) -> torch.Tensor:
+        return self._rotate_vectors(vectors, self.trajectory_global_rotation_quat)
+
+    def _transform_root_positions(self, positions: torch.Tensor) -> torch.Tensor:
+        global_positions = self._transform_global_positions(positions)
+        global_center = self._transform_global_positions(self.trajectory_root_rotation_center)
+        return self._transform_positions(
+            global_positions,
+            self.trajectory_root_rotation_quat,
+            self.trajectory_root_translation,
+            global_center,
+        )
+
+    def _transform_root_quaternions(self, quaternions: torch.Tensor) -> torch.Tensor:
+        return self._transform_quaternions(
+            self._transform_global_quaternions(quaternions),
+            self.trajectory_root_rotation_quat,
+        )
+
+    def _rotate_root_vectors(self, vectors: torch.Tensor) -> torch.Tensor:
+        return self._rotate_vectors(
+            self._rotate_global_vectors(vectors),
+            self.trajectory_root_rotation_quat,
+        )
+
+    def _transform_ankle_positions(self, positions: torch.Tensor) -> torch.Tensor:
+        global_positions = self._transform_global_positions(positions)
+        global_center = self._transform_global_positions(self.trajectory_ankle_rotation_center)
+        return self._transform_positions(
+            global_positions,
+            self.trajectory_ankle_rotation_quat,
+            self.trajectory_ankle_translation,
+            global_center,
+        )
+
+    def _transform_ankle_quaternions(self, quaternions: torch.Tensor) -> torch.Tensor:
+        return self._transform_quaternions(
+            self._transform_global_quaternions(quaternions),
+            self.trajectory_ankle_rotation_quat,
+        )
+
+    def _rotate_ankle_vectors(self, vectors: torch.Tensor) -> torch.Tensor:
+        return self._rotate_vectors(
+            self._rotate_global_vectors(vectors),
+            self.trajectory_ankle_rotation_quat,
+        )
+
+    def _transform_body_positions(self, positions: torch.Tensor) -> torch.Tensor:
+        if not self.motion_cfg.randomize_trajectory:
+            return positions
+        out = self._transform_global_positions(positions)
+        wrists = self._trajectory_wrist_tracked_indices
+        ankles = self._trajectory_ankle_tracked_indices
+        root = self._trajectory_root_tracked_index
+        out[:, wrists] = self._transform_trajectory_positions(positions[:, wrists])
+        out[:, ankles] = self._transform_ankle_positions(positions[:, ankles])
+        out[:, root] = self._transform_root_positions(positions[:, root])
+        return out
+
+    def _transform_body_quaternions(self, quaternions: torch.Tensor) -> torch.Tensor:
+        if not self.motion_cfg.randomize_trajectory:
+            return quaternions
+        out = self._transform_global_quaternions(quaternions)
+        wrists = self._trajectory_wrist_tracked_indices
+        ankles = self._trajectory_ankle_tracked_indices
+        root = self._trajectory_root_tracked_index
+        out[:, wrists] = self._transform_trajectory_quaternions(quaternions[:, wrists])
+        out[:, ankles] = self._transform_ankle_quaternions(quaternions[:, ankles])
+        out[:, root] = self._transform_root_quaternions(quaternions[:, root])
+        return out
+
+    def _transform_body_vectors(self, vectors: torch.Tensor) -> torch.Tensor:
+        if not self.motion_cfg.randomize_trajectory:
+            return vectors
+        out = self._rotate_global_vectors(vectors)
+        wrists = self._trajectory_wrist_tracked_indices
+        ankles = self._trajectory_ankle_tracked_indices
+        root = self._trajectory_root_tracked_index
+        out[:, wrists] = self._rotate_trajectory_vectors(vectors[:, wrists])
+        out[:, ankles] = self._rotate_ankle_vectors(vectors[:, ankles])
+        out[:, root] = self._rotate_root_vectors(vectors[:, root])
+        return out
+
+    @property
+    def should_validate_trajectories(self) -> bool:
+        return self.motion_cfg.validate_trajectory and not self._trajectory_validation_completed
+
+    @torch.no_grad()
+    def validate_trajectories(self) -> None:
+        """Validate complete grouped trajectories with batched kinematic IK.
+
+        Unlike the old joint-PD rollout, this checks whether the hierarchically
+        augmented root, wrist, and ankle targets are kinematically reachable.
+        A trajectory either keeps its complete source length or is rejected;
+        validation never shortens a sequence.
+        """
+        if not self.should_validate_trajectories:
+            return
+        threshold = float(self.motion_cfg.trajectory_validation_threshold)
+        max_attempts = int(self.motion_cfg.trajectory_max_validation_attempts)
+        ik_iterations = int(self.motion_cfg.trajectory_validation_ik_iterations)
+        ik_damping = float(self.motion_cfg.trajectory_validation_ik_damping)
+        orientation_threshold = float(
+            self.motion_cfg.trajectory_validation_orientation_threshold
+        )
+        orientation_weight = float(
+            self.motion_cfg.trajectory_validation_orientation_weight
+        )
+        posture_gain = float(self.motion_cfg.trajectory_validation_posture_gain)
+        if threshold <= 0.0:
+            raise ValueError("trajectory_validation_threshold must be positive")
+        if max_attempts < 1:
+            raise ValueError("trajectory_max_validation_attempts must be at least 1")
+        if ik_iterations < 1:
+            raise ValueError("trajectory_validation_ik_iterations must be at least 1")
+        if ik_damping <= 0.0:
+            raise ValueError("trajectory_validation_ik_damping must be positive")
+        if orientation_threshold <= 0.0:
+            raise ValueError(
+                "trajectory_validation_orientation_threshold must be positive"
+            )
+        if orientation_weight < 0.0:
+            raise ValueError(
+                "trajectory_validation_orientation_weight must be non-negative"
+            )
+        if not 0.0 <= posture_gain <= 1.0:
+            raise ValueError(
+                "trajectory_validation_posture_gain must be in [0, 1]"
+            )
+
+        logger.info(
+            "Starting full-length trajectory validation: envs={} threshold={:.3f}m "
+            "orientation_threshold={:.3f}rad attempts={} ik_iterations={} "
+            "ik_damping={:.4f} orientation_weight={:.3f} posture_gain={:.3f}",
+            self.num_envs,
+            threshold,
+            orientation_threshold,
+            max_attempts,
+            ik_iterations,
+            ik_damping,
+            orientation_weight,
+            posture_gain,
+        )
+        self._trajectory_validation_in_progress = True
+        pending_env_ids = torch.arange(self.num_envs, device=self.device, dtype=torch.long)
+        valid_env_ids = torch.empty(0, device=self.device, dtype=torch.long)
+        attempt_counts: list[tuple[int, int]] = []
+        total_rejected_candidates = 0
+        try:
+            for attempt in range(max_attempts):
+                if pending_env_ids.numel() == 0:
+                    break
+                if attempt > 0:
+                    self._sample_trajectory_randomization(pending_env_ids, force=True)
+
+                failed_mask, max_errors, failed_steps = self._run_trajectory_validation_episode(
+                    pending_env_ids,
+                    threshold=threshold,
+                    ik_iterations=ik_iterations,
+                    ik_damping=ik_damping,
+                    orientation_threshold=orientation_threshold,
+                    orientation_weight=orientation_weight,
+                    posture_gain=posture_gain,
+                )
+                passed_env_ids = pending_env_ids[~failed_mask]
+                failed_env_ids = pending_env_ids[failed_mask]
+                self._assert_validated_candidate_complete(passed_env_ids)
+                valid_env_ids = torch.cat((valid_env_ids, passed_env_ids))
+                self.trajectory_end_steps[passed_env_ids] = self.motion.motion_end_idx[
+                    self.motion_ids[passed_env_ids]
+                ]
+
+                attempt_counts.append((int(passed_env_ids.numel()), int(failed_env_ids.numel())))
+                total_rejected_candidates += int(failed_env_ids.numel())
+                failed_step_values = failed_steps[failed_mask]
+                failed_step_summary = (
+                    f"[{int(failed_step_values.min())},{int(failed_step_values.max())}]"
+                    if failed_step_values.numel() > 0
+                    else "none"
+                )
+                logger.info(
+                    "Trajectory validation attempt {}/{}: valid={} invalid={} "
+                    "max_endpoint_error={:.4f}m failed_steps={}",
+                    attempt + 1,
+                    max_attempts,
+                    int(passed_env_ids.numel()),
+                    int(failed_env_ids.numel()),
+                    float(max_errors.max()),
+                    failed_step_summary,
+                )
+                pending_env_ids = failed_env_ids
+
+            replaced_count = int(pending_env_ids.numel())
+            if replaced_count > 0:
+                if valid_env_ids.numel() == 0:
+                    raise ValueError(
+                        "Trajectory validation found no valid augmented trajectories; "
+                        "increase trajectory_validation_threshold or reduce augmentation ranges"
+                    )
+                self._replace_invalid_trajectories(pending_env_ids, valid_env_ids)
+                logger.warning(
+                    "Replaced {} invalid trajectory augmentations from the valid pool",
+                    replaced_count,
+                )
+
+            all_env_ids = torch.arange(self.num_envs, device=self.device)
+            self._assert_validated_candidate_complete(all_env_ids)
+            (
+                max_joint_delta,
+                mean_joint_delta,
+                max_joint_speed,
+                mean_joint_speed,
+                contact_mismatches,
+            ) = (
+                self._validated_reference_diagnostics()
+            )
+            self._trajectory_validation_completed = True
+            initial_valid, initial_invalid = attempt_counts[0] if attempt_counts else (0, 0)
+            full_lengths = (
+                self.motion.motion_end_idx[self.motion_ids]
+                - self.motion.motion_start_idx[self.motion_ids]
+            )
+            self.trajectory_validation_stats = {
+                "initial_valid": initial_valid,
+                "initial_invalid": initial_invalid,
+                "recovered_by_resampling": int(valid_env_ids.numel()) - initial_valid,
+                "total_rejected_candidates": total_rejected_candidates,
+                "valid_before_replacement": int(valid_env_ids.numel()),
+                "invalid_before_replacement": replaced_count,
+                "replaced": replaced_count,
+                "truncated": 0,
+                "final_valid": self.num_envs,
+                "min_frames": int(full_lengths.min()),
+                "max_frames": int(full_lengths.max()),
+                "max_joint_delta": max_joint_delta,
+                "mean_joint_delta": mean_joint_delta,
+                "max_joint_speed": max_joint_speed,
+                "mean_joint_speed": mean_joint_speed,
+                "contact_label_mismatches": contact_mismatches,
+            }
+            logger.info(
+                "Trajectory validation complete: initial_valid={} initial_invalid={} "
+                "recovered_by_resampling={} replaced={} truncated=0 final_valid={}/{} "
+                "full_length_frames=[{},{}] joint_delta_mean={:.4f}rad "
+                "joint_delta_max={:.4f}rad joint_speed_mean={:.4f}rad/s "
+                "joint_speed_max={:.4f}rad/s contact_label_mismatches={} attempts={}",
+                self.trajectory_validation_stats["initial_valid"],
+                self.trajectory_validation_stats["initial_invalid"],
+                self.trajectory_validation_stats["recovered_by_resampling"],
+                self.trajectory_validation_stats["replaced"],
+                self.trajectory_validation_stats["final_valid"],
+                self.num_envs,
+                self.trajectory_validation_stats["min_frames"],
+                self.trajectory_validation_stats["max_frames"],
+                self.trajectory_validation_stats["mean_joint_delta"],
+                self.trajectory_validation_stats["max_joint_delta"],
+                self.trajectory_validation_stats["mean_joint_speed"],
+                self.trajectory_validation_stats["max_joint_speed"],
+                self.trajectory_validation_stats["contact_label_mismatches"],
+                attempt_counts,
+            )
+            self._update_trajectory_visualization()
+        finally:
+            self._trajectory_validation_in_progress = False
+
+    def _run_trajectory_validation_episode(
+        self,
+        env_ids: torch.Tensor,
+        *,
+        threshold: float,
+        ik_iterations: int,
+        ik_damping: float,
+        orientation_threshold: float,
+        orientation_weight: float,
+        posture_gain: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Solve and validate all frames, caching the final coherent reference."""
+        if self.trajectory_reference_filled is None:
+            raise RuntimeError("Trajectory validation reference buffers were not initialized")
+        validation_body_names = (*self._trajectory_wrist_names, *self._trajectory_ankle_names)
+        validation_body_indices = torch.tensor(
+            [self.motion_cfg.body_names_to_track.index(name) for name in validation_body_names],
+            dtype=torch.long,
+            device=self.device,
+        )
+        robot_body_names = self._env.simulator._body_list  # type: ignore[attr-defined]
+        articulation_body_indices = torch.tensor(
+            [robot_body_names.index(name) for name in validation_body_names],
+            dtype=torch.long,
+            device=self.device,
+        )
+        physx_body_ids = torch.as_tensor(
+            self._env.simulator.body_ids,
+            dtype=torch.long,
+            device=self.device,
+        )[articulation_body_indices]
+        robot = self._env.simulator._robot
+        jacobian_body_indices = (
+            physx_body_ids - 1 if robot.is_fixed_base else physx_body_ids
+        )
+        if torch.any(jacobian_body_indices < 0):
+            raise ValueError("Trajectory validation cannot use the articulation root as an IK endpoint")
+
+        failed = torch.zeros(env_ids.numel(), dtype=torch.bool, device=self.device)
+        max_errors = torch.zeros(env_ids.numel(), device=self.device)
+        failed_steps = torch.full(
+            (env_ids.numel(),),
+            -1,
+            dtype=torch.long,
+            device=self.device,
+        )
+        motion_start_steps = self.motion.motion_start_idx[self.motion_ids[env_ids]]
+        source_end_steps = self.motion.motion_end_idx[self.motion_ids[env_ids]]
+        max_steps = int((source_end_steps - motion_start_steps).max())
+        simulator = self._env.simulator
+        joint_lower = simulator.dof_pos_limits[:, 0]
+        joint_upper = simulator.dof_pos_limits[:, 1]
+        previous_joint_pos = torch.zeros(
+            env_ids.numel(),
+            simulator.num_dof,
+            dtype=simulator.dof_pos.dtype,
+            device=self.device,
+        )
+
+        for frame_offset in range(max_steps):
+            active = ~failed & (motion_start_steps + frame_offset < source_end_steps)
+            if not torch.any(active):
+                break
+            active_env_ids = env_ids[active]
+            active_local_indices = torch.where(active)[0]
+            self.time_steps[active_env_ids] = motion_start_steps[active] + frame_offset
+
+            # Warm-start from the preceding validated frame.  Independent
+            # per-frame IK produces discontinuous joint commands even when the
+            # endpoint trajectory is smooth.
+            reference_joint_pos = self.motion.joint_pos[self.time_steps[active_env_ids]]
+            initial_joint_pos = (
+                reference_joint_pos
+                if frame_offset == 0
+                else previous_joint_pos[active_local_indices]
+            )
+            simulator.dof_pos[active_env_ids] = initial_joint_pos
+            simulator.dof_vel[active_env_ids] = 0.0
+            simulator.robot_root_states[active_env_ids, :3] = self.root_pos_w[active_env_ids]
+            simulator.robot_root_states[active_env_ids, 3:7] = self.root_quat_w[active_env_ids]
+            simulator.robot_root_states[active_env_ids, 7:13] = 0.0
+            simulator.set_actor_root_state_tensor_robots(
+                active_env_ids,
+                simulator.robot_root_states,
+            )
+            simulator.set_dof_state_tensor_robots(
+                active_env_ids,
+                simulator.dof_state,  # type: ignore[attr-defined]
+            )
+            simulator.sim.forward()
+            simulator.refresh_sim_tensors()
+
+            target_pos = self.body_pos_w[active_env_ids][:, validation_body_indices]
+            target_quat = self.body_quat_w[active_env_ids][:, validation_body_indices]
+            ik_tolerance = min(0.01, threshold * 0.25)
+            orientation_tolerance = min(0.05, orientation_threshold * 0.5)
+            for _ in range(ik_iterations):
+                actual_pos = self.robot_body_pos_w[active_env_ids][:, validation_body_indices]
+                actual_quat = self.robot_body_quat_w[active_env_ids][
+                    :, validation_body_indices
+                ]
+                position_error = target_pos - actual_pos
+                orientation_error = quat_to_angle_axis(
+                    quat_mul(
+                        target_quat,
+                        quat_inverse(actual_quat, w_last=True),
+                        w_last=True,
+                    )
+                )[1]
+                if torch.all(
+                    (
+                        torch.linalg.vector_norm(position_error, dim=-1)
+                        <= ik_tolerance
+                    )
+                    & (
+                        torch.linalg.vector_norm(orientation_error, dim=-1)
+                        <= orientation_tolerance
+                    )
+                ):
+                    break
+                error = torch.cat(
+                    (
+                        position_error,
+                        orientation_weight * orientation_error,
+                    ),
+                    dim=-1,
+                ).reshape(active_env_ids.numel(), -1)
+
+                jacobians = robot.root_physx_view.get_jacobians()[
+                    active_env_ids[:, None],
+                    jacobian_body_indices[None, :],
+                    :6,
+                    :,
+                ]
+                jacobian_width = jacobians.shape[-1]
+                dof_ids = torch.as_tensor(
+                    simulator.dof_ids,
+                    dtype=torch.long,
+                    device=self.device,
+                )
+                if jacobian_width == simulator.num_dof:
+                    joint_columns = dof_ids
+                elif jacobian_width == simulator.num_dof + 6:
+                    joint_columns = dof_ids + 6
+                else:
+                    raise RuntimeError(
+                        "Unexpected PhysX Jacobian width for trajectory validation: "
+                        f"{jacobian_width}, expected {simulator.num_dof} or {simulator.num_dof + 6}"
+                    )
+                position_jacobian = jacobians[..., :3, joint_columns]
+                orientation_jacobian = (
+                    orientation_weight * jacobians[..., 3:6, joint_columns]
+                )
+                jacobian = torch.cat(
+                    (position_jacobian, orientation_jacobian),
+                    dim=-2,
+                ).reshape(
+                    active_env_ids.numel(),
+                    -1,
+                    simulator.num_dof,
+                )
+                jj_t = jacobian @ jacobian.transpose(1, 2)
+                identity = torch.eye(
+                    jj_t.shape[-1],
+                    dtype=jj_t.dtype,
+                    device=self.device,
+                ).unsqueeze(0)
+                # Bias the under-determined IK solution toward the retargeted
+                # source posture while preserving the endpoint task.  This
+                # keeps elbows/knees and the resulting joint command smooth.
+                posture_delta = posture_gain * (
+                    reference_joint_pos - simulator.dof_pos[active_env_ids]
+                )
+                task_residual = error - (
+                    jacobian @ posture_delta.unsqueeze(-1)
+                ).squeeze(-1)
+                delta_joint = posture_delta + (
+                    jacobian.transpose(1, 2) @ torch.linalg.solve(
+                    jj_t + (ik_damping**2) * identity,
+                    task_residual.unsqueeze(-1),
+                )
+                ).squeeze(-1)
+                delta_joint = delta_joint.clamp_(-0.15, 0.15)
+                next_joint_pos = simulator.dof_pos[active_env_ids] + delta_joint
+                next_joint_pos = torch.maximum(
+                    torch.minimum(next_joint_pos, joint_upper),
+                    joint_lower,
+                )
+                simulator.dof_pos[active_env_ids] = next_joint_pos
+                simulator.dof_vel[active_env_ids] = 0.0
+                simulator.set_dof_state_tensor_robots(
+                    active_env_ids,
+                    simulator.dof_state,  # type: ignore[attr-defined]
+                )
+                simulator.sim.forward()
+                simulator.refresh_sim_tensors()
+
+            actual_pos = self.robot_body_pos_w[active_env_ids][:, validation_body_indices]
+            endpoint_error = torch.linalg.vector_norm(target_pos - actual_pos, dim=-1)
+            frame_error = endpoint_error.amax(dim=-1)
+            actual_quat = self.robot_body_quat_w[active_env_ids][
+                :, validation_body_indices
+            ]
+            endpoint_orientation_error = torch.linalg.vector_norm(
+                quat_to_angle_axis(
+                    quat_mul(
+                        target_quat,
+                        quat_inverse(actual_quat, w_last=True),
+                        w_last=True,
+                    )
+                )[1],
+                dim=-1,
+            )
+            frame_orientation_error = endpoint_orientation_error.amax(dim=-1)
+            finite = torch.isfinite(frame_error)
+            finite_error = torch.where(
+                finite,
+                frame_error,
+                torch.full_like(frame_error, float("inf")),
+            )
+            max_errors[active_local_indices] = torch.maximum(
+                max_errors[active_local_indices],
+                finite_error,
+            )
+            frame_failed = (
+                (~finite)
+                | (~torch.isfinite(frame_orientation_error))
+                | (frame_error > threshold)
+                | (frame_orientation_error > orientation_threshold)
+            )
+            if torch.any(frame_failed):
+                failed_local_indices = active_local_indices[frame_failed]
+                failed[failed_local_indices] = True
+                failed_steps[failed_local_indices] = self.time_steps[
+                    active_env_ids[frame_failed]
+                ]
+
+            # Commit the joint solution, its complete FK body state, and the
+            # source contact labels into the same candidate slot.  These rows
+            # become visible to training only after the complete candidate
+            # passes validation.
+            solved_joint_pos = simulator.dof_pos[active_env_ids].clone()
+            previous_joint_pos[active_local_indices] = solved_joint_pos
+            self.trajectory_joint_pos[active_env_ids, frame_offset] = solved_joint_pos
+            self.trajectory_body_pos[active_env_ids, frame_offset] = (
+                self.robot_body_pos_w[active_env_ids]
+                - simulator.scene.env_origins[active_env_ids, None, :]
+            )
+            self.trajectory_body_quat[active_env_ids, frame_offset] = (
+                self.robot_body_quat_w[active_env_ids]
+            )
+            self.trajectory_contact[active_env_ids, frame_offset] = self.motion.contact[
+                self.time_steps[active_env_ids]
+            ]
+            self.trajectory_reference_filled[active_env_ids, frame_offset] = True
+
+        return failed, max_errors, failed_steps
+
+    def _assert_validated_candidate_complete(self, env_ids: torch.Tensor) -> None:
+        """Require every source frame to have a committed candidate payload."""
+        if env_ids.numel() == 0:
+            return
+        if self.trajectory_reference_filled is None:
+            raise RuntimeError("Trajectory validation reference buffers were not initialized")
+        lengths = (
+            self.motion.motion_end_idx[self.motion_ids[env_ids]]
+            - self.motion.motion_start_idx[self.motion_ids[env_ids]]
+        )
+        frame_ids = torch.arange(
+            self.trajectory_reference_filled.shape[1],
+            device=self.device,
+        )
+        required = frame_ids.unsqueeze(0) < lengths.unsqueeze(1)
+        complete = torch.all(
+            self.trajectory_reference_filled[env_ids] | ~required,
+            dim=1,
+        )
+        if not torch.all(complete):
+            incomplete_env_ids = env_ids[~complete]
+            raise RuntimeError(
+                "Validated trajectory has incomplete joint/body/contact payloads "
+                f"for envs {incomplete_env_ids[:16].tolist()}"
+            )
+
+    def _validated_reference_diagnostics(
+        self,
+    ) -> tuple[float, float, float, float, int]:
+        """Compare committed joints/contacts with each candidate's source motion."""
+        if self.trajectory_reference_filled is None:
+            raise RuntimeError("Trajectory validation reference buffers were not initialized")
+        frame_ids = torch.arange(
+            self.trajectory_reference_filled.shape[1],
+            device=self.device,
+        )
+        motion_start = self.motion.motion_start_idx[self.motion_ids]
+        motion_end = self.motion.motion_end_idx[self.motion_ids]
+        lengths = motion_end - motion_start
+        source_steps = motion_start[:, None] + frame_ids[None, :]
+        source_steps = torch.minimum(source_steps, (motion_end - 1)[:, None])
+        frame_mask = frame_ids[None, :] < lengths[:, None]
+
+        source_joint_pos = self.motion.joint_pos[source_steps]
+        abs_joint_delta = torch.abs(self.trajectory_joint_pos - source_joint_pos)
+        masked_joint_delta = abs_joint_delta[frame_mask]
+        max_joint_delta = float(masked_joint_delta.max())
+        mean_joint_delta = float(masked_joint_delta.mean())
+
+        joint_speed = (
+            self.trajectory_joint_pos[:, 1:]
+            - self.trajectory_joint_pos[:, :-1]
+        ) * float(self.motion.fps)
+        transition_ids = torch.arange(
+            joint_speed.shape[1],
+            device=self.device,
+        )
+        transition_mask = transition_ids[None, :] < (lengths - 1)[:, None]
+        masked_joint_speed = torch.abs(joint_speed[transition_mask])
+        max_joint_speed = float(masked_joint_speed.max())
+        mean_joint_speed = float(masked_joint_speed.mean())
+
+        source_contact = self.motion.contact[source_steps]
+        contact_difference = self.trajectory_contact != source_contact
+        contact_mask = frame_mask.view(
+            self.num_envs,
+            self.trajectory_reference_filled.shape[1],
+            *([1] * (contact_difference.ndim - 2)),
+        )
+        contact_mismatches = int(torch.sum(contact_difference & contact_mask))
+        return (
+            max_joint_delta,
+            mean_joint_delta,
+            max_joint_speed,
+            mean_joint_speed,
+            contact_mismatches,
+        )
+
+    def _replace_invalid_trajectories(
+        self,
+        failed_env_ids: torch.Tensor,
+        valid_env_ids: torch.Tensor,
+    ) -> None:
+        """Copy complete source-motion/augmentation assignments from valid environments."""
+        source_indices = torch.randint(
+            0,
+            valid_env_ids.numel(),
+            (failed_env_ids.numel(),),
+            device=self.device,
+        )
+        source_env_ids = valid_env_ids[source_indices]
+        self.motion_ids[failed_env_ids] = self.motion_ids[source_env_ids]
+        self.trajectory_global_rotation_quat[failed_env_ids] = (
+            self.trajectory_global_rotation_quat[source_env_ids]
+        )
+        self.trajectory_global_translation[failed_env_ids] = self.trajectory_global_translation[
+            source_env_ids
+        ]
+        self.trajectory_global_rotation_center[failed_env_ids] = (
+            self.trajectory_global_rotation_center[source_env_ids]
+        )
+        self.trajectory_rotation_quat[failed_env_ids] = self.trajectory_rotation_quat[source_env_ids]
+        self.trajectory_translation[failed_env_ids] = self.trajectory_translation[source_env_ids]
+        self.trajectory_rotation_center[failed_env_ids] = self.trajectory_rotation_center[source_env_ids]
+        self.trajectory_root_rotation_quat[failed_env_ids] = self.trajectory_root_rotation_quat[
+            source_env_ids
+        ]
+        self.trajectory_root_translation[failed_env_ids] = self.trajectory_root_translation[
+            source_env_ids
+        ]
+        self.trajectory_root_rotation_center[failed_env_ids] = self.trajectory_root_rotation_center[
+            source_env_ids
+        ]
+        self.trajectory_ankle_rotation_quat[failed_env_ids] = self.trajectory_ankle_rotation_quat[
+            source_env_ids
+        ]
+        self.trajectory_ankle_translation[failed_env_ids] = self.trajectory_ankle_translation[
+            source_env_ids
+        ]
+        self.trajectory_ankle_rotation_center[failed_env_ids] = self.trajectory_ankle_rotation_center[
+            source_env_ids
+        ]
+        self.trajectory_end_steps[failed_env_ids] = self.trajectory_end_steps[source_env_ids]
+        self.trajectory_joint_pos[failed_env_ids] = self.trajectory_joint_pos[source_env_ids]
+        self.trajectory_body_pos[failed_env_ids] = self.trajectory_body_pos[source_env_ids]
+        self.trajectory_body_quat[failed_env_ids] = self.trajectory_body_quat[source_env_ids]
+        self.trajectory_contact[failed_env_ids] = self.trajectory_contact[source_env_ids]
+        if self.trajectory_reference_filled is None:
+            raise RuntimeError("Trajectory validation reference buffers were not initialized")
+        self.trajectory_reference_filled[failed_env_ids] = self.trajectory_reference_filled[
+            source_env_ids
+        ]
+        self.trajectory_randomization_initialized[failed_env_ids] = True
+
+    def _update_trajectory_visualization_if_ready(self) -> None:
+        if (
+            self.motion_cfg.use_vis_traj
+            and torch.all(self.trajectory_randomization_initialized)
+            and getattr(self, "_traj_visualizer", None) is not None
+        ):
+            self._update_trajectory_visualization()
 
     def update_metrics(self):
         """Update the metrics. After action, before step() is called."""
@@ -1550,17 +2727,65 @@ class MotionCommand(CommandTermBase):
             },
         )
         self._traj_visualizer = VisualizationMarkers(traj_marker_cfg)
-        body_indices = torch.tensor(
+        self._trajectory_visualization_body_indices = torch.tensor(
             [robot_body_names.index(name) for name in trajectory_bodies],
             dtype=torch.long,
             device=self.device,
         )
-        traj_pos_w = self.motion.body_pos_w[:, body_indices].unsqueeze(0)
+        self._update_trajectory_visualization()
+
+    def _update_trajectory_visualization(self) -> None:
+        if getattr(self, "_traj_visualizer", None) is None:
+            return
+        if self._has_validated_trajectory_reference:
+            tracked_indices = torch.cat(
+                (
+                    self._trajectory_wrist_tracked_indices,
+                    self._trajectory_ankle_tracked_indices,
+                )
+            )
+            traj_pos_w = self.trajectory_body_pos[:, :, tracked_indices]
+            traj_pos_w = (
+                traj_pos_w
+                + self._env.simulator.scene.env_origins[:, None, None, :]
+            )
+            lengths = (
+                self.motion.motion_end_idx[self.motion_ids]
+                - self.motion.motion_start_idx[self.motion_ids]
+            )
+            frame_ids = torch.arange(
+                traj_pos_w.shape[1],
+                device=self.device,
+            )
+            frame_mask = frame_ids.unsqueeze(0) < lengths.unsqueeze(1)
+            traj_pos_w = traj_pos_w[frame_mask]
+            marker_indices = torch.tensor(
+                [0, 0, 1, 1],
+                dtype=torch.long,
+                device=self.device,
+            ).repeat(traj_pos_w.shape[0])
+            self._traj_visualizer.visualize(
+                traj_pos_w.reshape(-1, 3),
+                marker_indices=marker_indices,
+            )
+            return
+        source_traj_pos = self.motion.body_pos_w[:, self._trajectory_visualization_body_indices]
+        traj_pos_w = source_traj_pos.unsqueeze(0).expand(self.num_envs, -1, -1, -1)
+        traj_pos_w = traj_pos_w.clone()
+        traj_pos_w[:, :, :2] = self._transform_trajectory_positions(traj_pos_w[:, :, :2])
+        traj_pos_w[:, :, 2:] = self._transform_ankle_positions(traj_pos_w[:, :, 2:])
         traj_pos_w = traj_pos_w + self._env.simulator.scene.env_origins[:, None, None, :]
-        marker_indices = torch.tensor([0, 0, 1, 1], device=self.device).repeat(
-            self.num_envs * self.motion.time_step_total
+        positions = [traj_pos_w.reshape(-1, 3)]
+        marker_indices = [
+            torch.tensor([0, 0, 1, 1], device=self.device).repeat(
+                self.num_envs * self.motion.time_step_total
+            )
+        ]
+
+        self._traj_visualizer.visualize(
+            torch.cat(positions, dim=0),
+            marker_indices=torch.cat(marker_indices, dim=0),
         )
-        self._traj_visualizer.visualize(traj_pos_w.reshape(-1, 3), marker_indices=marker_indices)
 
     def _ensure_index_tensor(self, env_ids: torch.Tensor | None) -> torch.Tensor:
         if env_ids is None:

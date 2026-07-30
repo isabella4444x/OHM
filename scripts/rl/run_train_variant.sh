@@ -32,6 +32,23 @@ ROBOT_POSITION_NOISE="${ROBOT_POSITION_NOISE:-[0.01,0.01,0.01]}"
 ROBOT_POSITION_NOISE_LIMIT="${ROBOT_POSITION_NOISE_LIMIT:-[0.03,0.03,0.03]}"
 ROBOT_ROTATION_NOISE="${ROBOT_ROTATION_NOISE:-0.03}"
 ROBOT_ROTATION_NOISE_LIMIT="${ROBOT_ROTATION_NOISE_LIMIT:-0.1}"
+RANDOMIZE_TRAJECTORY="${RANDOMIZE_TRAJECTORY:-False}"
+TRAJECTORY_GLOBAL_ROTATION_RANGE="${TRAJECTORY_GLOBAL_ROTATION_RANGE:-0.05}"
+TRAJECTORY_GLOBAL_TRANSLATION_RANGE="${TRAJECTORY_GLOBAL_TRANSLATION_RANGE:-[0.02,0.02,0.0]}"
+TRAJECTORY_ROTATION_RANGE="${TRAJECTORY_ROTATION_RANGE:-0.1}"
+TRAJECTORY_TRANSLATION_RANGE="${TRAJECTORY_TRANSLATION_RANGE:-[0.04,0.04,0.0]}"
+TRAJECTORY_ROOT_ROTATION_RANGE="${TRAJECTORY_ROOT_ROTATION_RANGE:-0.015}"
+TRAJECTORY_ROOT_TRANSLATION_RANGE="${TRAJECTORY_ROOT_TRANSLATION_RANGE:-[0.005,0.005,0.0]}"
+TRAJECTORY_ANKLE_ROTATION_RANGE="${TRAJECTORY_ANKLE_ROTATION_RANGE:-0.015}"
+TRAJECTORY_ANKLE_TRANSLATION_RANGE="${TRAJECTORY_ANKLE_TRANSLATION_RANGE:-[0.005,0.005,0.0]}"
+VALIDATE_TRAJECTORY="${VALIDATE_TRAJECTORY:-False}"
+TRAJECTORY_VALIDATION_THRESHOLD="${TRAJECTORY_VALIDATION_THRESHOLD:-0.05}"
+TRAJECTORY_MAX_VALIDATION_ATTEMPTS="${TRAJECTORY_MAX_VALIDATION_ATTEMPTS:-1}"
+TRAJECTORY_VALIDATION_IK_ITERATIONS="${TRAJECTORY_VALIDATION_IK_ITERATIONS:-8}"
+TRAJECTORY_VALIDATION_IK_DAMPING="${TRAJECTORY_VALIDATION_IK_DAMPING:-0.05}"
+TRAJECTORY_VALIDATION_ORIENTATION_THRESHOLD="${TRAJECTORY_VALIDATION_ORIENTATION_THRESHOLD:-0.15}"
+TRAJECTORY_VALIDATION_ORIENTATION_WEIGHT="${TRAJECTORY_VALIDATION_ORIENTATION_WEIGHT:-0.25}"
+TRAJECTORY_VALIDATION_POSTURE_GAIN="${TRAJECTORY_VALIDATION_POSTURE_GAIN:-0.1}"
 
 for path in "$MOTION_FILE" "$OBJECT_URDF_FILE"; do
   [[ -f "$path" ]] || { echo "Missing required file: $path" >&2; exit 1; }
@@ -99,6 +116,23 @@ case "$RANDOMIZATION_MODE" in
 esac
 
 variant_args+=(
+  --command.setup-terms.motion-command.params.motion-config.randomize-trajectory "$RANDOMIZE_TRAJECTORY"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-global-rotation-range "$TRAJECTORY_GLOBAL_ROTATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-global-translation-range "$TRAJECTORY_GLOBAL_TRANSLATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-rotation-range "$TRAJECTORY_ROTATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-translation-range "$TRAJECTORY_TRANSLATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-root-rotation-range "$TRAJECTORY_ROOT_ROTATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-root-translation-range "$TRAJECTORY_ROOT_TRANSLATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-ankle-rotation-range "$TRAJECTORY_ANKLE_ROTATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-ankle-translation-range "$TRAJECTORY_ANKLE_TRANSLATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.validate-trajectory "$VALIDATE_TRAJECTORY"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-threshold "$TRAJECTORY_VALIDATION_THRESHOLD"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-max-validation-attempts "$TRAJECTORY_MAX_VALIDATION_ATTEMPTS"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-ik-iterations "$TRAJECTORY_VALIDATION_IK_ITERATIONS"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-ik-damping "$TRAJECTORY_VALIDATION_IK_DAMPING"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-orientation-threshold "$TRAJECTORY_VALIDATION_ORIENTATION_THRESHOLD"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-orientation-weight "$TRAJECTORY_VALIDATION_ORIENTATION_WEIGHT"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-posture-gain "$TRAJECTORY_VALIDATION_POSTURE_GAIN"
   --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.overall-noise-scale 0.0
   --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.randomize-robot-initial-pose "$RANDOMIZE_ROBOT_INITIAL_POSE"
   --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.robot-position-noise "$ROBOT_POSITION_NOISE"
@@ -107,7 +141,16 @@ variant_args+=(
   --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.robot-rotation-noise-limit "$ROBOT_ROTATION_NOISE_LIMIT"
 )
 
-echo "Training variant: contact=$CONTACT_ENABLED randomization=$RANDOMIZATION_MODE"
+echo "Training variant: contact=$CONTACT_ENABLED randomization=$RANDOMIZATION_MODE trajectory=$RANDOMIZE_TRAJECTORY"
+if [[ "${RANDOMIZE_TRAJECTORY,,}" == true || "$RANDOMIZE_TRAJECTORY" == 1 ]]; then
+  echo "T_global (all body targets+object) yaw/translation: +/-$TRAJECTORY_GLOBAL_ROTATION_RANGE rad / +/-$TRAJECTORY_GLOBAL_TRANSLATION_RANGE m"
+  echo "T_interaction (object+wrists residual) yaw/translation: +/-$TRAJECTORY_ROTATION_RANGE rad / +/-$TRAJECTORY_TRANSLATION_RANGE m"
+  echo "Root micro-residual yaw/translation: +/-$TRAJECTORY_ROOT_ROTATION_RANGE rad / +/-$TRAJECTORY_ROOT_TRANSLATION_RANGE m"
+  echo "Shared-ankle micro-residual yaw/translation: +/-$TRAJECTORY_ANKLE_ROTATION_RANGE rad / +/-$TRAJECTORY_ANKLE_TRANSLATION_RANGE m"
+fi
+if [[ "${VALIDATE_TRAJECTORY,,}" == true || "$VALIDATE_TRAJECTORY" == 1 ]]; then
+  echo "Trajectory validation: full-length IK position_threshold=${TRAJECTORY_VALIDATION_THRESHOLD}m orientation_threshold=${TRAJECTORY_VALIDATION_ORIENTATION_THRESHOLD}rad attempts=$TRAJECTORY_MAX_VALIDATION_ATTEMPTS iterations=$TRAJECTORY_VALIDATION_IK_ITERATIONS damping=$TRAJECTORY_VALIDATION_IK_DAMPING orientation_weight=$TRAJECTORY_VALIDATION_ORIENTATION_WEIGHT posture_gain=$TRAJECTORY_VALIDATION_POSTURE_GAIN"
+fi
 if [[ "${CONTACT_ENABLED,,}" == true || "$CONTACT_ENABLED" == 1 ]]; then
   echo "Contact file: $CONTACT_FILE"
   echo "Contact thresholds: object=1.0N terrain=1.0N"

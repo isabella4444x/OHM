@@ -125,6 +125,57 @@ class MotionConfig:
     use_vis_traj: bool = True
     """Whether to visualize the reference hand and ankle trajectories."""
 
+    randomize_trajectory: bool = False
+    """Apply hierarchical planar transforms to the reference trajectory."""
+
+    trajectory_global_rotation_range: float = 0.05
+    """Maximum shared whole-scene yaw rotation sampled per environment, in radians."""
+
+    trajectory_global_translation_range: list[float] = field(default_factory=lambda: [0.02, 0.02, 0.0])
+    """Maximum shared whole-scene translation sampled per environment in x, y, z, in meters."""
+
+    trajectory_rotation_range: float = 0.1
+    """Maximum additional object/wrist interaction yaw, in radians."""
+
+    trajectory_translation_range: list[float] = field(default_factory=lambda: [0.04, 0.04, 0.0])
+    """Maximum additional object/wrist interaction translation in x, y, z, in meters."""
+
+    trajectory_root_rotation_range: float = 0.015
+    """Maximum root-only residual yaw rotation sampled per environment, in radians."""
+
+    trajectory_root_translation_range: list[float] = field(default_factory=lambda: [0.005, 0.005, 0.0])
+    """Maximum root-only residual translation sampled per environment in x, y, z, in meters."""
+
+    trajectory_ankle_rotation_range: float = 0.015
+    """Maximum residual yaw rotation shared by both ankle targets, in radians."""
+
+    trajectory_ankle_translation_range: list[float] = field(default_factory=lambda: [0.005, 0.005, 0.0])
+    """Maximum residual translation shared by both ankle targets in x, y, z, in meters."""
+
+    validate_trajectory: bool = False
+    """Validate augmented endpoint targets with batched kinematic IK before training."""
+
+    trajectory_validation_threshold: float = 0.05
+    """Maximum allowed wrist/ankle IK position error during trajectory validation, in meters."""
+
+    trajectory_max_validation_attempts: int = 1
+    """Maximum number of sampled augmentation candidates validated before valid-copy fallback."""
+
+    trajectory_validation_ik_iterations: int = 8
+    """Number of damped-least-squares IK iterations used for each validation frame."""
+
+    trajectory_validation_ik_damping: float = 0.05
+    """Damping coefficient used by trajectory-validation IK."""
+
+    trajectory_validation_orientation_threshold: float = 0.15
+    """Maximum allowed wrist/ankle orientation error after IK, in radians."""
+
+    trajectory_validation_orientation_weight: float = 0.25
+    """Relative orientation-task weight in trajectory-validation IK."""
+
+    trajectory_validation_posture_gain: float = 0.1
+    """Null-space bias toward the original retargeted joint posture."""
+
     # motion sampling related
     use_adaptive_timesteps_sampler: bool = False
     """During training, whether to prioritize training on motion segments where the robot fails often."""

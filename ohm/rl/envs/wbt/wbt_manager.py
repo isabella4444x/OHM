@@ -74,7 +74,13 @@ class WholeBodyTrackingManager(BaseTask):
         # If reset_all is called several times, clear buffer in motion_command
         motion_command = self.command_manager.get_state("motion_command")
         motion_command.init_buffers()
-        return super().reset_all()
+        obs_dict = super().reset_all()
+        if motion_command.should_validate_trajectories:
+            motion_command.validate_trajectories()
+            # Restore all environments to the beginning of their now-validated
+            # trajectory assignment before handing control to the learner.
+            obs_dict = super().reset_all()
+        return obs_dict
 
     def _reset_robot_states_callback(self, env_ids, target_states=None):
         # TODO(jchen): Now,reset robot/object states is implemented in command/terms/wbt.MotionCommand.reset
