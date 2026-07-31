@@ -174,6 +174,38 @@ def _resolve_delta_action_mode(
     return use_delta_action, action_type
 
 
+def _resolve_trajectory_randomization_mode(
+    sample_metadata: dict[str, Any],
+    dataset_metadata: dict[str, Any],
+) -> bool:
+    declared: list[tuple[str, bool]] = []
+    if "randomize_trajectory" in dataset_metadata:
+        declared.append(("dataset metadata", bool(dataset_metadata["randomize_trajectory"])))
+    if "randomize_trajectory" in sample_metadata:
+        declared.append(("sample metadata", bool(sample_metadata["randomize_trajectory"])))
+    randomize_trajectory = declared[0][1] if declared else False
+    if any(value != randomize_trajectory for _, value in declared[1:]):
+        values = ", ".join(f"{source}={value}" for source, value in declared)
+        raise ValueError(f"Trajectory-randomization contract mismatch: {values}")
+    if randomize_trajectory:
+        metadata = {**dataset_metadata, **sample_metadata}
+        if not bool(metadata.get("validate_trajectory", False)):
+            raise ValueError(
+                "Processed randomize_trajectory=True data is not declared validated"
+            )
+    return randomize_trajectory
+
+
+def _set_replay_trajectory_mode(config: Any, randomize_trajectory: bool) -> None:
+    """Configure the inherited WBT/PC manager before simulator construction."""
+    term = config.command.setup_terms["motion_command"]
+    motion_cfg = term.params["motion_config"]
+    object.__setattr__(motion_cfg, "randomize_trajectory", randomize_trajectory)
+    # Replay restores the recorded validated buffers below. Re-running IK here
+    # would sample and validate a different augmentation.
+    object.__setattr__(motion_cfg, "validate_trajectory", False)
+
+
 def _validate_action_controller(config: Any, use_delta_action: bool) -> None:
     terms = getattr(getattr(config, "action", None), "terms", {})
     funcs = [str(term.func) for term in terms.values()]
@@ -536,6 +568,173 @@ def _set_motion_timestep_from_processed(
     return timestep
 
 
+def _install_processed_augmented_reference(
+    env: Any,
+    arrays: dict[str, np.ndarray],
+    sample_metadata: dict[str, Any],
+    dataset_metadata: dict[str, Any],
+    randomize_trajectory: bool,
+) -> dict[str, Any]:
+    """Restore the exact validated MotionCommand buffers saved at collection."""
+    if not randomize_trajectory:
+        return {"installed": False, "source": "source_motion_reference"}
+
+    motion_command = getattr(
+        getattr(env, "command_manager", None), "get_state", lambda _name: None
+    )("motion_command")
+    if motion_command is None:
+        raise RuntimeError("Replay environment has no motion_command")
+    required = (
+        "motion_timestep",
+        "reference_joint_pos",
+        "reference_body_pos_w",
+        "reference_body_quat_w",
+        "contact",
+        "trajectory_global_rotation_quat",
+        "trajectory_global_translation",
+        "trajectory_global_rotation_center",
+        "trajectory_rotation_quat",
+        "trajectory_translation",
+        "trajectory_rotation_center",
+        "trajectory_root_rotation_quat",
+        "trajectory_root_translation",
+        "trajectory_root_rotation_center",
+        "trajectory_ankle_rotation_quat",
+        "trajectory_ankle_translation",
+        "trajectory_ankle_rotation_center",
+    )
+    missing = [name for name in required if name not in arrays]
+    if missing:
+        raise KeyError(
+            f"Processed augmented replay is missing recorded reference arrays {missing}"
+        )
+
+    device = env.device
+    num_envs = int(env.num_envs)
+    time_steps = torch.as_tensor(
+        np.asarray(arrays["motion_timestep"]).reshape(-1),
+        device=device,
+        dtype=torch.long,
+    )
+    if "motion_id" in arrays:
+        recorded_motion_ids = np.asarray(arrays["motion_id"]).reshape(-1)
+        if not np.all(recorded_motion_ids == recorded_motion_ids[0]):
+            raise ValueError("One processed trajectory contains multiple motion_id values")
+        motion_id = int(recorded_motion_ids[0])
+    else:
+        candidates = (
+            (motion_command.motion.motion_start_idx <= time_steps[0])
+            & (time_steps[0] < motion_command.motion.motion_end_idx)
+        ).nonzero(as_tuple=False).flatten()
+        motion_id = int(candidates[0].item()) if candidates.numel() else 0
+    motion_start = int(motion_command.motion.motion_start_idx[motion_id].item())
+    motion_end = int(motion_command.motion.motion_end_idx[motion_id].item())
+    offsets = time_steps - motion_start
+    if torch.any(offsets < 0) or torch.any(offsets >= motion_end - motion_start):
+        raise ValueError(
+            f"Recorded motion timesteps fall outside motion {motion_id}: "
+            f"[{int(time_steps.min())},{int(time_steps.max())}] vs "
+            f"[{motion_start},{motion_end})"
+        )
+    if len(offsets) > 1 and not torch.all(offsets[1:] == offsets[:-1] + 1):
+        raise ValueError("Processed augmented replay expects contiguous motion timesteps")
+
+    max_motion_frames = int(
+        (
+            motion_command.motion.motion_end_idx
+            - motion_command.motion.motion_start_idx
+        ).max().item()
+    )
+    joint = torch.as_tensor(
+        arrays["reference_joint_pos"], device=device, dtype=motion_command.motion.joint_pos.dtype
+    )
+    body_pos = torch.as_tensor(
+        arrays["reference_body_pos_w"], device=device, dtype=motion_command.motion.body_pos_w.dtype
+    )
+    body_quat = torch.as_tensor(
+        arrays["reference_body_quat_w"], device=device, dtype=motion_command.motion.body_quat_w.dtype
+    )
+    contact = torch.as_tensor(arrays["contact"], device=device, dtype=torch.bool)
+    motion_command.trajectory_joint_pos = torch.zeros(
+        num_envs, max_motion_frames, joint.shape[-1], device=device, dtype=joint.dtype
+    )
+    motion_command.trajectory_body_pos = torch.zeros(
+        num_envs, max_motion_frames, *body_pos.shape[1:], device=device, dtype=body_pos.dtype
+    )
+    motion_command.trajectory_body_quat = torch.zeros(
+        num_envs, max_motion_frames, *body_quat.shape[1:], device=device, dtype=body_quat.dtype
+    )
+    motion_command.trajectory_body_quat[..., 3] = 1.0
+    motion_command.trajectory_contact = torch.zeros(
+        num_envs, max_motion_frames, *contact.shape[1:], device=device, dtype=torch.bool
+    )
+    motion_command.trajectory_reference_filled = torch.zeros(
+        num_envs, max_motion_frames, device=device, dtype=torch.bool
+    )
+    for env_id in range(num_envs):
+        motion_command.trajectory_joint_pos[env_id, offsets] = joint
+        motion_command.trajectory_body_pos[env_id, offsets] = body_pos
+        motion_command.trajectory_body_quat[env_id, offsets] = body_quat
+        motion_command.trajectory_contact[env_id, offsets] = contact
+        motion_command.trajectory_reference_filled[env_id, offsets] = True
+    # use_actual_object_condition shortens the processed sample by one frame.
+    # Preserve/install that next reference so the final controller transition
+    # still computes its post-step reward and observation against valid data.
+    next_offsets = offsets + 1
+    if (
+        "next_reference_joint_pos" in arrays
+        and "next_reference_body_pos_w" in arrays
+        and "next_reference_body_quat_w" in arrays
+        and "next_contact" in arrays
+        and torch.all(next_offsets < max_motion_frames)
+    ):
+        next_joint = torch.as_tensor(
+            arrays["next_reference_joint_pos"], device=device, dtype=joint.dtype
+        )
+        next_body_pos = torch.as_tensor(
+            arrays["next_reference_body_pos_w"], device=device, dtype=body_pos.dtype
+        )
+        next_body_quat = torch.as_tensor(
+            arrays["next_reference_body_quat_w"], device=device, dtype=body_quat.dtype
+        )
+        next_contact = torch.as_tensor(arrays["next_contact"], device=device, dtype=torch.bool)
+        for env_id in range(num_envs):
+            motion_command.trajectory_joint_pos[env_id, next_offsets] = next_joint
+            motion_command.trajectory_body_pos[env_id, next_offsets] = next_body_pos
+            motion_command.trajectory_body_quat[env_id, next_offsets] = next_body_quat
+            motion_command.trajectory_contact[env_id, next_offsets] = next_contact
+            motion_command.trajectory_reference_filled[env_id, next_offsets] = True
+
+    transform_fields = [name for name in required if name.startswith("trajectory_")]
+    for name in transform_fields:
+        value = torch.as_tensor(
+            arrays[name][0],
+            device=device,
+            dtype=getattr(motion_command, name).dtype,
+        )
+        getattr(motion_command, name)[:] = value
+    motion_command.motion_ids[:] = motion_id
+    motion_command.trajectory_end_steps[:] = motion_end
+    motion_command.trajectory_randomization_initialized[:] = True
+    motion_command._trajectory_validation_completed = True
+    motion_command.trajectory_validation_stats = dict(
+        sample_metadata.get(
+            "trajectory_validation_stats",
+            dataset_metadata.get("trajectory_validation_stats", {}),
+        )
+    )
+    return {
+        "installed": True,
+        "source": "processed_final_validated_reference",
+        "motion_id": motion_id,
+        "motion_start": motion_start,
+        "motion_end": motion_end,
+        "recorded_start": int(time_steps[0].item()),
+        "recorded_end": int(time_steps[-1].item()),
+        "recorded_frames": int(len(time_steps)),
+    }
+
+
 def _is_env_local_frame(metadata: dict[str, Any], dataset_metadata: dict[str, Any]) -> bool:
     frame = str(metadata.get("position_frame", dataset_metadata.get("position_frame", ""))).lower()
     return frame in {"env_local", "env-local", "local"}
@@ -697,6 +896,9 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
     use_delta_action, action_type = _resolve_delta_action_mode(
         args.use_delta_action, sample_metadata, dataset_metadata
     )
+    randomize_trajectory = _resolve_trajectory_randomization_mode(
+        sample_metadata, dataset_metadata
+    )
     with_base, relative_pose_to_base = _validate_base_pose_contract(
         arrays, sample_metadata, dataset_metadata
     )
@@ -716,6 +918,10 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
         f"relative_pose_to_base={relative_pose_to_base}",
         "cyan",
     )
+    cprint(
+        f"[INFO] processed trajectory randomization: {randomize_trajectory}",
+        "cyan",
+    )
     replay_step_count = min(actions_np.shape[0], args.num_steps or actions_np.shape[0])
     if replay_step_count < 1:
         raise ValueError(f"Replay must contain at least one step, got {replay_step_count}")
@@ -729,6 +935,7 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
     if args.disable_randomization:
         changed = _disable_randomization(config)
         cprint(f"[INFO] Disabled randomization flags: {len(changed)}", "yellow")
+    _set_replay_trajectory_mode(config, randomize_trajectory)
     if args.disable_termination:
         object.__setattr__(config, "termination", TerminationManagerCfg(terms={}))
         cprint("[INFO] Disabled termination for replay", "yellow")
@@ -749,6 +956,17 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
             )
 
         env.reset_all()
+        trajectory_reference_info = _install_processed_augmented_reference(
+            env,
+            arrays,
+            sample_metadata,
+            dataset_metadata,
+            randomize_trajectory,
+        )
+        cprint(
+            f"[INFO] Trajectory reference: {trajectory_reference_info}",
+            "cyan",
+        )
         alignment_info = _align_initial_state_from_processed(env, arrays, sample_metadata, dataset_metadata)
         cprint(f"[INFO] Initial state alignment: {alignment_info}", "cyan")
         video_recorder = getattr(env.simulator, "video_recorder", None)
@@ -782,6 +1000,8 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
                 "replay_mode": args.replay_mode,
                 "use_delta_action": use_delta_action,
                 "action_type": action_type,
+                "randomize_trajectory": randomize_trajectory,
+                "trajectory_reference": trajectory_reference_info,
                 "with_base": with_base,
                 "relative_pose_to_base": relative_pose_to_base,
                 "state_reanchor_interval": 0,
@@ -950,6 +1170,8 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
             "replay_mode": args.replay_mode,
             "use_delta_action": use_delta_action,
             "action_type": action_type,
+            "randomize_trajectory": randomize_trajectory,
+            "trajectory_reference": trajectory_reference_info,
             "with_base": with_base,
             "relative_pose_to_base": relative_pose_to_base,
             "state_reanchor_interval": int(args.state_reanchor_interval),

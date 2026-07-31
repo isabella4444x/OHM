@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import re
 from pathlib import Path
@@ -1139,7 +1140,11 @@ class MotionCommand(CommandTermBase):
     @property
     def joint_vel(self) -> torch.Tensor:
         if self._has_validated_trajectory_reference:
-            return self._validated_linear_velocity(self.trajectory_joint_pos)
+            velocity = self._validated_linear_velocity(self.trajectory_joint_pos)
+            original = self.trajectory_original_reference_mask
+            if torch.any(original):
+                velocity[original] = self.motion.joint_vel[self.time_steps[original]]
+            return velocity
         return self.motion.joint_vel[self.time_steps]
 
     @property
@@ -1163,7 +1168,13 @@ class MotionCommand(CommandTermBase):
     @property
     def body_lin_vel_w(self) -> torch.Tensor:
         if self._has_validated_trajectory_reference:
-            return self._validated_linear_velocity(self.trajectory_body_pos)
+            velocity = self._validated_linear_velocity(self.trajectory_body_pos)
+            original = self.trajectory_original_reference_mask
+            if torch.any(original):
+                velocity[original] = self.motion.body_lin_vel_w[
+                    self.time_steps[original]
+                ][:, self.tracked_body_indexes]
+            return velocity
         return self._transform_body_vectors(
             self.motion.body_lin_vel_w[self.time_steps][:, self.tracked_body_indexes]
         )
@@ -1171,7 +1182,13 @@ class MotionCommand(CommandTermBase):
     @property
     def body_ang_vel_w(self) -> torch.Tensor:
         if self._has_validated_trajectory_reference:
-            return self._validated_angular_velocity(self.trajectory_body_quat)
+            velocity = self._validated_angular_velocity(self.trajectory_body_quat)
+            original = self.trajectory_original_reference_mask
+            if torch.any(original):
+                velocity[original] = self.motion.body_ang_vel_w[
+                    self.time_steps[original]
+                ][:, self.tracked_body_indexes]
+            return velocity
         return self._transform_body_vectors(
             self.motion.body_ang_vel_w[self.time_steps][:, self.tracked_body_indexes]
         )
@@ -1374,6 +1391,9 @@ class MotionCommand(CommandTermBase):
             self.trajectory_randomization_initialized = torch.zeros(
                 self.num_envs, dtype=torch.bool, device=self.device
             )
+            self.trajectory_original_reference_mask = torch.zeros(
+                self.num_envs, dtype=torch.bool, device=self.device
+            )
             self.trajectory_end_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
             self._trajectory_validation_completed = False
             self._trajectory_validation_in_progress = False
@@ -1441,6 +1461,34 @@ class MotionCommand(CommandTermBase):
 
         if self.motion_cfg.use_adaptive_timesteps_sampler:
             self.adaptive_timesteps_sampler.init_buffers()
+
+    @torch.no_grad()
+    def prepare_new_trajectory_batch(self) -> None:
+        """Invalidate the current per-environment trajectory batch before a full reset.
+
+        A normal environment reset deliberately preserves a validated augmentation so
+        an episode cannot silently change its reference trajectory. Offline collection,
+        however, runs in synchronized rounds and needs a fresh independently sampled
+        and validated batch after every round.
+        """
+        if getattr(self, "_trajectory_validation_in_progress", False):
+            raise RuntimeError(
+                "Cannot prepare a new trajectory batch while validation is in progress"
+            )
+        self.trajectory_randomization_initialized.zero_()
+        self.trajectory_original_reference_mask.zero_()
+        self.trajectory_end_steps.zero_()
+        self._trajectory_validation_completed = False
+        self.trajectory_validation_stats = {}
+        if self.trajectory_reference_filled is not None:
+            self.trajectory_reference_filled.zero_()
+        logger.info(
+            "Invalidated the current trajectory batch; the next full environment reset "
+            "will resample{} and {}validate all {} environments",
+            " augmentations" if self.motion_cfg.randomize_trajectory else "",
+            "" if self.motion_cfg.validate_trajectory else "not ",
+            self.num_envs,
+        )
 
     def _compute_trajectory_rotation_centers(
         self,
@@ -1523,12 +1571,8 @@ class MotionCommand(CommandTermBase):
                 self.motion_cfg.trajectory_ankle_translation_range,
             ),
         )
-        for _, rotation_quat, translation, _, _ in transform_specs:
-            rotation_quat[sample_env_ids] = 0.0
-            rotation_quat[sample_env_ids, 3] = 1.0
-            translation[sample_env_ids] = 0.0
+        self._set_identity_trajectory_randomization(sample_env_ids)
         if not self.motion_cfg.randomize_trajectory:
-            self.trajectory_randomization_initialized[sample_env_ids] = True
             self._update_trajectory_visualization_if_ready()
             return
 
@@ -1564,6 +1608,69 @@ class MotionCommand(CommandTermBase):
             logger.info("Grouped trajectory augmentation: {}", " | ".join(sampled_summaries))
             self._logged_trajectory_randomization = True
         self._update_trajectory_visualization_if_ready()
+
+    def _set_identity_trajectory_randomization(self, env_ids: torch.Tensor) -> None:
+        """Set complete trajectory transforms to identity for selected environments."""
+        if env_ids.numel() == 0:
+            return
+        for rotation_quat, translation in (
+            (self.trajectory_global_rotation_quat, self.trajectory_global_translation),
+            (self.trajectory_rotation_quat, self.trajectory_translation),
+            (self.trajectory_root_rotation_quat, self.trajectory_root_translation),
+            (self.trajectory_ankle_rotation_quat, self.trajectory_ankle_translation),
+        ):
+            rotation_quat[env_ids] = 0.0
+            rotation_quat[env_ids, 3] = 1.0
+            translation[env_ids] = 0.0
+        self.trajectory_randomization_initialized[env_ids] = True
+
+    def _reserve_original_reference_trajectories(self) -> torch.Tensor:
+        """Reserve and commit exact source motions that never enter augmentation or IK."""
+        fraction = float(self.motion_cfg.trajectory_original_reference_fraction)
+        if not 0.0 <= fraction <= 1.0:
+            raise ValueError("trajectory_original_reference_fraction must be in [0, 1]")
+        count = (
+            self.num_envs
+            if not self.motion_cfg.randomize_trajectory
+            else min(self.num_envs, int(math.ceil(self.num_envs * fraction)))
+        )
+        self.trajectory_original_reference_mask.zero_()
+        if count == 0:
+            return torch.empty(0, dtype=torch.long, device=self.device)
+        env_ids = torch.randperm(self.num_envs, device=self.device)[:count]
+        self.trajectory_original_reference_mask[env_ids] = True
+        self._set_identity_trajectory_randomization(env_ids)
+        self._commit_original_reference(env_ids)
+        return env_ids
+
+    def _commit_original_reference(self, env_ids: torch.Tensor) -> None:
+        """Cache exact source joint/body/contact rows without IK projection."""
+        if env_ids.numel() == 0:
+            return
+        if self.trajectory_reference_filled is None:
+            raise RuntimeError("Trajectory validation reference buffers were not initialized")
+        frame_ids = torch.arange(
+            self.trajectory_reference_filled.shape[1],
+            device=self.device,
+        )
+        motion_start = self.motion.motion_start_idx[self.motion_ids[env_ids]]
+        motion_end = self.motion.motion_end_idx[self.motion_ids[env_ids]]
+        lengths = motion_end - motion_start
+        source_steps = motion_start[:, None] + frame_ids[None, :]
+        source_steps = torch.minimum(source_steps, (motion_end - 1)[:, None])
+
+        self.trajectory_joint_pos[env_ids] = self.motion.joint_pos[source_steps]
+        self.trajectory_body_pos[env_ids] = self.motion.body_pos_w[source_steps][
+            :, :, self.tracked_body_indexes
+        ]
+        self.trajectory_body_quat[env_ids] = self.motion.body_quat_w[source_steps][
+            :, :, self.tracked_body_indexes
+        ]
+        self.trajectory_contact[env_ids] = self.motion.contact[source_steps]
+        self.trajectory_reference_filled[env_ids] = (
+            frame_ids[None, :] < lengths[:, None]
+        )
+        self.trajectory_end_steps[env_ids] = motion_end
 
     def _expand_trajectory_quat(
         self,
@@ -1750,11 +1857,17 @@ class MotionCommand(CommandTermBase):
         if not self.should_validate_trajectories:
             return
         threshold = float(self.motion_cfg.trajectory_validation_threshold)
+        projection_threshold = float(
+            self.motion_cfg.trajectory_validation_projection_threshold
+        )
         max_attempts = int(self.motion_cfg.trajectory_max_validation_attempts)
         ik_iterations = int(self.motion_cfg.trajectory_validation_ik_iterations)
         ik_damping = float(self.motion_cfg.trajectory_validation_ik_damping)
         orientation_threshold = float(
             self.motion_cfg.trajectory_validation_orientation_threshold
+        )
+        projection_orientation_threshold = float(
+            self.motion_cfg.trajectory_validation_projection_orientation_threshold
         )
         orientation_weight = float(
             self.motion_cfg.trajectory_validation_orientation_weight
@@ -1762,6 +1875,11 @@ class MotionCommand(CommandTermBase):
         posture_gain = float(self.motion_cfg.trajectory_validation_posture_gain)
         if threshold <= 0.0:
             raise ValueError("trajectory_validation_threshold must be positive")
+        if not 0.0 < projection_threshold <= threshold:
+            raise ValueError(
+                "trajectory_validation_projection_threshold must be positive and "
+                "no greater than trajectory_validation_threshold"
+            )
         if max_attempts < 1:
             raise ValueError("trajectory_max_validation_attempts must be at least 1")
         if ik_iterations < 1:
@@ -1771,6 +1889,11 @@ class MotionCommand(CommandTermBase):
         if orientation_threshold <= 0.0:
             raise ValueError(
                 "trajectory_validation_orientation_threshold must be positive"
+            )
+        if not 0.0 < projection_orientation_threshold <= orientation_threshold:
+            raise ValueError(
+                "trajectory_validation_projection_orientation_threshold must be "
+                "positive and no greater than trajectory_validation_orientation_threshold"
             )
         if orientation_weight < 0.0:
             raise ValueError(
@@ -1783,11 +1906,14 @@ class MotionCommand(CommandTermBase):
 
         logger.info(
             "Starting full-length trajectory validation: envs={} threshold={:.3f}m "
-            "orientation_threshold={:.3f}rad attempts={} ik_iterations={} "
+            "projection_threshold={:.3f}m orientation_threshold={:.3f}rad "
+            "projection_orientation_threshold={:.3f}rad attempts={} ik_iterations={} "
             "ik_damping={:.4f} orientation_weight={:.3f} posture_gain={:.3f}",
             self.num_envs,
             threshold,
+            projection_threshold,
             orientation_threshold,
+            projection_orientation_threshold,
             max_attempts,
             ik_iterations,
             ik_damping,
@@ -1795,10 +1921,14 @@ class MotionCommand(CommandTermBase):
             posture_gain,
         )
         self._trajectory_validation_in_progress = True
-        pending_env_ids = torch.arange(self.num_envs, device=self.device, dtype=torch.long)
-        valid_env_ids = torch.empty(0, device=self.device, dtype=torch.long)
+        all_env_ids = torch.arange(self.num_envs, device=self.device, dtype=torch.long)
+        original_env_ids = self._reserve_original_reference_trajectories()
+        pending_env_ids = all_env_ids[~self.trajectory_original_reference_mask]
+        valid_env_ids = original_env_ids.clone()
         attempt_counts: list[tuple[int, int]] = []
         total_rejected_candidates = 0
+        repaired_frames = 0
+        evaluated_frames = 0
         try:
             for attempt in range(max_attempts):
                 if pending_env_ids.numel() == 0:
@@ -1806,15 +1936,25 @@ class MotionCommand(CommandTermBase):
                 if attempt > 0:
                     self._sample_trajectory_randomization(pending_env_ids, force=True)
 
-                failed_mask, max_errors, failed_steps = self._run_trajectory_validation_episode(
+                (
+                    failed_mask,
+                    max_errors,
+                    failed_steps,
+                    attempt_repaired_frames,
+                    attempt_evaluated_frames,
+                ) = self._run_trajectory_validation_episode(
                     pending_env_ids,
                     threshold=threshold,
+                    projection_threshold=projection_threshold,
                     ik_iterations=ik_iterations,
                     ik_damping=ik_damping,
                     orientation_threshold=orientation_threshold,
+                    projection_orientation_threshold=projection_orientation_threshold,
                     orientation_weight=orientation_weight,
                     posture_gain=posture_gain,
                 )
+                repaired_frames += attempt_repaired_frames
+                evaluated_frames += attempt_evaluated_frames
                 passed_env_ids = pending_env_ids[~failed_mask]
                 failed_env_ids = pending_env_ids[failed_mask]
                 self._assert_validated_candidate_complete(passed_env_ids)
@@ -1856,7 +1996,6 @@ class MotionCommand(CommandTermBase):
                     replaced_count,
                 )
 
-            all_env_ids = torch.arange(self.num_envs, device=self.device)
             self._assert_validated_candidate_complete(all_env_ids)
             (
                 max_joint_delta,
@@ -1868,7 +2007,10 @@ class MotionCommand(CommandTermBase):
                 self._validated_reference_diagnostics()
             )
             self._trajectory_validation_completed = True
-            initial_valid, initial_invalid = attempt_counts[0] if attempt_counts else (0, 0)
+            initial_augmented_valid, initial_invalid = (
+                attempt_counts[0] if attempt_counts else (0, 0)
+            )
+            initial_valid = int(original_env_ids.numel()) + initial_augmented_valid
             full_lengths = (
                 self.motion.motion_end_idx[self.motion_ids]
                 - self.motion.motion_start_idx[self.motion_ids]
@@ -1876,6 +2018,13 @@ class MotionCommand(CommandTermBase):
             self.trajectory_validation_stats = {
                 "initial_valid": initial_valid,
                 "initial_invalid": initial_invalid,
+                "reserved_original": int(original_env_ids.numel()),
+                "final_original": int(
+                    self.trajectory_original_reference_mask.sum().item()
+                ),
+                "original_reference_fraction_requested": float(
+                    self.motion_cfg.trajectory_original_reference_fraction
+                ),
                 "recovered_by_resampling": int(valid_env_ids.numel()) - initial_valid,
                 "total_rejected_candidates": total_rejected_candidates,
                 "valid_before_replacement": int(valid_env_ids.numel()),
@@ -1890,15 +2039,26 @@ class MotionCommand(CommandTermBase):
                 "max_joint_speed": max_joint_speed,
                 "mean_joint_speed": mean_joint_speed,
                 "contact_label_mismatches": contact_mismatches,
+                "repaired_frames": repaired_frames,
+                "evaluated_augmented_frames": evaluated_frames,
+                "repair_frame_fraction": (
+                    float(repaired_frames) / float(evaluated_frames)
+                    if evaluated_frames > 0
+                    else 0.0
+                ),
             }
             logger.info(
                 "Trajectory validation complete: initial_valid={} initial_invalid={} "
+                "reserved_original={} final_original={} "
                 "recovered_by_resampling={} replaced={} truncated=0 final_valid={}/{} "
                 "full_length_frames=[{},{}] joint_delta_mean={:.4f}rad "
                 "joint_delta_max={:.4f}rad joint_speed_mean={:.4f}rad/s "
-                "joint_speed_max={:.4f}rad/s contact_label_mismatches={} attempts={}",
+                "joint_speed_max={:.4f}rad/s contact_label_mismatches={} "
+                "repair_frames={}/{} ({:.2%}) attempts={}",
                 self.trajectory_validation_stats["initial_valid"],
                 self.trajectory_validation_stats["initial_invalid"],
+                self.trajectory_validation_stats["reserved_original"],
+                self.trajectory_validation_stats["final_original"],
                 self.trajectory_validation_stats["recovered_by_resampling"],
                 self.trajectory_validation_stats["replaced"],
                 self.trajectory_validation_stats["final_valid"],
@@ -1910,6 +2070,9 @@ class MotionCommand(CommandTermBase):
                 self.trajectory_validation_stats["mean_joint_speed"],
                 self.trajectory_validation_stats["max_joint_speed"],
                 self.trajectory_validation_stats["contact_label_mismatches"],
+                self.trajectory_validation_stats["repaired_frames"],
+                self.trajectory_validation_stats["evaluated_augmented_frames"],
+                self.trajectory_validation_stats["repair_frame_fraction"],
                 attempt_counts,
             )
             self._update_trajectory_visualization()
@@ -1921,12 +2084,14 @@ class MotionCommand(CommandTermBase):
         env_ids: torch.Tensor,
         *,
         threshold: float,
+        projection_threshold: float,
         ik_iterations: int,
         ik_damping: float,
         orientation_threshold: float,
+        projection_orientation_threshold: float,
         orientation_weight: float,
         posture_gain: float,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
         """Solve and validate all frames, caching the final coherent reference."""
         if self.trajectory_reference_filled is None:
             raise RuntimeError("Trajectory validation reference buffers were not initialized")
@@ -1968,12 +2133,8 @@ class MotionCommand(CommandTermBase):
         simulator = self._env.simulator
         joint_lower = simulator.dof_pos_limits[:, 0]
         joint_upper = simulator.dof_pos_limits[:, 1]
-        previous_joint_pos = torch.zeros(
-            env_ids.numel(),
-            simulator.num_dof,
-            dtype=simulator.dof_pos.dtype,
-            device=self.device,
-        )
+        repaired_frames = 0
+        evaluated_frames = 0
 
         for frame_offset in range(max_steps):
             active = ~failed & (motion_start_steps + frame_offset < source_end_steps)
@@ -1983,16 +2144,12 @@ class MotionCommand(CommandTermBase):
             active_local_indices = torch.where(active)[0]
             self.time_steps[active_env_ids] = motion_start_steps[active] + frame_offset
 
-            # Warm-start from the preceding validated frame.  Independent
-            # per-frame IK produces discontinuous joint commands even when the
-            # endpoint trajectory is smooth.
+            evaluated_frames += int(active_env_ids.numel())
+            # Start from the retargeted source posture at every frame. Small
+            # augmentation residuals remain on that smooth source trajectory;
+            # only frames outside the projection tolerance enter IK repair.
             reference_joint_pos = self.motion.joint_pos[self.time_steps[active_env_ids]]
-            initial_joint_pos = (
-                reference_joint_pos
-                if frame_offset == 0
-                else previous_joint_pos[active_local_indices]
-            )
-            simulator.dof_pos[active_env_ids] = initial_joint_pos
+            simulator.dof_pos[active_env_ids] = reference_joint_pos
             simulator.dof_vel[active_env_ids] = 0.0
             simulator.robot_root_states[active_env_ids, :3] = self.root_pos_w[active_env_ids]
             simulator.robot_root_states[active_env_ids, 3:7] = self.root_quat_w[active_env_ids]
@@ -2010,8 +2167,36 @@ class MotionCommand(CommandTermBase):
 
             target_pos = self.body_pos_w[active_env_ids][:, validation_body_indices]
             target_quat = self.body_quat_w[active_env_ids][:, validation_body_indices]
-            ik_tolerance = min(0.01, threshold * 0.25)
-            orientation_tolerance = min(0.05, orientation_threshold * 0.5)
+            initial_actual_pos = self.robot_body_pos_w[active_env_ids][
+                :, validation_body_indices
+            ]
+            initial_actual_quat = self.robot_body_quat_w[active_env_ids][
+                :, validation_body_indices
+            ]
+            initial_position_error = torch.linalg.vector_norm(
+                target_pos - initial_actual_pos, dim=-1
+            )
+            initial_orientation_error = torch.linalg.vector_norm(
+                quat_to_angle_axis(
+                    quat_mul(
+                        target_quat,
+                        quat_inverse(initial_actual_quat, w_last=True),
+                        w_last=True,
+                    )
+                )[1],
+                dim=-1,
+            )
+            repair_mask = torch.any(
+                (initial_position_error > projection_threshold)
+                | (
+                    initial_orientation_error
+                    > projection_orientation_threshold
+                ),
+                dim=-1,
+            )
+            repaired_frames += int(repair_mask.sum().item())
+            ik_tolerance = projection_threshold
+            orientation_tolerance = projection_orientation_threshold
             for _ in range(ik_iterations):
                 actual_pos = self.robot_body_pos_w[active_env_ids][:, validation_body_indices]
                 actual_quat = self.robot_body_quat_w[active_env_ids][
@@ -2025,7 +2210,7 @@ class MotionCommand(CommandTermBase):
                         w_last=True,
                     )
                 )[1]
-                if torch.all(
+                converged = torch.all(
                     (
                         torch.linalg.vector_norm(position_error, dim=-1)
                         <= ik_tolerance
@@ -2033,8 +2218,11 @@ class MotionCommand(CommandTermBase):
                     & (
                         torch.linalg.vector_norm(orientation_error, dim=-1)
                         <= orientation_tolerance
-                    )
-                ):
+                    ),
+                    dim=-1,
+                )
+                solve_mask = repair_mask & ~converged
+                if not torch.any(solve_mask):
                     break
                 error = torch.cat(
                     (
@@ -2099,6 +2287,7 @@ class MotionCommand(CommandTermBase):
                 )
                 ).squeeze(-1)
                 delta_joint = delta_joint.clamp_(-0.15, 0.15)
+                delta_joint[~solve_mask] = 0.0
                 next_joint_pos = simulator.dof_pos[active_env_ids] + delta_joint
                 next_joint_pos = torch.maximum(
                     torch.minimum(next_joint_pos, joint_upper),
@@ -2158,7 +2347,6 @@ class MotionCommand(CommandTermBase):
             # become visible to training only after the complete candidate
             # passes validation.
             solved_joint_pos = simulator.dof_pos[active_env_ids].clone()
-            previous_joint_pos[active_local_indices] = solved_joint_pos
             self.trajectory_joint_pos[active_env_ids, frame_offset] = solved_joint_pos
             self.trajectory_body_pos[active_env_ids, frame_offset] = (
                 self.robot_body_pos_w[active_env_ids]
@@ -2172,7 +2360,7 @@ class MotionCommand(CommandTermBase):
             ]
             self.trajectory_reference_filled[active_env_ids, frame_offset] = True
 
-        return failed, max_errors, failed_steps
+        return failed, max_errors, failed_steps, repaired_frames, evaluated_frames
 
     def _assert_validated_candidate_complete(self, env_ids: torch.Tensor) -> None:
         """Require every source frame to have a committed candidate payload."""
@@ -2296,6 +2484,9 @@ class MotionCommand(CommandTermBase):
         self.trajectory_ankle_rotation_center[failed_env_ids] = self.trajectory_ankle_rotation_center[
             source_env_ids
         ]
+        self.trajectory_original_reference_mask[failed_env_ids] = (
+            self.trajectory_original_reference_mask[source_env_ids]
+        )
         self.trajectory_end_steps[failed_env_ids] = self.trajectory_end_steps[source_env_ids]
         self.trajectory_joint_pos[failed_env_ids] = self.trajectory_joint_pos[source_env_ids]
         self.trajectory_body_pos[failed_env_ids] = self.trajectory_body_pos[source_env_ids]

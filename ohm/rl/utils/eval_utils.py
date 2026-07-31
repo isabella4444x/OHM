@@ -92,6 +92,34 @@ def _remap_legacy_runtime_targets(value):
     return value
 
 
+def _upgrade_motion_config_defaults(value):
+    """Add trajectory-validation fields missing from serialized old checkpoints."""
+    if isinstance(value, dict):
+        upgraded = dict(value)
+        if {
+            "motion_file",
+            "body_names_to_track",
+            "trajectory_validation_threshold",
+        }.issubset(upgraded):
+            upgraded.setdefault("trajectory_validation_projection_threshold", 0.05)
+            upgraded.setdefault("trajectory_validation_orientation_threshold", 0.2)
+            upgraded.setdefault(
+                "trajectory_validation_projection_orientation_threshold", 0.15
+            )
+            upgraded.setdefault("trajectory_validation_orientation_weight", 0.25)
+            upgraded.setdefault("trajectory_validation_posture_gain", 0.1)
+            upgraded.setdefault("trajectory_original_reference_fraction", 0.05)
+        return {
+            key: _upgrade_motion_config_defaults(item)
+            for key, item in upgraded.items()
+        }
+    if isinstance(value, list):
+        return [_upgrade_motion_config_defaults(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_upgrade_motion_config_defaults(item) for item in value)
+    return value
+
+
 def load_saved_experiment_config(checkpoint_cfg: CheckpointConfig) -> tuple[ExperimentConfig, str | None]:
     """Load checkpoint configuration from either W&B run or local checkpoint.
 
@@ -122,15 +150,20 @@ def load_saved_experiment_config(checkpoint_cfg: CheckpointConfig) -> tuple[Expe
     cached_config_path = get_cached_file_path(config_uri)
 
     with open(cached_config_path) as f:
-        return ExperimentConfig(**_remap_legacy_runtime_targets(yaml.safe_load(f))), wandb_run_path
+        config_data = _upgrade_motion_config_defaults(
+            _remap_legacy_runtime_targets(yaml.safe_load(f))
+        )
+        return ExperimentConfig(**config_data), wandb_run_path
 
 
 def _load_config_from_checkpoint(checkpoint_path: Path) -> tuple[ExperimentConfig, str | None]:
     """Attempt to load the serialized ExperimentConfig from a checkpoint file."""
 
     checkpoint_contents = torch.load(checkpoint_path, map_location="cpu")
-    config_data = checkpoint_contents["experiment_config"]
-    return ExperimentConfig(**_remap_legacy_runtime_targets(config_data)), checkpoint_contents.get("wandb_run_path")
+    config_data = _upgrade_motion_config_defaults(
+        _remap_legacy_runtime_targets(checkpoint_contents["experiment_config"])
+    )
+    return ExperimentConfig(**config_data), checkpoint_contents.get("wandb_run_path")
 
 
 class CheckpointMetadata(TypedDict):

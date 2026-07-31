@@ -31,6 +31,34 @@ _EXACT_STATE_FIELDS = (
     "motion_timestep",
 )
 
+_AUGMENTED_REFERENCE_FIELDS = (
+    "reference_body_pos_w",
+    "reference_body_quat_w",
+    "reference_root_pos_w",
+    "reference_root_quat_w",
+    "reference_object_pos_w",
+    "reference_object_quat_w",
+    "reference_joint_pos",
+    "reference_joint_vel",
+    "reference_command",
+    "contact",
+)
+
+_TRAJECTORY_TRANSFORM_FIELDS = (
+    "trajectory_global_rotation_quat",
+    "trajectory_global_translation",
+    "trajectory_global_rotation_center",
+    "trajectory_rotation_quat",
+    "trajectory_translation",
+    "trajectory_rotation_center",
+    "trajectory_root_rotation_quat",
+    "trajectory_root_translation",
+    "trajectory_root_rotation_center",
+    "trajectory_ankle_rotation_quat",
+    "trajectory_ankle_translation",
+    "trajectory_ankle_rotation_center",
+)
+
 
 def _parse_bool(value: str | bool) -> bool:
     if isinstance(value, bool):
@@ -41,6 +69,68 @@ def _parse_bool(value: str | bool) -> bool:
     if normalized in {"0", "false", "no", "n", "off"}:
         return False
     raise argparse.ArgumentTypeError(f"Expected a boolean value, got {value!r}")
+
+
+def _validate_trajectory_reference_contract(
+    raw: RawRolloutEpisode,
+) -> bool:
+    """Validate that conditions/actions came from one coherent reference."""
+    randomize_trajectory = bool(raw.metadata.get("randomize_trajectory", False))
+    if not randomize_trajectory:
+        return False
+
+    if not bool(raw.metadata.get("validate_trajectory", False)):
+        raise ValueError(
+            "randomize_trajectory=True distillation data must be collected with "
+            "validate_trajectory=True"
+        )
+    if not bool(raw.metadata.get("trajectory_validation_completed", False)):
+        raise ValueError(
+            "Raw metadata says trajectory validation did not complete; refusing to build "
+            "conditions from a potentially inconsistent augmented reference"
+        )
+
+    required = (*_AUGMENTED_REFERENCE_FIELDS, *_TRAJECTORY_TRANSFORM_FIELDS)
+    missing = [name for name in required if name not in raw.channels]
+    if missing:
+        raise KeyError(
+            "Augmented raw rollout is missing final-reference channels "
+            f"{missing}; recollect it with the current collector"
+        )
+    for name in required:
+        value = np.asarray(raw.channels[name])
+        if np.issubdtype(value.dtype, np.number) and not np.isfinite(value).all():
+            raise ValueError(f"Augmented reference channel {name!r} contains non-finite values")
+
+    reference_joint_pos = np.asarray(raw.channels["reference_joint_pos"], dtype=np.float32)
+    reference_joint_vel = np.asarray(raw.channels["reference_joint_vel"], dtype=np.float32)
+    reference_command = np.asarray(raw.channels["reference_command"], dtype=np.float32)
+    expected_command = np.concatenate((reference_joint_pos, reference_joint_vel), axis=-1)
+    if reference_command.shape != expected_command.shape or not np.allclose(
+        reference_command, expected_command, atol=1e-5, rtol=1e-5
+    ):
+        max_error = (
+            float(np.max(np.abs(reference_command - expected_command)))
+            if reference_command.shape == expected_command.shape
+            else float("inf")
+        )
+        raise ValueError(
+            "reference_command is not the validated reference_joint_pos/reference_joint_vel "
+            f"pair (shape={reference_command.shape}, expected={expected_command.shape}, "
+            f"max_error={max_error})"
+        )
+
+    # Each transform is sampled once per environment/rollout.  Any temporal
+    # drift here would introduce unintended high-frequency target jitter.
+    for name in _TRAJECTORY_TRANSFORM_FIELDS:
+        value = np.asarray(raw.channels[name], dtype=np.float32)
+        if len(value) > 1 and not np.allclose(value, value[:1], atol=1e-6, rtol=1e-6):
+            max_drift = float(np.max(np.abs(value - value[:1])))
+            raise ValueError(
+                f"Trajectory transform {name!r} changes within one rollout "
+                f"(max frame drift={max_drift})"
+            )
+    return True
 
 
 def _array_to_npy_bytes(array: np.ndarray) -> bytes:
@@ -513,6 +603,7 @@ def process_episode(
 ) -> tuple[dict[str, np.ndarray], dict[str, object]]:
     """Build one named-array distillation sample from a raw rollout."""
     _validate_base_pose_options(with_base, relative_pose_to_base)
+    randomize_trajectory = _validate_trajectory_reference_contract(raw)
     include_terrain = bool(
         raw.metadata.get("include_terrain", raw.metadata.get("use_terrain", False))
     )
@@ -570,11 +661,26 @@ def process_episode(
     apply_actual_object_condition = use_actual_object_condition and has_object
 
     channels = {name: value for name, value in raw.channels.items()}
+    next_reference_channels: dict[str, np.ndarray] = {}
     if apply_actual_object_condition:
         if next(iter(channels.values())).shape[0] < 2:
             raise ValueError("use_actual_object_condition requires at least two frames")
         condition_pos = actual_pos[1:]
         condition_quat = actual_quat[1:]
+        for name in (
+            "reference_joint_pos",
+            "reference_joint_vel",
+            "reference_command",
+            "reference_body_pos_w",
+            "reference_body_quat_w",
+            "reference_root_pos_w",
+            "reference_root_quat_w",
+            "reference_object_pos_w",
+            "reference_object_quat_w",
+            "contact",
+        ):
+            if name in raw.channels:
+                next_reference_channels[f"next_{name}"] = np.asarray(raw.channels[name][1:])
         channels = {name: value[:-1] for name, value in channels.items()}
     else:
         condition_pos = reference_pos
@@ -760,6 +866,7 @@ def process_episode(
         "condition_object_pointcloud": condition_object_pointcloud,
         "condition_terrain_pointcloud": condition_terrain_pointcloud,
         "synthetic_robot_pointcloud": synthetic_robot_pointcloud,
+        **next_reference_channels,
     }
     for name in (
         "env_origin",
@@ -774,6 +881,9 @@ def process_episode(
         "reference_body_quat_w",
         "reference_root_pos_w",
         "reference_root_quat_w",
+        "reference_joint_pos",
+        "reference_joint_vel",
+        "reference_command",
         "object_root_state",
         "reference_simulator_object_pos_w",
         "reference_simulator_object_quat_w",
@@ -787,6 +897,7 @@ def process_episode(
         "time_out",
         "motion_end",
         "contact",
+        *_TRAJECTORY_TRANSFORM_FIELDS,
     ):
         if name in channels:
             arrays[name] = np.asarray(channels[name])
@@ -796,7 +907,16 @@ def process_episode(
         "format": "ohm.distill_episode.v9",
         "source_length": source_length,
         "proprio_source": "actual_robot_base_endpoint_poses_and_joint_positions",
-        "motion_condition_source": "retargeted_reference_base_and_body_trajectory",
+        "motion_condition_source": (
+            "validated_augmented_reference_base_and_body_trajectory"
+            if randomize_trajectory
+            else "source_motion_reference_base_and_body_trajectory"
+        ),
+        "trajectory_condition_contract": (
+            "final_validated_reference_body_object_joint_command_contact"
+            if randomize_trajectory
+            else "source_motion_reference"
+        ),
         "coordinate_frame": "mixed" if with_base else "ego_camera",
         "camera_pose_quaternion_convention": "xyzw",
         "pointcloud_coordinate_frames": {
@@ -966,9 +1086,16 @@ def main() -> None:
     skipped_episode_count = 0
     skipped_raw_steps = 0
     skipped_processed_steps = 0
+    trajectory_randomization_modes: set[bool] = set()
+    trajectory_validation_modes: set[bool] = set()
     try:
         for index, raw in enumerate(iter_rollout_tar(input_tar_path)):
             source_episode_count += 1
+            randomize_trajectory = _validate_trajectory_reference_contract(raw)
+            trajectory_randomization_modes.add(randomize_trajectory)
+            trajectory_validation_modes.add(
+                bool(raw.metadata.get("validate_trajectory", False))
+            )
             raw_length = int(next(iter(raw.channels.values())).shape[0])
             reference_object_pos = raw.channels.get("reference_object_pos_w")
             has_object = reference_object_pos is not None and (
@@ -1055,6 +1182,18 @@ def main() -> None:
                 f"All {skipped_episode_count} rollout episodes were shorter than "
                 f"--min-epi-len={args.min_epi_len} after processing"
             )
+        if len(trajectory_randomization_modes) != 1:
+            raise ValueError(
+                "One processed tar must not mix randomized and non-randomized raw "
+                f"trajectories; observed modes={sorted(trajectory_randomization_modes)}"
+            )
+        dataset_randomize_trajectory = next(iter(trajectory_randomization_modes))
+        if len(trajectory_validation_modes) != 1:
+            raise ValueError(
+                "One processed tar must not mix trajectory-validation modes; "
+                f"observed modes={sorted(trajectory_validation_modes)}"
+            )
+        dataset_validate_trajectory = next(iter(trajectory_validation_modes))
         writer.close(
             {
                 "source": str(input_tar_path),
@@ -1092,6 +1231,18 @@ def main() -> None:
                 "use_synthetic_robot_pointcloud": args.use_synthetic_robot_pointcloud,
                 "robot_pointcloud_mode": args.robot_pointcloud_mode,
                 "require_exact_state": args.require_exact_state,
+                "randomize_trajectory": dataset_randomize_trajectory,
+                "validate_trajectory": dataset_validate_trajectory,
+                "trajectory_reference_source": (
+                    "validated_augmented_reference"
+                    if dataset_randomize_trajectory
+                    else "source_motion_reference"
+                ),
+                "trajectory_condition_contract": (
+                    "final_validated_reference_body_object_joint_command_contact"
+                    if dataset_randomize_trajectory
+                    else "source_motion_reference"
+                ),
             }
         )
     except BaseException:

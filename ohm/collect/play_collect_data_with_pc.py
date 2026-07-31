@@ -1,9 +1,9 @@
 """Play a trained ohm expert and collect rollout data with point clouds.
 
 This entry point intentionally keeps the collection loop explicit instead of using
-ohm eval callbacks. Each environment accumulates one rollout buffer until
-that environment terminates or times out; flushed rollout lengths are accumulated
-until ``--collect.config.total-steps`` is reached.
+ohm eval callbacks. Like Vid2Dex, it collects synchronized rounds: every environment
+contributes at most one rollout per round, then the whole environment batch is reset
+so trajectory augmentation and validation are rerun before the next round.
 """
 
 from __future__ import annotations
@@ -36,6 +36,22 @@ try:
     from pytorch3d.ops import sample_farthest_points
 except ImportError:
     sample_farthest_points = None
+
+
+_TRAJECTORY_TRANSFORM_FIELDS = (
+    "trajectory_global_rotation_quat",
+    "trajectory_global_translation",
+    "trajectory_global_rotation_center",
+    "trajectory_rotation_quat",
+    "trajectory_translation",
+    "trajectory_rotation_center",
+    "trajectory_root_rotation_quat",
+    "trajectory_root_translation",
+    "trajectory_root_rotation_center",
+    "trajectory_ankle_rotation_quat",
+    "trajectory_ankle_translation",
+    "trajectory_ankle_rotation_center",
+)
 
 
 @dataclass(frozen=True)
@@ -264,9 +280,21 @@ def _collect_step_channels(
             'object_pos_w', 'object_quat_w', 'object_lin_vel_w',
         ):
             _add_tensor(channels, f'reference_{name}', _safe_getattr(motion, name), num_envs)
+        # These channels are part of the distillation contract, not optional
+        # debug data.  With trajectory augmentation enabled they contain the
+        # IK-consistent joint command that corresponds to the final validated
+        # body/object reference.
+        for name in ('command', 'joint_pos', 'joint_vel'):
+            _add_tensor(channels, f'reference_{name}', _safe_getattr(motion, name), num_envs)
+        # Store the sampled transform for every row.  It is constant within an
+        # environment's rollout, but keeping it time-aligned lets episode
+        # splitting remain lossless and allows replay to reconstruct the exact
+        # augmented object reference instead of sampling a new transform.
+        for name in _TRAJECTORY_TRANSFORM_FIELDS:
+            _add_tensor(channels, name, _safe_getattr(motion, name), num_envs)
         if collect_debug_channels:
             for name in (
-                'command', 'joint_pos', 'joint_vel', 'body_pos_relative_w',
+                'body_pos_relative_w',
                 'body_quat_relative_w', 'body_lin_vel_w', 'body_ang_vel_w',
                 'root_lin_vel_w', 'root_ang_vel_w', 'robot_joint_pos', 'robot_joint_vel',
             ):
@@ -550,8 +578,11 @@ def _append_step_to_buffers(
     terminated: np.ndarray,
     time_outs: np.ndarray,
     motion_ended: np.ndarray,
+    active_envs: np.ndarray,
 ) -> None:
     for env_id, buffer in enumerate(buffers):
+        if not active_envs[env_id]:
+            continue
         for name, value in pending.items():
             buffer[name].append(value[env_id])
         buffer['reward'].append(np.asarray(rewards[env_id], dtype=np.float32))
@@ -831,6 +862,86 @@ def main() -> None:
             metadata['start_at_timestep_zero_prob'] = float(
                 motion.motion_cfg.start_at_timestep_zero_prob
             )
+            randomize_trajectory = bool(motion.motion_cfg.randomize_trajectory)
+            validate_trajectory = bool(motion.motion_cfg.validate_trajectory)
+            metadata.update(
+                {
+                    'randomize_trajectory': randomize_trajectory,
+                    'validate_trajectory': validate_trajectory,
+                    'trajectory_reference_source': (
+                        'validated_augmented_reference'
+                        if randomize_trajectory and validate_trajectory
+                        else 'augmented_reference_without_validation'
+                        if randomize_trajectory
+                        else 'source_motion_reference'
+                    ),
+                    'trajectory_validation_completed': bool(
+                        getattr(motion, '_trajectory_validation_completed', False)
+                    ),
+                    'trajectory_validation_stats': dict(
+                        getattr(motion, 'trajectory_validation_stats', {})
+                    ),
+                    'trajectory_transform_fields': list(_TRAJECTORY_TRANSFORM_FIELDS),
+                    'trajectory_augmentation': {
+                        'global_rotation_range_rad': float(
+                            motion.motion_cfg.trajectory_global_rotation_range
+                        ),
+                        'global_translation_range_m': list(
+                            motion.motion_cfg.trajectory_global_translation_range
+                        ),
+                        'interaction_rotation_range_rad': float(
+                            motion.motion_cfg.trajectory_rotation_range
+                        ),
+                        'interaction_translation_range_m': list(
+                            motion.motion_cfg.trajectory_translation_range
+                        ),
+                        'root_rotation_range_rad': float(
+                            motion.motion_cfg.trajectory_root_rotation_range
+                        ),
+                        'root_translation_range_m': list(
+                            motion.motion_cfg.trajectory_root_translation_range
+                        ),
+                        'ankle_rotation_range_rad': float(
+                            motion.motion_cfg.trajectory_ankle_rotation_range
+                        ),
+                        'ankle_translation_range_m': list(
+                            motion.motion_cfg.trajectory_ankle_translation_range
+                        ),
+                    },
+                    'trajectory_validation': {
+                        'position_threshold_m': float(
+                            motion.motion_cfg.trajectory_validation_threshold
+                        ),
+                        'projection_threshold_m': float(
+                            motion.motion_cfg.trajectory_validation_projection_threshold
+                        ),
+                        'orientation_threshold_rad': float(
+                            motion.motion_cfg.trajectory_validation_orientation_threshold
+                        ),
+                        'projection_orientation_threshold_rad': float(
+                            motion.motion_cfg.trajectory_validation_projection_orientation_threshold
+                        ),
+                        'original_reference_fraction': float(
+                            motion.motion_cfg.trajectory_original_reference_fraction
+                        ),
+                        'max_attempts': int(
+                            motion.motion_cfg.trajectory_max_validation_attempts
+                        ),
+                        'ik_iterations': int(
+                            motion.motion_cfg.trajectory_validation_ik_iterations
+                        ),
+                        'ik_damping': float(
+                            motion.motion_cfg.trajectory_validation_ik_damping
+                        ),
+                        'orientation_weight': float(
+                            motion.motion_cfg.trajectory_validation_orientation_weight
+                        ),
+                        'posture_gain': float(
+                            motion.motion_cfg.trajectory_validation_posture_gain
+                        ),
+                    },
+                }
+            )
 
         logger.info('Collecting expert rollouts with point clouds into {}', output_dir)
         actor_state = algo._create_actor_state()
@@ -873,6 +984,14 @@ def main() -> None:
         discarded_episode_count = 0
         discarded_steps = 0
         sim_steps = 0
+        collection_round = 0
+        completed_rounds = 0
+        round_summaries: list[dict[str, object]] = []
+        exited_no_candidates = False
+        round_finished = np.zeros(env.num_envs, dtype=bool)
+        round_end_reasons = [''] * env.num_envs
+        round_reference_lengths = np.full(env.num_envs, -1, dtype=np.int64)
+        round_reference_ends = np.full(env.num_envs, -1, dtype=np.int64)
 
         def motion_snapshot():
             motion_command = _motion_command(env)
@@ -893,6 +1012,7 @@ def main() -> None:
             env_sequence_lengths = initial_motion[2]
             max_sequence_length = int(env_sequence_lengths.max().item())
 
+        num_rounds: int | None = None
         if collect_cfg.max_sim_steps is not None:
             max_steps_limit = collect_cfg.max_sim_steps
         elif collect_cfg.total_steps is not None:
@@ -905,9 +1025,11 @@ def main() -> None:
             max_steps_limit = max(1, num_rounds * max_sequence_length)
 
         logger.info(
-            'Collection limits: target_steps={}, max_episodes={}, max_sim_steps={}, motion_lengths={}',
+            'Collection limits: target_steps={}, max_episodes={}, estimated_rounds={}, '
+            'max_sim_steps={}, motion_lengths={}',
             collect_cfg.total_steps,
             collect_cfg.max_episodes,
+            num_rounds,
             max_steps_limit,
             env_sequence_lengths.tolist(),
         )
@@ -919,6 +1041,7 @@ def main() -> None:
             if _should_stop_collection(collect_cfg, episode_count, total_steps_collected):
                 break
 
+            active_envs = ~round_finished
             try:
                 if (
                     pc_cfg.record_video
@@ -978,11 +1101,13 @@ def main() -> None:
                 terminated_np,
                 timeout_np,
                 motion_end_np,
+                active_envs,
             )
 
-            done_envs = np.nonzero(rollout_done_np)[0]
-            for env_id in done_envs.tolist():
-                reason = (
+            newly_finished_envs = np.nonzero(rollout_done_np & active_envs)[0]
+            for env_id in newly_finished_envs.tolist():
+                round_finished[env_id] = True
+                round_end_reasons[env_id] = (
                     'terminated'
                     if terminated_np[env_id]
                     else 'time_out'
@@ -991,21 +1116,53 @@ def main() -> None:
                     if motion_end_np[env_id]
                     else 'done'
                 )
+                round_reference_lengths[env_id] = reference_lengths_np[env_id]
+                round_reference_ends[env_id] = reference_ends_np[env_id]
+
+            sim_steps += 1
+            pbar_step.update(1)
+
+            if not bool(round_finished.all()):
+                continue
+
+            round_metadata = {
+                **metadata,
+                'collection_round': collection_round,
+                'trajectory_validation_stats': (
+                    dict(getattr(motion, 'trajectory_validation_stats', {}))
+                    if motion is not None
+                    else {}
+                ),
+            }
+            candidate_order = sorted(
+                range(env.num_envs),
+                key=lambda env_id: -len(buffers[env_id].get('action', [])),
+            )
+            round_episode_count_before = episode_count
+            round_steps_before = total_steps_collected
+            round_discarded_before = discarded_episode_count
+            for env_id in candidate_order:
+                if _should_stop_collection(collect_cfg, episode_count, total_steps_collected):
+                    break
                 episode_count, added_steps, rejected_steps = _flush_episode(
                     writer,
                     buffers,
                     env_id,
-                    metadata,
+                    round_metadata,
                     episode_count,
                     pc_cfg.min_len_ratio,
-                    reason=reason,
+                    reason=round_end_reasons[env_id] or 'done',
                     output_dir=output_dir,
                     pc_cfg=pc_cfg,
                     max_depth=ego_depth_max_distance,
-                    reference_motion_length=int(reference_lengths_np[env_id]),
+                    reference_motion_length=(
+                        int(round_reference_lengths[env_id])
+                        if round_reference_lengths[env_id] >= 0
+                        else None
+                    ),
                     reference_motion_end=(
-                        int(reference_ends_np[env_id])
-                        if reference_ends_np[env_id] >= 0
+                        int(round_reference_ends[env_id])
+                        if round_reference_ends[env_id] >= 0
                         else None
                     ),
                 )
@@ -1015,11 +1172,91 @@ def main() -> None:
                     discarded_steps += rejected_steps
                 if added_steps:
                     pbar_collect.update(added_steps)
-                if _should_stop_collection(collect_cfg, episode_count, total_steps_collected):
-                    break
 
-            sim_steps += 1
-            pbar_step.update(1)
+            round_saved_episodes = episode_count - round_episode_count_before
+            round_saved_steps = total_steps_collected - round_steps_before
+            completed_rounds += 1
+            round_summaries.append(
+                {
+                    'round': collection_round,
+                    'saved_trajectories': round_saved_episodes,
+                    'saved_steps': round_saved_steps,
+                    'discarded_trajectories': (
+                        discarded_episode_count - round_discarded_before
+                    ),
+                    'sim_step_end': sim_steps,
+                    'trajectory_validation_stats': round_metadata[
+                        'trajectory_validation_stats'
+                    ],
+                }
+            )
+            logger.info(
+                'Collection round {} complete: saved {} trajectories / {} steps; '
+                'total={}/{}',
+                collection_round,
+                round_saved_episodes,
+                round_saved_steps,
+                total_steps_collected,
+                collect_cfg.total_steps,
+            )
+            if round_saved_episodes == 0:
+                exited_no_candidates = True
+                logger.warning(
+                    'Collection round {} produced no rollout meeting min_len_ratio={}; '
+                    'stopping instead of looping forever.',
+                    collection_round,
+                    pc_cfg.min_len_ratio,
+                )
+                break
+            if _should_stop_collection(collect_cfg, episode_count, total_steps_collected):
+                break
+            if (
+                collect_cfg.max_sim_steps is not None
+                and sim_steps >= max_steps_limit
+            ):
+                break
+
+            collection_round += 1
+            round_finished.fill(False)
+            round_end_reasons = [''] * env.num_envs
+            round_reference_lengths.fill(-1)
+            round_reference_ends.fill(-1)
+
+            if collect_cfg.max_sim_steps is None:
+                next_round_limit = sim_steps + max_sequence_length
+                if next_round_limit > max_steps_limit:
+                    max_steps_limit = next_round_limit
+                    pbar_step.total = max_steps_limit
+                    pbar_step.refresh()
+                    logger.info(
+                        'Extending implicit sim-step limit to {} for collection round {}',
+                        max_steps_limit,
+                        collection_round,
+                    )
+
+            if motion is not None and hasattr(motion, 'prepare_new_trajectory_batch'):
+                motion.prepare_new_trajectory_batch()
+            env.reset_all()
+            obs = _reset_collection_envs_without_advancing_motion(env)
+            actor_state = algo._create_actor_state()
+            actor_state.update(
+                {
+                    'obs': obs,
+                    'actions': torch.zeros(
+                        env.num_envs, algo.num_act, device=device
+                    ),
+                }
+            )
+            logger.info(
+                'Started collection round {} with a newly sampled trajectory batch; '
+                'validation_stats={}',
+                collection_round,
+                (
+                    dict(getattr(motion, 'trajectory_validation_stats', {}))
+                    if motion is not None
+                    else {}
+                ),
+            )
 
         pbar_step.close()
         pbar_collect.close()
@@ -1040,20 +1277,32 @@ def main() -> None:
                     writer,
                     buffers,
                     env_id,
-                    metadata,
+                    {
+                        **metadata,
+                        'collection_round': collection_round,
+                        'trajectory_validation_stats': (
+                            dict(getattr(motion, 'trajectory_validation_stats', {}))
+                            if motion is not None
+                            else {}
+                        ),
+                    },
                     episode_count,
                     pc_cfg.min_len_ratio,
-                    reason='partial',
+                    reason=round_end_reasons[env_id] or 'partial',
                     output_dir=output_dir,
                     pc_cfg=pc_cfg,
                     max_depth=ego_depth_max_distance,
                     reference_motion_length=(
-                        int(final_motion_lengths_np[env_id])
+                        int(round_reference_lengths[env_id])
+                        if round_reference_lengths[env_id] >= 0
+                        else int(final_motion_lengths_np[env_id])
                         if final_motion_lengths_np[env_id] >= 0
                         else None
                     ),
                     reference_motion_end=(
-                        int(final_motion_ends_np[env_id])
+                        int(round_reference_ends[env_id])
+                        if round_reference_ends[env_id] >= 0
+                        else int(final_motion_ends_np[env_id])
                         if final_motion_ends_np[env_id] >= 0
                         else None
                     ),
@@ -1068,7 +1317,13 @@ def main() -> None:
         success = (
             collect_cfg.total_steps is None or total_steps_collected >= collect_cfg.total_steps
         ) and (collect_cfg.max_episodes is None or episode_count >= collect_cfg.max_episodes)
-        failure_reason = None if success else 'max_steps_exceeded'
+        failure_reason = (
+            None
+            if success
+            else 'no_candidates'
+            if exited_no_candidates
+            else 'max_steps_exceeded'
+        )
 
         writer.close({
             **metadata,
@@ -1079,6 +1334,8 @@ def main() -> None:
             'discarded_steps': discarded_steps,
             'sim_steps': sim_steps,
             'max_steps_limit': max_steps_limit,
+            'collection_rounds_completed': completed_rounds,
+            'collection_round_summaries': round_summaries,
             'success': success,
             'failure_reason': failure_reason,
             'video_length': pc_cfg.video_length,

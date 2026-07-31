@@ -25,11 +25,11 @@ RELATIVE_POSE_TO_BASE="${RELATIVE_POSE_TO_BASE:-True}"
 case "${USE_DELTA_ACTION,,}" in
   true|1|yes|y)
     USE_DELTA_ACTION_HYDRA=true
-    DEFAULT_DATASET_NAME=V5_sub3_largebox_003_w_hands_contact_dr_delta
+    DEFAULT_DATASET_NAME=sub3_largebox_003_w_hands_contact_traj_dr_delta
     ;;
   false|0|no|n)
     USE_DELTA_ACTION_HYDRA=false
-    DEFAULT_DATASET_NAME=V5_sub3_largebox_003_w_hands_contact_dr
+    DEFAULT_DATASET_NAME=sub3_largebox_003_w_hands_contact_traj_dr
     ;;
   *) echo "USE_DELTA_ACTION must be true/false or 1/0" >&2; exit 2 ;;
 esac

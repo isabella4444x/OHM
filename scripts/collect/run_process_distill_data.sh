@@ -14,7 +14,7 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
 
-DATASET_NAME="${DATASET_NAME:-V3_sub3_largebox_003_w_hands_contact_dr}"
+DATASET_NAME="${DATASET_NAME:-sub3_largebox_003_w_hands_contact_traj_dr}"
 INPUT_DIR="${INPUT_DIR:-data/collect/raw/$DATASET_NAME}"
 OUTPUT_DATASET_NAME="${OUTPUT_DATASET_NAME:-${DATASET_NAME/V3_/V5_}}"
 USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
@@ -120,12 +120,13 @@ echo "Processing distillation data..."
 echo "Dataset name: $DATASET_NAME"
 echo "Input: $INPUT_DIR"
 echo "Output tar: $OUTPUT"
+echo "Trajectory randomization: inferred from raw metadata and recorded reference channels"
 if [[ "$WITH_BASE_ENABLED" == true ]]; then
   echo "Proprio: actual pelvis env-local pose + wrist/ankle poses + robot joint positions (64D)"
-  echo "Motion condition: reference pelvis pose + wrists/ankles pose + remaining tracked-body positions (62D)"
+  echo "Motion condition: recorded final reference pelvis + wrists/ankles + remaining tracked bodies (62D)"
 else
   echo "Proprio: actual wrist/ankle camera-frame poses + robot joint positions (57D)"
-  echo "Motion condition: retargeted reference wrists/ankles pose + remaining tracked-body positions (58D)"
+  echo "Motion condition: recorded final reference wrists/ankles + remaining tracked bodies (58D)"
 fi
 echo "With base / relative endpoint poses: $WITH_BASE_ENABLED / $RELATIVE_POSE_TO_BASE_ENABLED"
 echo "Condition object point-cloud frame: $CONDITION_POINTCLOUD_FRAME"

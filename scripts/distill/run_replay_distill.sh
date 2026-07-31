@@ -26,25 +26,25 @@ ACTION_PRESET_ARGS=()
 case "${USE_DELTA_ACTION,,}" in
   true|1|yes|y)
     USE_DELTA_ACTION=True
-    DEFAULT_DATASET_NAME=V5_sub3_largebox_003_w_hands_contact_dr_delta
+    DEFAULT_DATASET_NAME=sub3_largebox_003_w_hands_contact_traj_dr_delta
     DELTA_ACTION_CLI=--use-delta-action
     ACTION_PRESET_ARGS+=(action:g1-29dof-joint-pos-delta)
     ;;
   false|0|no|n)
     USE_DELTA_ACTION=False
-    DEFAULT_DATASET_NAME=V5_sub3_largebox_003_w_hands_contact_dr
+    DEFAULT_DATASET_NAME=sub3_largebox_003_w_hands_contact_traj_dr
     DELTA_ACTION_CLI=--no-use-delta-action
     ;;
   *) echo "USE_DELTA_ACTION must be true/false or 1/0" >&2; exit 2 ;;
 esac
 DATASET_NAME="${DATASET_NAME:-$DEFAULT_DATASET_NAME}"
 DATA="${DATA:-data/collect/processed/$DATASET_NAME/data.tar}"
-TRAJ_IDX="${TRAJ_IDX:-1}"
+TRAJ_IDX="${TRAJ_IDX:-10}"
 NUM_STEPS="${NUM_STEPS:-}"
 DEVICE="${DEVICE:-}"
 METRICS_JSON="${METRICS_JSON:-}"
 USE_PC="${USE_PC:-True}"
-REPLAY_MODE="${REPLAY_MODE:-action}"
+REPLAY_MODE="${REPLAY_MODE:-state}"
 STATE_REANCHOR_INTERVAL="${STATE_REANCHOR_INTERVAL:-1}"
 DELTA_REPLAY_MODE="${DELTA_REPLAY_MODE:-recorded-target}"
 DISABLE_TERMINATION="${DISABLE_TERMINATION:-True}"
@@ -266,6 +266,7 @@ echo "Motion file: $MOTION_FILE"
 echo "Object URDF: $OBJECT_URDF_FILE"
 echo "Contact enabled: $CONTACT_ENABLED${CONTACT_FILE:+; contact file: $CONTACT_FILE}"
 echo "Randomization mode: $RANDOMIZATION_MODE"
+echo "Processed trajectory randomization: inferred from processed dataset metadata"
 echo "Use PC env: $USE_PC; replay mode: $REPLAY_MODE"
 if [[ "$REPLAY_MODE" == "action" && "$STATE_REANCHOR_INTERVAL" -gt 0 ]]; then
   echo "Action replay: recorded-state re-anchor every $STATE_REANCHOR_INTERVAL frame(s)"

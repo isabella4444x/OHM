@@ -155,10 +155,13 @@ class MotionConfig:
     validate_trajectory: bool = False
     """Validate augmented endpoint targets with batched kinematic IK before training."""
 
-    trajectory_validation_threshold: float = 0.05
+    trajectory_validation_threshold: float = 0.08
     """Maximum allowed wrist/ankle IK position error during trajectory validation, in meters."""
 
-    trajectory_max_validation_attempts: int = 1
+    trajectory_validation_projection_threshold: float = 0.05
+    """Endpoint position error above which a frame is repaired with IK, in meters."""
+
+    trajectory_max_validation_attempts: int = 3
     """Maximum number of sampled augmentation candidates validated before valid-copy fallback."""
 
     trajectory_validation_ik_iterations: int = 8
@@ -167,14 +170,20 @@ class MotionConfig:
     trajectory_validation_ik_damping: float = 0.05
     """Damping coefficient used by trajectory-validation IK."""
 
-    trajectory_validation_orientation_threshold: float = 0.15
+    trajectory_validation_orientation_threshold: float = 0.2
     """Maximum allowed wrist/ankle orientation error after IK, in radians."""
+
+    trajectory_validation_projection_orientation_threshold: float = 0.15
+    """Endpoint orientation error above which a frame is repaired with IK, in radians."""
 
     trajectory_validation_orientation_weight: float = 0.25
     """Relative orientation-task weight in trajectory-validation IK."""
 
     trajectory_validation_posture_gain: float = 0.1
     """Null-space bias toward the original retargeted joint posture."""
+
+    trajectory_original_reference_fraction: float = 0.05
+    """Fraction of environments reserved as exact, unaugmented source references."""
 
     # motion sampling related
     use_adaptive_timesteps_sampler: bool = False

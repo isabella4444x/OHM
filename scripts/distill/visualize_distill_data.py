@@ -122,6 +122,184 @@ def _validate_action_contract(
     return actual_delta, action_type
 
 
+def _validate_augmented_condition_contract(
+    sample: Sample,
+    expected_randomize_trajectory: bool | None,
+) -> dict[str, Any]:
+    arrays, metadata = sample.arrays, sample.metadata
+    randomize_trajectory = bool(metadata.get("randomize_trajectory", False))
+    if (
+        expected_randomize_trajectory is not None
+        and randomize_trajectory != expected_randomize_trajectory
+    ):
+        raise ValueError(
+            f"{sample.key}: randomize_trajectory={randomize_trajectory}, expected "
+            f"{expected_randomize_trajectory}"
+        )
+    required = {
+        "proprio",
+        "motion_condition",
+        "object_condition",
+        "actions",
+        "reference_body_pos_w",
+        "reference_body_quat_w",
+    }
+    if randomize_trajectory:
+        required.update(
+            {
+                "reference_joint_pos",
+                "reference_joint_vel",
+                "reference_command",
+                "contact",
+                "trajectory_global_rotation_quat",
+                "trajectory_global_translation",
+                "trajectory_rotation_quat",
+                "trajectory_translation",
+                "trajectory_root_rotation_quat",
+                "trajectory_root_translation",
+                "trajectory_ankle_rotation_quat",
+                "trajectory_ankle_translation",
+            }
+        )
+    missing = sorted(required - set(arrays))
+    if missing:
+        raise KeyError(f"{sample.key}: missing processed contract arrays {missing}")
+
+    length = len(arrays["actions"])
+    bad_lengths = {
+        name: len(value)
+        for name, value in arrays.items()
+        if isinstance(value, np.ndarray) and len(value) != length
+    }
+    if bad_lengths:
+        raise ValueError(f"{sample.key}: time-axis mismatches {bad_lengths}, expected {length}")
+    nonfinite = [
+        name
+        for name, value in arrays.items()
+        if np.issubdtype(value.dtype, np.number) and not np.isfinite(value).all()
+    ]
+    if nonfinite:
+        raise ValueError(f"{sample.key}: non-finite arrays {nonfinite}")
+
+    command_max_error = None
+    transform_max_drift = None
+    if randomize_trajectory:
+        expected_command = np.concatenate(
+            (arrays["reference_joint_pos"], arrays["reference_joint_vel"]), axis=-1
+        )
+        command_max_error = float(
+            np.max(np.abs(arrays["reference_command"] - expected_command))
+        )
+        if command_max_error > 1e-5:
+            raise ValueError(
+                f"{sample.key}: reference command/joint mismatch {command_max_error}"
+            )
+        transform_fields = [
+            name for name in arrays
+            if name.startswith("trajectory_")
+            and (
+                name.endswith("_quat")
+                or name.endswith("_translation")
+                or name.endswith("_center")
+            )
+        ]
+        transform_max_drift = max(
+            (
+                float(np.max(np.abs(arrays[name] - arrays[name][:1])))
+                for name in transform_fields
+            ),
+            default=0.0,
+        )
+        if transform_max_drift > 1e-6:
+            raise ValueError(
+                f"{sample.key}: per-rollout transform drift {transform_max_drift}"
+            )
+
+    # Reconstruct the target pose blocks from motion_condition and compare
+    # them in env-local coordinates against the exact final reference bodies.
+    layout = metadata.get("motion_condition_layout", {})
+    target_raw = _pose_blocks(arrays["motion_condition"], layout)
+    target_env = _pose_blocks_for_display(
+        target_raw,
+        layout,
+        arrays.get("camera_pose"),
+        world=True,
+    )
+    tracked_names = [str(name) for name in metadata.get("tracked_body_names", [])]
+    reference_pos = np.asarray(arrays["reference_body_pos_w"], dtype=np.float32)
+    reference_quat = np.asarray(arrays["reference_body_quat_w"], dtype=np.float32)
+    endpoint_names = dict(layout.get("endpoint_body_names", {}))
+    if layout.get("base_body_name") is not None:
+        endpoint_names["base"] = str(layout["base_body_name"])
+    pose_position_max_error = 0.0
+    pose_rotation_matrix_max_error = 0.0
+    for label, body_name in endpoint_names.items():
+        if label not in target_env:
+            raise KeyError(f"{sample.key}: motion_condition has no {label!r} pose block")
+        try:
+            body_index = tracked_names.index(body_name)
+        except ValueError as exc:
+            raise KeyError(
+                f"{sample.key}: target body {body_name!r} not in tracked_body_names"
+            ) from exc
+        pose_position_max_error = max(
+            pose_position_max_error,
+            float(np.max(np.abs(target_env[label][:, :3] - reference_pos[:, body_index]))),
+        )
+        pose_rotation_matrix_max_error = max(
+            pose_rotation_matrix_max_error,
+            float(
+                np.max(
+                    np.abs(
+                        _quat_xyzw_to_matrix(target_env[label][:, 3:7])
+                        - _quat_xyzw_to_matrix(reference_quat[:, body_index])
+                    )
+                )
+            ),
+        )
+    if pose_position_max_error > 2e-5 or pose_rotation_matrix_max_error > 2e-5:
+        raise ValueError(
+            f"{sample.key}: motion_condition/reference mismatch "
+            f"(position={pose_position_max_error}, rotation={pose_rotation_matrix_max_error})"
+        )
+
+    reference_object_pos = arrays.get("reference_object_pos_w")
+    reference_object_quat = arrays.get("reference_object_quat_w")
+    object_condition_max_error = None
+    if reference_object_pos is not None and reference_object_quat is not None:
+        reference_object = np.concatenate(
+            (
+                reference_object_pos[:, None, :]
+                if reference_object_pos.ndim == 2 else reference_object_pos,
+                reference_object_quat[:, None, :]
+                if reference_object_quat.ndim == 2 else reference_object_quat,
+            ),
+            axis=-1,
+        )
+        object_condition_max_error = float(
+            np.max(np.abs(arrays["object_condition"] - reference_object))
+        )
+        if object_condition_max_error > 1e-6:
+            raise ValueError(
+                f"{sample.key}: object_condition/reference mismatch "
+                f"{object_condition_max_error}"
+            )
+
+    return {
+        "key": sample.key,
+        "frames": length,
+        "randomize_trajectory": randomize_trajectory,
+        "validate_trajectory": bool(metadata.get("validate_trajectory", False)),
+        "trajectory_validation_stats": metadata.get("trajectory_validation_stats", {}),
+        "motion_condition_source": metadata.get("motion_condition_source"),
+        "reference_command_max_error": command_max_error,
+        "trajectory_transform_max_frame_drift": transform_max_drift,
+        "motion_condition_position_max_error_m": pose_position_max_error,
+        "motion_condition_rotation_matrix_max_error": pose_rotation_matrix_max_error,
+        "object_condition_max_error": object_condition_max_error,
+    }
+
+
 def _quat_xyzw_to_matrix(quat: np.ndarray) -> np.ndarray:
     quat = quat / np.maximum(np.linalg.norm(quat, axis=-1, keepdims=True), 1e-8)
     x, y, z, w = np.moveaxis(quat, -1, 0)
@@ -570,6 +748,18 @@ def main() -> None:
         default=None,
         help="Validate that the processed dataset uses delta or absolute actions.",
     )
+    parser.add_argument(
+        "--expected-randomize-trajectory",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Validate that processed samples use (or do not use) trajectory augmentation.",
+    )
+    parser.add_argument(
+        "--validate-only",
+        action="store_true",
+        help="Run array/frame/reference consistency checks and exit without starting Viser.",
+    )
+    parser.add_argument("--report-json", default=None)
     args = parser.parse_args()
     path = Path(args.input).expanduser()
     tar_path = path / "data.tar" if path.is_dir() else path
@@ -579,6 +769,27 @@ def main() -> None:
         f"Loaded {len(samples)} trajectories from {tar_path}; "
         f"action_type={action_type}."
     )
+    reports = [
+        _validate_augmented_condition_contract(sample, args.expected_randomize_trajectory)
+        for sample in samples
+    ]
+    report = {
+        "data": str(tar_path),
+        "num_trajectories": len(samples),
+        "action_type": action_type,
+        "randomize_trajectory_modes": sorted(
+            {item["randomize_trajectory"] for item in reports}
+        ),
+        "trajectories": reports,
+    }
+    if args.report_json:
+        report_path = Path(args.report_json).expanduser()
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(report, indent=2))
+        print(f"Wrote validation report to {report_path}")
+    if args.validate_only:
+        print(json.dumps(report, indent=2))
+        return
     DistillVisualizer(samples, args.sample_idx, args.fps, args.world, action_type).run()
 
 

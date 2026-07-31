@@ -17,7 +17,7 @@ fi
 CHECKPOINT="${CHECKPOINT:-logs/dp3/2026.07.27/20.39.49_train_ohm_dp3_obs4_ohm_processed/checkpoints/latest.ckpt}"
 NUM_ENVS="${NUM_ENVS:-4}"
 NUM_EVAL_STEPS="${NUM_EVAL_STEPS:-500}"
-EXECUTION_ACTION_STEPS="${EXECUTION_ACTION_STEPS:-4}"
+EXECUTION_ACTION_STEPS="${EXECUTION_ACTION_STEPS:-}"
 DEVICE="${DEVICE:-}"
 HEADLESS="${HEADLESS:-True}"
 SEED="${SEED:-42}"
@@ -26,6 +26,30 @@ EXP_PRESET="${EXP_PRESET:-exp:g1-29dof-wbt-w-object}"
 LOGGER_PRESET="${LOGGER_PRESET:-logger:disabled}"
 VIEWER_CAMERA_PRESET="${VIEWER_CAMERA_PRESET:-simulator.config.viewer.camera:fixed-camera-config}"
 RANDOMIZATION_MODE="${RANDOMIZATION_MODE:-none}"
+RANDOMIZE_TRAJECTORY="${RANDOMIZE_TRAJECTORY:-False}"
+if [[ -z "${VALIDATE_TRAJECTORY+x}" ]]; then
+  VALIDATE_TRAJECTORY="$RANDOMIZE_TRAJECTORY"
+fi
+USE_VIS_TRAJ="${USE_VIS_TRAJ:-False}"
+
+TRAJECTORY_GLOBAL_ROTATION_RANGE="${TRAJECTORY_GLOBAL_ROTATION_RANGE:-0.05}"
+TRAJECTORY_GLOBAL_TRANSLATION_RANGE="${TRAJECTORY_GLOBAL_TRANSLATION_RANGE:-[0.02,0.02,0.0]}"
+TRAJECTORY_ROTATION_RANGE="${TRAJECTORY_ROTATION_RANGE:-0.1}"
+TRAJECTORY_TRANSLATION_RANGE="${TRAJECTORY_TRANSLATION_RANGE:-[0.04,0.04,0.0]}"
+TRAJECTORY_ROOT_ROTATION_RANGE="${TRAJECTORY_ROOT_ROTATION_RANGE:-0.015}"
+TRAJECTORY_ROOT_TRANSLATION_RANGE="${TRAJECTORY_ROOT_TRANSLATION_RANGE:-[0.005,0.005,0.0]}"
+TRAJECTORY_ANKLE_ROTATION_RANGE="${TRAJECTORY_ANKLE_ROTATION_RANGE:-0.015}"
+TRAJECTORY_ANKLE_TRANSLATION_RANGE="${TRAJECTORY_ANKLE_TRANSLATION_RANGE:-[0.005,0.005,0.0]}"
+TRAJECTORY_VALIDATION_THRESHOLD="${TRAJECTORY_VALIDATION_THRESHOLD:-0.08}"
+TRAJECTORY_VALIDATION_PROJECTION_THRESHOLD="${TRAJECTORY_VALIDATION_PROJECTION_THRESHOLD:-0.05}"
+TRAJECTORY_MAX_VALIDATION_ATTEMPTS="${TRAJECTORY_MAX_VALIDATION_ATTEMPTS:-3}"
+TRAJECTORY_VALIDATION_IK_ITERATIONS="${TRAJECTORY_VALIDATION_IK_ITERATIONS:-8}"
+TRAJECTORY_VALIDATION_IK_DAMPING="${TRAJECTORY_VALIDATION_IK_DAMPING:-0.05}"
+TRAJECTORY_VALIDATION_ORIENTATION_THRESHOLD="${TRAJECTORY_VALIDATION_ORIENTATION_THRESHOLD:-0.2}"
+TRAJECTORY_VALIDATION_PROJECTION_ORIENTATION_THRESHOLD="${TRAJECTORY_VALIDATION_PROJECTION_ORIENTATION_THRESHOLD:-0.15}"
+TRAJECTORY_VALIDATION_ORIENTATION_WEIGHT="${TRAJECTORY_VALIDATION_ORIENTATION_WEIGHT:-0.25}"
+TRAJECTORY_VALIDATION_POSTURE_GAIN="${TRAJECTORY_VALIDATION_POSTURE_GAIN:-0.1}"
+TRAJECTORY_ORIGINAL_REFERENCE_FRACTION="${TRAJECTORY_ORIGINAL_REFERENCE_FRACTION:-0.05}"
 # MOTION_FILE="${MOTION_FILE:-data/retargeting/converted_res/object_interaction/sub3_woodchair_002_mj_w_obj.npz}"
 # OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/objects/woodchair/woodchair.urdf}"
 MOTION_FILE="${MOTION_FILE:-data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz}"
@@ -58,8 +82,8 @@ ROBOT_POINTCLOUD_PATH="${ROBOT_POINTCLOUD_PATH:-assets/robots/g1/pointclouds/mai
 ROBOT_POINTCLOUD_MODE="${ROBOT_POINTCLOUD_MODE:-}"
 USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
 case "${USE_DELTA_ACTION,,}" in
-  true|1|yes|y) DEFAULT_DATASET_NAME=V5_sub3_largebox_003_w_hands_contact_dr_delta ;;
-  false|0|no|n) DEFAULT_DATASET_NAME=V5_sub3_largebox_003_w_hands_contact_dr ;;
+  true|1|yes|y) DEFAULT_DATASET_NAME=sub3_largebox_003_w_hands_contact_traj_dr_delta ;;
+  false|0|no|n) DEFAULT_DATASET_NAME=sub3_largebox_003_w_hands_contact_traj_dr ;;
   *) echo "USE_DELTA_ACTION must be true/false or 1/0" >&2; exit 2 ;;
 esac
 DATASET_NAME="${DATASET_NAME:-$DEFAULT_DATASET_NAME}"
@@ -81,6 +105,38 @@ ROBOT_POSITION_NOISE="${ROBOT_POSITION_NOISE:-[0.01,0.01,0.01]}"
 ROBOT_POSITION_NOISE_LIMIT="${ROBOT_POSITION_NOISE_LIMIT:-[0.03,0.03,0.03]}"
 ROBOT_ROTATION_NOISE="${ROBOT_ROTATION_NOISE:-0.03}"
 ROBOT_ROTATION_NOISE_LIMIT="${ROBOT_ROTATION_NOISE_LIMIT:-0.1}"
+
+normalize_bool_tyro() {
+  case "${1,,}" in
+    true|1|yes|y|on) echo True ;;
+    false|0|no|n|off) echo False ;;
+    *) echo "Expected a boolean value, got '$1'" >&2; return 2 ;;
+  esac
+}
+
+RANDOMIZE_TRAJECTORY_TYRO="$(normalize_bool_tyro "$RANDOMIZE_TRAJECTORY")"
+VALIDATE_TRAJECTORY_TYRO="$(normalize_bool_tyro "$VALIDATE_TRAJECTORY")"
+USE_VIS_TRAJ_TYRO="$(normalize_bool_tyro "$USE_VIS_TRAJ")"
+if [[ "$RANDOMIZE_TRAJECTORY_TYRO" == True && "$VALIDATE_TRAJECTORY_TYRO" != True ]]; then
+  echo "RANDOMIZE_TRAJECTORY=True eval requires VALIDATE_TRAJECTORY=True." >&2
+  exit 2
+fi
+if [[ "$RANDOMIZE_TRAJECTORY_TYRO" == True ]]; then
+  TRAJECTORY_MODE=traj_on
+  RANDOMIZE_TRAJECTORY_CLI=--randomize-trajectory
+else
+  TRAJECTORY_MODE=traj_off
+  RANDOMIZE_TRAJECTORY_CLI=--no-randomize-trajectory
+fi
+if [[ "$VALIDATE_TRAJECTORY_TYRO" == True ]]; then
+  VALIDATE_TRAJECTORY_CLI=--validate-trajectory
+else
+  VALIDATE_TRAJECTORY_CLI=--no-validate-trajectory
+fi
+if [[ -z "$OUTPUT_DIR" ]]; then
+  CHECKPOINT_NAME="$(basename "${CHECKPOINT%.ckpt}")"
+  OUTPUT_DIR="$(dirname "$(dirname "$CHECKPOINT")")/eval_rollout_${CHECKPOINT_NAME}_${TRAJECTORY_MODE}"
+fi
 
 if [[ -z "$CHECKPOINT" ]]; then
   echo "Set CHECKPOINT to an explicit DP3 .ckpt file." >&2
@@ -165,6 +221,8 @@ esac
 ARGS=(
   --checkpoint "$CHECKPOINT"
   --randomization-mode "$RANDOMIZATION_MODE"
+  "$RANDOMIZE_TRAJECTORY_CLI"
+  "$VALIDATE_TRAJECTORY_CLI"
   --num-envs "$NUM_ENVS"
   --num-eval-steps "$NUM_EVAL_STEPS"
   --no_terminate
@@ -249,6 +307,25 @@ ENV_ARGS=(
   --simulator.config.scene.ego-pointcloud.include-hands "$INCLUDE_HANDS"
   --simulator.config.scene.ego-pointcloud.include-foots "$INCLUDE_FOOTS"
   --command.setup-terms.motion-command.params.motion-config.start-at-timestep-zero-prob "$START_AT_TIMESTEP_ZERO_PROB"
+  --command.setup-terms.motion-command.params.motion-config.use-vis-traj "$USE_VIS_TRAJ_TYRO"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-global-rotation-range "$TRAJECTORY_GLOBAL_ROTATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-global-translation-range "$TRAJECTORY_GLOBAL_TRANSLATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-rotation-range "$TRAJECTORY_ROTATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-translation-range "$TRAJECTORY_TRANSLATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-root-rotation-range "$TRAJECTORY_ROOT_ROTATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-root-translation-range "$TRAJECTORY_ROOT_TRANSLATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-ankle-rotation-range "$TRAJECTORY_ANKLE_ROTATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-ankle-translation-range "$TRAJECTORY_ANKLE_TRANSLATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-threshold "$TRAJECTORY_VALIDATION_THRESHOLD"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-projection-threshold "$TRAJECTORY_VALIDATION_PROJECTION_THRESHOLD"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-max-validation-attempts "$TRAJECTORY_MAX_VALIDATION_ATTEMPTS"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-ik-iterations "$TRAJECTORY_VALIDATION_IK_ITERATIONS"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-ik-damping "$TRAJECTORY_VALIDATION_IK_DAMPING"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-orientation-threshold "$TRAJECTORY_VALIDATION_ORIENTATION_THRESHOLD"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-projection-orientation-threshold "$TRAJECTORY_VALIDATION_PROJECTION_ORIENTATION_THRESHOLD"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-orientation-weight "$TRAJECTORY_VALIDATION_ORIENTATION_WEIGHT"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-posture-gain "$TRAJECTORY_VALIDATION_POSTURE_GAIN"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-original-reference-fraction "$TRAJECTORY_ORIGINAL_REFERENCE_FRACTION"
   "${CONTACT_ARGS[@]}"
   "${RANDOMIZATION_ARGS[@]}"
 )
@@ -265,7 +342,11 @@ echo "Object URDF: $OBJECT_URDF_FILE"
 echo "Object point cloud: $OBJECT_POINTCLOUD_PATH"
 echo "Robot link point clouds: $ROBOT_POINTCLOUD_PATH"
 echo "Contact: $CONTACT_ENABLED${CONTACT_FILE:+ ($CONTACT_FILE)}"
-echo "Randomization mode: $RANDOMIZATION_MODE"
+echo "Basic randomization mode: $RANDOMIZATION_MODE"
+echo "Trajectory randomization / validation: $RANDOMIZE_TRAJECTORY_TYRO / $VALIDATE_TRAJECTORY_TYRO"
+echo "Condition reference: $([[ "$RANDOMIZE_TRAJECTORY_TYRO" == True ]] && echo per-env_validated_augmented_reference || echo original_reference_motion)"
+echo "Trajectory ranges: global(rot=$TRAJECTORY_GLOBAL_ROTATION_RANGE, trans=$TRAJECTORY_GLOBAL_TRANSLATION_RANGE), interaction(rot=$TRAJECTORY_ROTATION_RANGE, trans=$TRAJECTORY_TRANSLATION_RANGE)"
+echo "Trajectory residual ranges: root(rot=$TRAJECTORY_ROOT_ROTATION_RANGE, trans=$TRAJECTORY_ROOT_TRANSLATION_RANGE), ankles(rot=$TRAJECTORY_ANKLE_ROTATION_RANGE, trans=$TRAJECTORY_ANKLE_TRANSLATION_RANGE)"
 echo "Termination: disabled (--no_terminate)"
 if [[ "$RANDOMIZATION_MODE" == object || "$RANDOMIZATION_MODE" == both ]]; then
   echo "Object scale range (independent XYZ factors): $OBJECT_SCALE_RANGE"
@@ -279,6 +360,7 @@ fi
 echo "Eval steps/envs: $NUM_EVAL_STEPS/$NUM_ENVS"
 echo "Execution action steps: ${EXECUTION_ACTION_STEPS:-from checkpoint}"
 echo "Video: $VIDEO_ENABLED"
+echo "Output directory: $OUTPUT_DIR"
 echo "Distribution dump: ${DISTRIBUTION_DUMP_NPZ:-disabled}"
 echo "Temporal trace: ${TEMPORAL_TRACE_JSON:-disabled}"
 

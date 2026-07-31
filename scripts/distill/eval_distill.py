@@ -403,7 +403,12 @@ def _is_randomization_name(name: str) -> bool:
 
 
 def _disable_randomization(value: Any, prefix: str = "config", seen: set[int] | None = None) -> list[str]:
-    """Force eval-time randomization switches off while preserving non-random config."""
+    """Disable basic domain randomization without touching trajectory augmentation.
+
+    ``--randomization-mode`` controls simulator/object/initial-state DR. Reference
+    trajectory augmentation is an independent eval axis controlled by
+    ``--randomize-trajectory`` and is applied after this traversal.
+    """
     if seen is None:
         seen = set()
     obj_id = id(value)
@@ -420,7 +425,11 @@ def _disable_randomization(value: Any, prefix: str = "config", seen: set[int] | 
             except Exception:
                 continue
             path = f"{prefix}.{name}"
-            if isinstance(child, bool) and _is_randomization_name(name):
+            if (
+                isinstance(child, bool)
+                and _is_randomization_name(name)
+                and name != "randomize_trajectory"
+            ):
                 if child:
                     changed.append(path)
                 object.__setattr__(value, name, False)
@@ -431,7 +440,11 @@ def _disable_randomization(value: Any, prefix: str = "config", seen: set[int] | 
     if isinstance(value, dict):
         for key, child in list(value.items()):
             path = f"{prefix}.{key}"
-            if isinstance(child, bool) and _is_randomization_name(str(key)):
+            if (
+                isinstance(child, bool)
+                and _is_randomization_name(str(key))
+                and str(key) != "randomize_trajectory"
+            ):
                 if child:
                     changed.append(path)
                 value[key] = False
@@ -441,6 +454,32 @@ def _disable_randomization(value: Any, prefix: str = "config", seen: set[int] | 
         for index, child in enumerate(value):
             changed.extend(_disable_randomization(child, f"{prefix}[{index}]", seen))
     return changed
+
+
+def _configure_trajectory_randomization(
+    config: Any,
+    *,
+    randomize_trajectory: bool,
+    validate_trajectory: bool,
+) -> Any:
+    """Set the independent trajectory eval mode on the WBT motion config."""
+    command = getattr(config, "command", None)
+    setup_terms = getattr(command, "setup_terms", None)
+    motion_term = (
+        setup_terms.get("motion_command")
+        if isinstance(setup_terms, dict)
+        else None
+    )
+    params = getattr(motion_term, "params", None)
+    motion_cfg = params.get("motion_config") if isinstance(params, dict) else None
+    if motion_cfg is None:
+        raise RuntimeError(
+            "Experiment config does not expose "
+            "command.setup_terms['motion_command'].params['motion_config']."
+        )
+    object.__setattr__(motion_cfg, "randomize_trajectory", randomize_trajectory)
+    object.__setattr__(motion_cfg, "validate_trajectory", validate_trajectory)
+    return motion_cfg
 
 
 def _build_policy_state(
@@ -904,6 +943,25 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
         default="none",
     )
     parser.add_argument(
+        "--randomize-trajectory",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Use a separately sampled, validated augmented reference for each eval "
+            "environment. When disabled (default), build conditions from the original "
+            "reference motion."
+        ),
+    )
+    parser.add_argument(
+        "--validate-trajectory",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Validate augmented references before rollout. Defaults to the value of "
+            "--randomize-trajectory; randomized eval requires validation."
+        ),
+    )
+    parser.add_argument(
         "--no_terminate",
         "--no-terminate",
         action="store_true",
@@ -1250,6 +1308,21 @@ def main() -> None:
     if args.randomization_mode == "none":
         object.__setattr__(config, "randomization", RandomizationManagerCfg())
         disabled_randomization_fields = _disable_randomization(config)
+    validate_trajectory = (
+        args.randomize_trajectory
+        if args.validate_trajectory is None
+        else args.validate_trajectory
+    )
+    if args.randomize_trajectory and not validate_trajectory:
+        raise ValueError(
+            "--randomize-trajectory requires --validate-trajectory so policy "
+            "conditions are built from a legal, IK-consistent reference."
+        )
+    _configure_trajectory_randomization(
+        config,
+        randomize_trajectory=args.randomize_trajectory,
+        validate_trajectory=validate_trajectory,
+    )
     if args.no_terminate:
         object.__setattr__(config, "termination", TerminationManagerCfg())
     active_termination_terms = list(config.termination.terms)
@@ -1257,7 +1330,8 @@ def main() -> None:
         "[INFO] Env config source: explicit experiment preset/CLI args; overrides are "
         f"logger/video, use_pc=True, num_envs={args.num_envs}, headless={args.headless}, "
         f"seed={config.training.seed}, export_onnx=False, randomization_mode={args.randomization_mode}, "
-        f"no_terminate={args.no_terminate}",
+        f"randomize_trajectory={args.randomize_trajectory}, "
+        f"validate_trajectory={validate_trajectory}, no_terminate={args.no_terminate}",
         "cyan",
     )
     if disabled_randomization_fields:
@@ -1284,6 +1358,55 @@ def main() -> None:
         eval_motion = _motion_command(env)
         if eval_motion is None:
             raise RuntimeError("DP3 rollout requires the WBT motion_command state.")
+        if bool(eval_motion.motion_cfg.randomize_trajectory) != bool(
+            args.randomize_trajectory
+        ):
+            raise RuntimeError(
+                "Runtime trajectory-randomization mode differs from the requested "
+                f"eval mode: requested={args.randomize_trajectory}, "
+                f"runtime={eval_motion.motion_cfg.randomize_trajectory}."
+            )
+        trajectory_transform_fields = (
+            "trajectory_global_rotation_quat",
+            "trajectory_global_translation",
+            "trajectory_rotation_quat",
+            "trajectory_translation",
+            "trajectory_root_rotation_quat",
+            "trajectory_root_translation",
+            "trajectory_ankle_rotation_quat",
+            "trajectory_ankle_translation",
+        )
+        transform_rows = torch.cat(
+            [
+                getattr(eval_motion, field).reshape(env.num_envs, -1)
+                for field in trajectory_transform_fields
+            ],
+            dim=-1,
+        )
+        unique_trajectory_transforms = int(
+            torch.unique(torch.round(transform_rows * 1.0e6), dim=0).shape[0]
+        )
+        if (
+            args.randomize_trajectory
+            and env.num_envs > 1
+            and unique_trajectory_transforms <= 1
+        ):
+            raise RuntimeError(
+                "Trajectory-randomized eval produced one shared transform across all "
+                "environments; per-env augmented conditions would not be diverse."
+            )
+        condition_reference_source = (
+            "validated_augmented_reference"
+            if args.randomize_trajectory
+            else "original_reference_motion"
+        )
+        cprint(
+            "[INFO] Eval condition reference: "
+            f"source={condition_reference_source}, "
+            f"unique_trajectory_transforms={unique_trajectory_transforms}/{env.num_envs}, "
+            f"validation_stats={getattr(eval_motion, 'trajectory_validation_stats', {})}",
+            "cyan",
+        )
         episode_start_steps = eval_motion.time_steps.clone()
         cprint(
             "[INFO] Initial state source: motion/reference; "
@@ -1762,6 +1885,13 @@ def main() -> None:
             },
             "robot_pointcloud_mode": robot_pointcloud_mode,
             "randomization_mode": args.randomization_mode,
+            "randomize_trajectory": bool(args.randomize_trajectory),
+            "validate_trajectory": bool(validate_trajectory),
+            "condition_reference_source": condition_reference_source,
+            "unique_trajectory_transforms": unique_trajectory_transforms,
+            "trajectory_validation_stats": dict(
+                getattr(eval_motion, "trajectory_validation_stats", {})
+            ),
             "termination_disabled": bool(args.no_terminate),
             "termination_terms": active_termination_terms,
         }
@@ -1832,7 +1962,10 @@ def main() -> None:
                     str(student_data_tar) if student_data_tar is not None else None
                 ),
                 "action_type": expected_action_type,
-                "condition_source": "motion_reference",
+                "condition_source": condition_reference_source,
+                "randomize_trajectory": bool(args.randomize_trajectory),
+                "validate_trajectory": bool(validate_trajectory),
+                "unique_trajectory_transforms": unique_trajectory_transforms,
                 "object_condition_timestep_offset": object_condition_timestep_offset,
                 "future_cond_offsets": [
                     int(value) for value in (getattr(cfg.policy, "future_cond_offsets", []) or [])
