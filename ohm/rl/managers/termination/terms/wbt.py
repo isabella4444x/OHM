@@ -22,7 +22,10 @@ from ohm.rl.utils.safe_torch_import import torch
 def motion_ends(env, **_) -> torch.Tensor:
     """Terminate if the motion ends."""
     motion_command = env.command_manager.get_state("motion_command")
-    return motion_command.time_steps >= motion_command.motion.time_step_total - 2
+    # ``trajectory_end_steps`` is per environment.  It equals the single
+    # sequence length in the legacy environment and the assigned source
+    # sequence end in the multi-sequence environment.
+    return motion_command.time_steps >= motion_command.trajectory_end_steps - 2
 
 
 class BadTracking(TerminationTermBase):

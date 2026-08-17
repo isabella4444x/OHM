@@ -63,6 +63,7 @@ class PointCloudCollectionConfig:
     collect_ego_camera_timeseries: bool = False
     collect_observation_pointcloud: bool = True
     collect_debug_channels: bool = False
+    anonymize_source_routing: bool = False
     use_noised_depth_for_observation_pointcloud: bool = False
     include_terrain: bool = False
     num_observation_points: int = 2048
@@ -224,6 +225,7 @@ def _collect_step_channels(
     collect_camera: bool,
     collect_observation_pointcloud: bool,
     collect_debug_channels: bool,
+    anonymize_source_routing: bool,
     use_noised_depth_for_observation_pointcloud: bool,
     use_delta_action: bool,
     num_observation_points: int,
@@ -254,8 +256,10 @@ def _collect_step_channels(
 
     _add_tensor(channels, 'action', actions, num_envs)
     action_manager = getattr(env, 'action_manager', None)
-    if collect_debug_channels:
-        _add_tensor(channels, 'previous_action', getattr(action_manager, 'action', None), num_envs)
+    # Previous action is part of the model input contract, not a debug-only
+    # channel.  Keep it for every rollout so dynamic proprio can be rebuilt
+    # offline and online with exactly the same t-alignment.
+    _add_tensor(channels, 'previous_action', getattr(action_manager, 'action', None), num_envs)
     if use_delta_action:
         _add_tensor(channels, 'target_delta_action', _action_space_target_delta(env, actions), num_envs)
     try:
@@ -299,8 +303,13 @@ def _collect_step_channels(
                 'root_lin_vel_w', 'root_ang_vel_w', 'robot_joint_pos', 'robot_joint_vel',
             ):
                 _add_tensor(channels, f'reference_{name}', _safe_getattr(motion, name), num_envs)
-        _add_tensor(channels, 'motion_id', getattr(motion, 'motion_ids', None), num_envs)
-        _add_tensor(channels, 'motion_timestep', getattr(motion, 'time_steps', None), num_envs)
+        if anonymize_source_routing:
+            # Used only while splitting/completeness-checking the in-memory rollout;
+            # _flush_episode removes this private channel before serialization.
+            _add_tensor(channels, '_source_timestep', getattr(motion, 'time_steps', None), num_envs)
+        else:
+            _add_tensor(channels, 'motion_id', getattr(motion, 'motion_ids', None), num_envs)
+            _add_tensor(channels, 'motion_timestep', getattr(motion, 'time_steps', None), num_envs)
         _add_tensor(channels, 'contact', _safe_getattr(motion, 'contact'), num_envs)
         if collect_debug_channels:
             for metric_name, value in getattr(motion, 'metrics', {}).items():
@@ -611,10 +620,11 @@ def _flush_episode(
     max_depth: float,
     reference_motion_length: int | None = None,
     reference_motion_end: int | None = None,
+    anonymize_source_routing: bool = False,
 ) -> tuple[int, int, int]:
     buffer = buffers[env_id]
     length = len(buffer.get('action', []))
-    motion_steps = buffer.get('motion_timestep', [])
+    motion_steps = buffer.get('motion_timestep', buffer.get('_source_timestep', []))
     episode_motion_start = (
         int(np.asarray(motion_steps[0]).reshape(-1)[0]) if motion_steps else None
     )
@@ -632,7 +642,11 @@ def _flush_episode(
     qualifies = length > 0 and required_length is not None and length >= required_length
 
     if qualifies:
-        channels = {name: np.stack(values[:length]) for name, values in buffer.items() if values}
+        channels = {
+            name: np.stack(values[:length])
+            for name, values in buffer.items()
+            if values and not name.startswith('_source_')
+        }
         if (
             pc_cfg.save_ego_camera_sampled_frames
             and episode_index == pc_cfg.ego_camera_sample_trajectory_index
@@ -647,19 +661,28 @@ def _flush_episode(
             )
         episode_metadata = {
             **metadata,
-            'source_env_id': env_id,
-            'episode_index': episode_index,
             'termination_reason': reason,
-            'episode_motion_start_timestep': episode_motion_start,
             'min_len_ratio': min_len_ratio,
             'required_min_length': required_length,
-            'remaining_motion_length': remaining_motion_length,
             'completion_ratio': length / remaining_motion_length,
         }
-        if reference_motion_length is not None:
-            episode_metadata['reference_motion_length'] = reference_motion_length
-        if reference_motion_end is not None:
-            episode_metadata['reference_motion_end_timestep'] = reference_motion_end - 1
+        if anonymize_source_routing:
+            episode_metadata.pop('collection_round', None)
+            episode_metadata['traj_id'] = episode_index
+            episode_metadata['trajectory_identity'] = 'traj_id'
+        else:
+            episode_metadata.update(
+                {
+                    'source_env_id': env_id,
+                    'episode_index': episode_index,
+                    'episode_motion_start_timestep': episode_motion_start,
+                    'remaining_motion_length': remaining_motion_length,
+                }
+            )
+            if reference_motion_length is not None:
+                episode_metadata['reference_motion_length'] = reference_motion_length
+            if reference_motion_end is not None:
+                episode_metadata['reference_motion_end_timestep'] = reference_motion_end - 1
         writer.write(RawRolloutEpisode(channels, episode_metadata))
         buffers[env_id] = defaultdict(list)
         return episode_index + 1, length, 0
@@ -777,12 +800,19 @@ def main() -> None:
 
         output_dir = Path(collect_cfg.output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
-        writer = RolloutTarWriter(output_dir)
+        writer = RolloutTarWriter(
+            output_dir,
+            traj_id_only=pc_cfg.anonymize_source_routing,
+        )
         buffers = _new_buffers(env.num_envs)
         sim = env.simulator
         motion = _motion_command(env)
         metadata: dict[str, object] = {
-            'format': 'ohm.raw_rollout.v2',
+            'format': (
+                'ohm.raw_rollout.v3'
+                if pc_cfg.anonymize_source_routing
+                else 'ohm.raw_rollout.v2'
+            ),
             'dt': float(env.dt),
             'num_envs': int(env.num_envs),
             'position_frame': 'env_local',
@@ -813,7 +843,11 @@ def main() -> None:
             ),
             'channel_groups': {
                 'expert': ['action', *(['target_delta_action'] if pc_cfg.use_delta_action else [])],
-                'rollout': ['reward', 'done', 'motion_id', 'motion_timestep'],
+                'rollout': (
+                    ['reward', 'done']
+                    if pc_cfg.anonymize_source_routing
+                    else ['reward', 'done', 'motion_id', 'motion_timestep']
+                ),
                 'observation': ['observation_pointcloud'],
                 'robot': ['robot_*'],
                 'reference': ['reference_*'],
@@ -1062,6 +1096,7 @@ def main() -> None:
                     collect_camera=pc_cfg.collect_ego_camera_timeseries,
                     collect_observation_pointcloud=pc_cfg.collect_observation_pointcloud,
                     collect_debug_channels=pc_cfg.collect_debug_channels,
+                    anonymize_source_routing=pc_cfg.anonymize_source_routing,
                     use_noised_depth_for_observation_pointcloud=pc_cfg.use_noised_depth_for_observation_pointcloud,
                     use_delta_action=pc_cfg.use_delta_action,
                     num_observation_points=num_observation_points,
@@ -1165,6 +1200,7 @@ def main() -> None:
                         if round_reference_ends[env_id] >= 0
                         else None
                     ),
+                    anonymize_source_routing=pc_cfg.anonymize_source_routing,
                 )
                 total_steps_collected += added_steps
                 if rejected_steps:
@@ -1306,6 +1342,7 @@ def main() -> None:
                         if final_motion_ends_np[env_id] >= 0
                         else None
                     ),
+                    anonymize_source_routing=pc_cfg.anonymize_source_routing,
                 )
                 total_steps_collected += added_steps
                 if rejected_steps:
@@ -1327,6 +1364,9 @@ def main() -> None:
 
         writer.close({
             **metadata,
+            'trajectory_identity': (
+                'traj_id' if pc_cfg.anonymize_source_routing else 'trajectory_id'
+            ),
             'min_len_ratio': pc_cfg.min_len_ratio,
             'num_trajectories': episode_count,
             'total_steps_collected': total_steps_collected,

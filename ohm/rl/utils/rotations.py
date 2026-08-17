@@ -638,6 +638,29 @@ def quat_error_magnitude(q1: torch.Tensor, q2: torch.Tensor, w_last: bool = True
     return quat_to_angle_axis(quat_diff)[0]
 
 
+# OHM stores all simulator/motion quaternions in xyzw order. Keep these
+# explicit wrappers next to the low-level rotation primitives so WBT single
+# and multi-sequence paths cannot silently use different conventions.
+def quat_apply_xyzw(quat: torch.Tensor, vectors: torch.Tensor) -> torch.Tensor:
+    return quat_apply(quat, vectors, w_last=True)
+
+
+def quat_compose_xyzw(lhs: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+    return quat_mul(lhs, rhs, w_last=True)
+
+
+def quat_inverse_xyzw(quat: torch.Tensor) -> torch.Tensor:
+    return quat_inverse(quat, w_last=True)
+
+
+def quat_axis_angle_xyzw(quat: torch.Tensor) -> torch.Tensor:
+    return quat_to_angle_axis(quat)[1]
+
+
+def quat_error_magnitude_xyzw(lhs: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+    return quat_error_magnitude(lhs, rhs, w_last=True)
+
+
 @torch_jit_script
 def subtract_frame_transforms(
     t01: torch.Tensor,

@@ -1,0 +1,118 @@
+# @package _global_
+#
+# Complete OHM multi-sequence DAgGER experiment specification.
+#
+# IMPORTANT: this file documents the exact launcher surface and is not loaded
+# automatically by scripts/dagger/run_dagger_multi.sh yet. The effective
+# precedence today is:
+#   1) shell environment variables
+#   2) run_dagger_multi.sh defaults
+#   3) explicit CLI arguments appended via "$@"
+# The values below mirror the current 31217 launcher defaults.
+
+dagger:
+  # Checkpoints
+  expert_checkpoint: "logs/rl/WholeBodyTracking/20260731_142914-g1_29dof_wbt_largebox_multi_3seq_traj_dr-locomotion/model_29999.pt"
+  student_checkpoint: null  # null/empty = initialize a new student
+  student_config_name: "train_ohm_dp3"
+  student_overrides: []
+
+  # Multi-sequence input. The manager assigns env_id % num_sequences.
+  motion_files:
+    - "data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz"
+    - "data/retargeting/converted_res/object_interaction/sub3_largebox_004_mj_w_obj.npz"
+    - "data/retargeting/converted_res/object_interaction/sub3_largebox_005_mj_w_obj.npz"
+  contact_files: []  # Empty means infer converted_res -> contact_res for each motion.
+  dataset_name: "sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr"
+  dp3_data: "data/collect/processed/sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr/data.tar"
+  dp3_cache: "data/collect/processed/.ohm_dp3_cache_sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr"
+
+  # Simulator / vectorized environment
+  num_envs: 32  # Per collection worker; 2 workers create 64 envs total.
+  num_workers: 2
+  worker_devices: ["cuda:0", "cuda:1"]
+  device: "cuda:0"  # Main student/optimizer only; no simulator in this process.
+  headless: true
+  seed: 42
+  recreate_simulator_each_collection: true
+  collection_trajectory_validation: false
+  isaac_env_spacing: 2.5
+  viewer_enable_tracking: true
+
+  # Epoch and transition budgets
+  num_epochs: 50
+  # With 32 envs/worker and 2 workers, 20k nearly fills one complete expert
+  # trajectory wave instead of paying the same simulation time for half of it.
+  steps_per_epoch: 20000  # fresh online transitions in every epoch
+  # One-time online bootstrap before epoch 0, independent of BC prefill.
+  collect_steps_before_training: null
+  max_sim_steps_per_epoch: null
+  # Sanity filter only; never scale this with the reference-motion length.
+  min_episode_len_to_save: 10
+
+  # Rollout policy and expert mixing
+  # half_half: fixed first half expert, remaining half student; both partitions
+  # are replayed and supervised with expert labels, matching GR00T.
+  rollout_mode: "half_half"  # pure_student, teacher_mix, or half_half
+  # half_half ignores the Bernoulli schedule and fixes a 50/50 env partition.
+  expert_prob_start: 0.5
+  expert_prob_end: 0.5
+  expert_prob_decay: 1.0
+  use_takeover: false
+  takeover_max_prefix_steps: null
+
+  # Replay and student optimization
+  bc_prefill_steps: 0
+  # half_half keeps only bootstrap/current-epoch data, never prior epochs.
+  buffer_capacity: 30000
+  min_buffer_size_before_training: 1000
+  batch_size: 32
+  train_passes_per_collection: 1  # shuffled, no-replacement fresh-data pass
+  # Compatibility-only for cumulative replay modes; ignored by half_half.
+  update_batches_ratio: 1.0
+  student_lr: 8.0e-5
+  # Workers read this single formal latest.ckpt directly; no snapshot copies.
+  checkpoint_every_epochs: 5  # latest.ckpt is still updated every epoch
+
+  # Logging
+  logging_backend: "tensorboard"  # none, tensorboard, wandb, both
+  wandb_project: "ohm-dagger"
+  wandb_name: ""
+  wandb_entity: ""
+  wandb_group: ""
+  wandb_mode: "online"  # online, offline, disabled
+
+  # Collection rollout videos (worker 0 records when epoch hits interval)
+  video_interval_epochs: 5
+  video_steps: 500
+  video_width: 1280
+  video_height: 720
+  video_camera_mode: "fixed"  # fixed or cartesian
+
+  # Independent student evaluation; set interval to 0 to disable
+  eval_interval_epochs: 0
+  eval_num_episodes: 32
+  eval_video_interval_epochs: 0
+
+  # Policy point-cloud and condition contract
+  object_urdf_file: "assets/objects/largebox/largebox.urdf"
+  object_pointcloud_path: "assets/objects/largebox/largebox_pc.npz"
+  robot_pointcloud_path: "assets/robots/g1/pointclouds/main_mesh_collision_halfspherehand_links_pc.npz"
+  robot_pointcloud_mode: "hands"
+  object_condition_timestep_offset: 1
+  # Saved DAgGER transitions use actual object(t+1) @ actual pelvis(t+1).
+  # Student rollout/eval inputs always remain reference conditions.
+  use_actual_object_condition: true
+
+  # Optional dry-run / compatibility controls
+  dry_run: false
+  eval_only: false
+
+  # The following saved-expert environment overrides are always supplied by the
+  # multi launcher. They are listed explicitly so the YAML is self-contained.
+  env_class: "ohm.rl.envs.wbt.wbt_manager_multi.WholeBodyTrackingManagerMulti"
+  use_contact_match: true
+  include_terrain: false
+  include_hands: true
+  include_foots: false
+  start_at_timestep_zero_prob: 1.0

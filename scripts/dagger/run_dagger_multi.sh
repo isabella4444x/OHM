@@ -1,0 +1,311 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Multi-sequence OHM DAgGER.
+# The Multi manager owns env_id % num_sequences routing. This wrapper only
+# supplies motion/contact lists and does not serialize motion_id labels.
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
+PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/../.." >/dev/null && pwd)"
+cd "$PROJECT_ROOT"
+
+if [[ -f "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh" ]]; then
+  source "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh"
+  conda activate hssim
+elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
+  source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
+fi
+
+# RL teacher/expert checkpoint. Student and expert are intentionally separate.
+EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260731_142914-g1_29dof_wbt_largebox_multi_3seq_traj_dr-locomotion/model_29999.pt}"
+# Empty means initialize a new student. A non-empty path loads that student.
+STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-}"
+[[ "${STUDENT_CHECKPOINT,,}" == "null" ]] && STUDENT_CHECKPOINT=""
+# Hydra student architecture/config.  The default is the legacy 64-D
+# proprio model; set STUDENT_CONFIG_NAME=train_ohm_dp3_with_dynamics for the
+# finalized 128-D (vel/gravity/previous-action) input contract.
+STUDENT_CONFIG_NAME="${STUDENT_CONFIG_NAME:-train_ohm_dp3}"
+DEFAULT_MOTION_FILES="data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_004_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_005_mj_w_obj.npz"
+MOTION_FILES="${MOTION_FILES:-$DEFAULT_MOTION_FILES}"
+CONTACT_FILES="${CONTACT_FILES:-}"
+
+DATASET_NAME="${DATASET_NAME:-sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr}"
+export OHM_DP3_DATA="${OHM_DP3_DATA:-$PROJECT_ROOT/data/collect/processed/$DATASET_NAME/data.tar}"
+export OHM_DP3_CACHE="${OHM_DP3_CACHE:-$PROJECT_ROOT/data/collect/processed/.ohm_dp3_cache_$DATASET_NAME}"
+
+NUM_ENVS="${NUM_ENVS:-32}"
+NUM_WORKERS="${NUM_WORKERS:-1}"
+if [[ -z "${WORKER_DEVICES+x}" ]]; then
+  if (( NUM_WORKERS == 1 )); then
+    WORKER_DEVICES="cuda:0"
+  else
+    WORKER_DEVICES="cuda:0,cuda:1"
+  fi
+fi
+NUM_EPOCHS="${NUM_EPOCHS:-50}"
+STEPS_PER_EPOCH="${STEPS_PER_EPOCH:-20000}"
+MAX_SIM_STEPS_PER_EPOCH="${MAX_SIM_STEPS_PER_EPOCH:-}"
+# Optional one-time online bootstrap before epoch 0. Empty disables it; in
+# half_half, every regular epoch already collects a fresh expert/student wave.
+COLLECT_STEPS_BEFORE_TRAINING="${COLLECT_STEPS_BEFORE_TRAINING:-}"
+BATCH_SIZE="${BATCH_SIZE:-32}"
+STUDENT_LR="${STUDENT_LR:-8.0e-5}"
+CHECKPOINT_EVERY_EPOCHS="${CHECKPOINT_EVERY_EPOCHS:-5}"
+SEED="${SEED:-42}"
+# half_half retains only the current fresh batch; capacity only needs to fit
+# the larger bootstrap collection, with modest episode/window headroom.
+BUFFER_CAPACITY="${BUFFER_CAPACITY:-30000}"
+# Optional offline replay prefill; half_half fresh-only mode requires 0.
+BC_PREFILL_STEPS="${BC_PREFILL_STEPS:-0}"
+MIN_BUFFER_SIZE_BEFORE_TRAINING="${MIN_BUFFER_SIZE_BEFORE_TRAINING:-1000}"
+MIN_EPISODE_LEN_TO_SAVE="${MIN_EPISODE_LEN_TO_SAVE:-10}"
+UPDATE_BATCHES_RATIO="${UPDATE_BATCHES_RATIO:-1.0}"
+TRAIN_PASSES_PER_COLLECTION="${TRAIN_PASSES_PER_COLLECTION:-1}"
+
+LOGGING_BACKEND="${LOGGING_BACKEND:-tensorboard}"
+WANDB_PROJECT="${WANDB_PROJECT:-ohm-dagger}"
+WANDB_NAME="${WANDB_NAME:-}"
+WANDB_ENTITY="${WANDB_ENTITY:-}"
+WANDB_GROUP="${WANDB_GROUP:-}"
+WANDB_MODE="${WANDB_MODE:-online}"
+VIDEO_INTERVAL_EPOCHS="${VIDEO_INTERVAL_EPOCHS:-5}"
+VIDEO_STEPS="${VIDEO_STEPS:-500}"
+VIDEO_WIDTH="${VIDEO_WIDTH:-1280}"
+VIDEO_HEIGHT="${VIDEO_HEIGHT:-720}"
+VIDEO_CAMERA_MODE="${VIDEO_CAMERA_MODE:-fixed}"
+EVAL_INTERVAL_EPOCHS="${EVAL_INTERVAL_EPOCHS:-0}"
+EVAL_NUM_EPISODES="${EVAL_NUM_EPISODES:-32}"
+EVAL_VIDEO_INTERVAL_EPOCHS="${EVAL_VIDEO_INTERVAL_EPOCHS:-0}"
+
+# Explicit rollout policy. half_half fixes each environment to one controller
+# for complete episodes and stores both partitions with expert-action labels.
+ROLLOUT_MODE="${ROLLOUT_MODE:-half_half}"
+case "$ROLLOUT_MODE" in
+  pure_student)
+    EXPERT_PROB_START=0.0
+    EXPERT_PROB_END=0.0
+    EXPERT_PROB_DECAY=1.0
+    ;;
+  teacher_mix)
+    EXPERT_PROB_START="${EXPERT_PROB_START:-1.0}"
+    EXPERT_PROB_END="${EXPERT_PROB_END:-0.5}"
+    EXPERT_PROB_DECAY="${EXPERT_PROB_DECAY:-0.98}"
+    ;;
+  half_half)
+    # These values are recorded for clarity; half_half uses a fixed env split
+    # and does not sample the scheduled Bernoulli probability.
+    EXPERT_PROB_START=0.5
+    EXPERT_PROB_END=0.5
+    EXPERT_PROB_DECAY=1.0
+    ;;
+  *)
+    echo "ROLLOUT_MODE must be pure_student, teacher_mix, or half_half" >&2
+    exit 2
+    ;;
+esac
+USE_TAKEOVER="${USE_TAKEOVER:-False}"
+TAKEOVER_MAX_PREFIX_STEPS="${TAKEOVER_MAX_PREFIX_STEPS:-}"
+DEVICE="${DEVICE:-cuda:0}"
+HEADLESS="${HEADLESS:-True}"
+DRY_RUN="${DRY_RUN:-False}"
+
+OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/objects/largebox/largebox.urdf}"
+OBJECT_POINTCLOUD_PATH="${OBJECT_POINTCLOUD_PATH:-assets/objects/largebox/largebox_pc.npz}"
+ROBOT_POINTCLOUD_PATH="${ROBOT_POINTCLOUD_PATH:-assets/robots/g1/pointclouds/main_mesh_collision_halfspherehand_links_pc.npz}"
+OBJECT_CONDITION_TIMESTEP_OFFSET="${OBJECT_CONDITION_TIMESTEP_OFFSET:-1}"
+USE_ACTUAL_OBJECT_CONDITION="${USE_ACTUAL_OBJECT_CONDITION:-True}"
+ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-2.5}"
+VIEWER_ENABLE_TRACKING="${VIEWER_ENABLE_TRACKING:-True}"
+OUTPUT_DIR="${OUTPUT_DIR:-logs/dagger/$(date +%Y.%m.%d/%H.%M.%S)_largebox_dp3_multi_dagger}"
+
+trim_whitespace() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "$value"
+}
+
+split_csv() {
+  local csv="$1"
+  local -n output_ref="$2"
+  local raw_values=()
+  IFS=',' read -r -a raw_values <<< "$csv"
+  output_ref=()
+  local raw_value value
+  for raw_value in "${raw_values[@]}"; do
+    value="$(trim_whitespace "$raw_value")"
+    [[ -n "$value" ]] || { echo "Motion/contact lists cannot contain empty paths" >&2; exit 2; }
+    output_ref+=("$value")
+  done
+}
+
+python_string_list() {
+  local result="["
+  local value
+  for value in "$@"; do
+    if [[ "$value" == *"'"* || "$value" == *'\\'* ]]; then
+      echo "Paths containing quotes or backslashes are not supported: $value" >&2
+      exit 2
+    fi
+    result+="'$value',"
+  done
+  result="${result%,}]"
+  printf '%s' "$result"
+}
+
+motion_files=()
+split_csv "$MOTION_FILES" motion_files
+if (( ${#motion_files[@]} < 2 )); then
+  echo "Multi-sequence DAgGER requires at least two MOTION_FILES" >&2
+  exit 2
+fi
+
+contact_files=()
+if [[ -n "$CONTACT_FILES" ]]; then
+  split_csv "$CONTACT_FILES" contact_files
+else
+  for motion_file in "${motion_files[@]}"; do
+    contact_file="${motion_file/\/converted_res\//\/contact_res\/}"
+    [[ "$contact_file" != "$motion_file" ]] || {
+      echo "Cannot infer contact file; motion is not under converted_res: $motion_file" >&2
+      exit 2
+    }
+    contact_files+=("$contact_file")
+  done
+fi
+if (( ${#motion_files[@]} != ${#contact_files[@]} )); then
+  echo "CONTACT_FILES and MOTION_FILES must have the same number of entries" >&2
+  exit 2
+fi
+for path in "$EXPERT_CHECKPOINT" "$OHM_DP3_DATA" "$OBJECT_URDF_FILE" "$OBJECT_POINTCLOUD_PATH" "$ROBOT_POINTCLOUD_PATH" "${motion_files[@]}" "${contact_files[@]}"; do
+  [[ -e "$path" ]] || { echo "Missing required file: $path" >&2; exit 1; }
+done
+if [[ -n "$STUDENT_CHECKPOINT" && ! -e "$STUDENT_CHECKPOINT" ]]; then
+  echo "Missing student checkpoint: $STUDENT_CHECKPOINT" >&2
+  exit 1
+fi
+if ! [[ "$NUM_ENVS" =~ ^[1-9][0-9]*$ ]] || (( NUM_ENVS < ${#motion_files[@]} )); then
+  echo "NUM_ENVS must be an integer >= number of motions (${#motion_files[@]})" >&2
+  exit 2
+fi
+
+motion_files_literal="$(python_string_list "${motion_files[@]}")"
+contact_files_literal="$(python_string_list "${contact_files[@]}")"
+
+ARGS=(
+  --expert-checkpoint "$EXPERT_CHECKPOINT"
+  --student-config-name "$STUDENT_CONFIG_NAME"
+  --output-dir "$OUTPUT_DIR"
+  --num-envs "$NUM_ENVS"
+  --num-workers "$NUM_WORKERS"
+  --num-epochs "$NUM_EPOCHS"
+  --steps-per-epoch "$STEPS_PER_EPOCH"
+  --rollout-mode "$ROLLOUT_MODE"
+  --batch-size "$BATCH_SIZE"
+  --buffer-capacity "$BUFFER_CAPACITY"
+  --bc-prefill-steps "$BC_PREFILL_STEPS"
+  --min-buffer-size-before-training "$MIN_BUFFER_SIZE_BEFORE_TRAINING"
+  --min-episode-len-to-save "$MIN_EPISODE_LEN_TO_SAVE"
+  --expert-prob-start "$EXPERT_PROB_START"
+  --expert-prob-end "$EXPERT_PROB_END"
+  --expert-prob-decay "$EXPERT_PROB_DECAY"
+  --update-batches-ratio "$UPDATE_BATCHES_RATIO"
+  --train-passes-per-collection "$TRAIN_PASSES_PER_COLLECTION"
+  --student-lr "$STUDENT_LR"
+  --checkpoint-every-epochs "$CHECKPOINT_EVERY_EPOCHS"
+  --seed "$SEED"
+  --logging-backend "$LOGGING_BACKEND"
+  --wandb-project "$WANDB_PROJECT"
+  --wandb-mode "$WANDB_MODE"
+  --video-interval-epochs "$VIDEO_INTERVAL_EPOCHS"
+  --video-steps "$VIDEO_STEPS"
+  --video-width "$VIDEO_WIDTH"
+  --video-height "$VIDEO_HEIGHT"
+  --video-camera-mode "$VIDEO_CAMERA_MODE"
+  --eval-interval-epochs "$EVAL_INTERVAL_EPOCHS"
+  --eval-num-episodes "$EVAL_NUM_EPISODES"
+  --eval-video-interval-epochs "$EVAL_VIDEO_INTERVAL_EPOCHS"
+  --object-pointcloud-path "$OBJECT_POINTCLOUD_PATH"
+  --robot-pointcloud-path "$ROBOT_POINTCLOUD_PATH"
+  --object-condition-timestep-offset "$OBJECT_CONDITION_TIMESTEP_OFFSET"
+)
+[[ -n "$COLLECT_STEPS_BEFORE_TRAINING" ]] && ARGS+=(--collect-steps-before-training "$COLLECT_STEPS_BEFORE_TRAINING")
+if [[ -n "$WORKER_DEVICES" ]]; then
+  IFS=',' read -r -a worker_devices <<< "$WORKER_DEVICES"
+  for worker_device in "${worker_devices[@]}"; do
+    [[ -n "$worker_device" ]] && ARGS+=(--worker-device "$worker_device")
+  done
+fi
+[[ -n "$MAX_SIM_STEPS_PER_EPOCH" ]] && ARGS+=(--max-sim-steps-per-epoch "$MAX_SIM_STEPS_PER_EPOCH")
+[[ -n "$STUDENT_CHECKPOINT" ]] && ARGS+=(--student-checkpoint "$STUDENT_CHECKPOINT")
+[[ -n "$DEVICE" ]] && ARGS+=(--device "$DEVICE")
+[[ -n "$TAKEOVER_MAX_PREFIX_STEPS" ]] && ARGS+=(--takeover-max-prefix-steps "$TAKEOVER_MAX_PREFIX_STEPS")
+[[ -n "$WANDB_NAME" ]] && ARGS+=(--wandb-name "$WANDB_NAME")
+[[ -n "$WANDB_ENTITY" ]] && ARGS+=(--wandb-entity "$WANDB_ENTITY")
+[[ -n "$WANDB_GROUP" ]] && ARGS+=(--wandb-group "$WANDB_GROUP")
+
+case "${USE_TAKEOVER,,}" in
+  true|1|yes|y) ARGS+=(--use-student-prefix-expert-takeover) ;;
+  false|0|no|n) ARGS+=(--no-use-student-prefix-expert-takeover) ;;
+  *) echo "USE_TAKEOVER must be true/false or 1/0" >&2; exit 2 ;;
+esac
+case "${USE_ACTUAL_OBJECT_CONDITION,,}" in
+  true|1|yes|y) ARGS+=(--use-actual-object-condition) ;;
+  false|0|no|n) ARGS+=(--no-use-actual-object-condition) ;;
+  *) echo "USE_ACTUAL_OBJECT_CONDITION must be true/false or 1/0" >&2; exit 2 ;;
+esac
+case "${HEADLESS,,}" in
+  true|1|yes|y) ARGS+=(--headless); export HEADLESS=1 ;;
+  false|0|no|n) ARGS+=(--no-headless); export HEADLESS=0 ;;
+  *) echo "HEADLESS must be true/false or 1/0" >&2; exit 2 ;;
+esac
+case "${DRY_RUN,,}" in
+  true|1|yes|y) ARGS+=(--dry-run) ;;
+  false|0|no|n) ;;
+  *) echo "DRY_RUN must be true/false or 1/0" >&2; exit 2 ;;
+esac
+
+ENV_ARGS=(
+  --env-class ohm.rl.envs.wbt.wbt_manager_multi.WholeBodyTrackingManagerMulti
+  --robot.object.object_urdf_path "$OBJECT_URDF_FILE"
+  --simulator.config.scene.env-spacing "$ISAAC_ENV_SPACING"
+  --simulator.config.viewer.enable-tracking "$VIEWER_ENABLE_TRACKING"
+  --command.setup-terms.motion-command.params.motion-config.motion-files "$motion_files_literal"
+  --command.setup-terms.motion-command.params.motion-config.contact-files "$contact_files_literal"
+  --simulator.config.use-contact-match True
+  --simulator.config.scene.ego-pointcloud.include-terrain False
+  --simulator.config.scene.ego-pointcloud.include-hands True
+  --simulator.config.scene.ego-pointcloud.include-foots False
+  --command.setup-terms.motion-command.params.motion-config.start-at-timestep-zero-prob 1.0
+)
+
+echo "OHM multi DAgGER: expert/RL=$EXPERT_CHECKPOINT STUDENT_CHECKPOINT=${STUDENT_CHECKPOINT:-<none>}"
+echo "Motions (${#motion_files[@]}): ${motion_files[*]}"
+echo "Env assignment: env_id % ${#motion_files[@]}"
+echo "Rollout mode: $ROLLOUT_MODE (expert_prob_start=$EXPERT_PROB_START expert_prob_end=$EXPERT_PROB_END decay=$EXPERT_PROB_DECAY)"
+echo "BC prefill: $BC_PREFILL_STEPS transitions; dataset: $OHM_DP3_DATA"
+echo "Online bootstrap before epoch 0: ${COLLECT_STEPS_BEFORE_TRAINING:-<disabled>} transitions"
+echo "Saved condition: $([[ ${USE_ACTUAL_OBJECT_CONDITION,,} =~ ^(true|1|yes|y)$ ]] && echo actual || echo reference) object(t+$OBJECT_CONDITION_TIMESTEP_OFFSET) @ matching pelvis(t+$OBJECT_CONDITION_TIMESTEP_OFFSET)"
+echo "Fresh collection per epoch: $STEPS_PER_EPOCH transitions; train passes: $TRAIN_PASSES_PER_COLLECTION"
+worker_base_steps=$((STEPS_PER_EPOCH / NUM_WORKERS))
+worker_remainder_steps=$((STEPS_PER_EPOCH % NUM_WORKERS))
+worker_target_summary=""
+for ((worker_id = 0; worker_id < NUM_WORKERS; worker_id++)); do
+  worker_target=$worker_base_steps
+  if (( worker_id < worker_remainder_steps )); then
+    worker_target=$((worker_target + 1))
+  fi
+  worker_target_summary+=" worker_$(printf '%02d' "$worker_id")=$worker_target"
+done
+echo "Per-worker epoch targets:${worker_target_summary} (global total=$STEPS_PER_EPOCH)"
+echo "Collection sanity filter: min_episode_len_to_save=$MIN_EPISODE_LEN_TO_SAVE (no reference-length ratio)"
+echo "Logging: $LOGGING_BACKEND (TensorBoard: $OUTPUT_DIR/tensorboard)"
+echo "Training video: every $VIDEO_INTERVAL_EPOCHS epoch(s), $VIDEO_STEPS steps (0 disables)"
+echo "Student eval: every $EVAL_INTERVAL_EPOCHS epoch(s), $EVAL_NUM_EPISODES episodes; eval video every $EVAL_VIDEO_INTERVAL_EPOCHS epoch(s)"
+echo "Training device: $DEVICE (student/optimizer only; no main-process simulator)"
+echo "Collection workers: $NUM_WORKERS (each has $NUM_ENVS envs; devices=${WORKER_DEVICES:-same as DEVICE})"
+echo "Output: $OUTPUT_DIR"
+
+python scripts/dagger/train_dagger.py "${ARGS[@]}" "${ENV_ARGS[@]}" "$@"

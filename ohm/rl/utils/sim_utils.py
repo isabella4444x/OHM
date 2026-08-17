@@ -306,10 +306,29 @@ def setup_simulation_environment(
             if allow_pc:
                 from dataclasses import replace
 
-                logger.info("use_pc=True and allow_pc=True: selecting WBT point-cloud environment and PC-capable IsaacSim wrapper.")
+                multi_env_classes = {
+                    "ohm.rl.envs.wbt.wbt_manager_multi.WholeBodyTrackingManagerMulti",
+                    "ohm.rl.envs.wbt.wbt_pointcloud_manager_multi.WholeBodyTrackingPointCloudManagerMulti",
+                }
+                if config.env_class in multi_env_classes:
+                    pointcloud_env_class = (
+                        "ohm.rl.envs.wbt.wbt_pointcloud_manager_multi."
+                        "WholeBodyTrackingPointCloudManagerMulti"
+                    )
+                else:
+                    pointcloud_env_class = (
+                        "ohm.rl.envs.wbt.wbt_pointcloud_manager."
+                        "WholeBodyTrackingPointCloudManager"
+                    )
+                logger.info(
+                    "use_pc=True and allow_pc=True: selecting {} and PC-capable "
+                    "IsaacSim wrapper for configured environment {}.",
+                    pointcloud_env_class,
+                    config.env_class,
+                )
                 config = replace(
                     config,
-                    env_class="ohm.rl.envs.wbt.wbt_pointcloud_manager.WholeBodyTrackingPointCloudManager",
+                    env_class=pointcloud_env_class,
                     simulator=replace(
                         config.simulator,
                         _target_="ohm.rl.simulator.isaacsim.isaacsim_pointcloud.IsaacSim",

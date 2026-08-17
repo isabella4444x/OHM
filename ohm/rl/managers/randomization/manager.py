@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+import torch
+
 from ohm.rl.config_types.randomization import RandomizationManagerCfg, RandomizationTermCfg
 from ohm.rl.managers.randomization.exceptions import RandomizerNotSupportedError
 
@@ -220,6 +222,10 @@ class RandomizationManager:
         env_ids : Any
             Environment identifiers selected for reset (matches environment API expectations).
         """
+        if bool(getattr(self.env, "is_evaluating", False)):
+            self._reset_evaluation_nominal(env_ids)
+            return
+
         for entry in self._class_entries:
             if "reset" in entry["stages"] and entry["name"] not in self._failed_randomizers:
                 entry["instance"].reset(env_ids)
@@ -230,8 +236,45 @@ class RandomizationManager:
                 # Don't catch unsupported here because setup() has already checked
                 func(self.env, env_ids, **term_cfg.params)
 
+    def _reset_evaluation_nominal(self, env_ids) -> None:
+        """Restore runtime randomizers to their deterministic eval values.
+
+        Startup material/mass randomization is fixed when Isaac Sim is created,
+        but episodic actuator, delay, push, and reset-state randomizers must not
+        alter an intermediate student evaluation. The next training reset runs
+        the normal randomization hooks again and restores their configured
+        values.
+        """
+        if isinstance(env_ids, torch.Tensor):
+            idx = env_ids.to(device=self.device, dtype=torch.long)
+        elif env_ids is None:
+            idx = torch.arange(self.env.num_envs, device=self.device, dtype=torch.long)
+        else:
+            idx = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
+        if idx.numel() == 0:
+            return
+
+        for state in self._state_terms.values():
+            for name in ("kp_scale", "kd_scale", "rfi_lim_scale"):
+                tensor = getattr(state, name, None)
+                if isinstance(tensor, torch.Tensor):
+                    tensor[idx] = 1.0
+
+        if hasattr(self.env, "action_delay_idx"):
+            self.env.action_delay_idx[idx] = 0
+        action_manager = getattr(self.env, "action_manager", None)
+        if action_manager is not None:
+            for term in action_manager.active_terms:
+                action_term = action_manager.get_term(term)
+                if hasattr(action_term, "action_queue") and action_term.action_queue is not None:
+                    action_term.action_queue[idx] = 0.0
+                if hasattr(action_term, "configure_torque_rfi"):
+                    action_term.configure_torque_rfi(enabled=False)
+
     def step(self) -> None:
         """Run per-step hooks (if any are configured)."""
+        if bool(getattr(self.env, "is_evaluating", False)):
+            return
         for entry in self._class_entries:
             if "step" in entry["stages"] and entry["name"] not in self._failed_randomizers:
                 entry["instance"].step()

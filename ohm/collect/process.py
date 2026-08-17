@@ -19,6 +19,7 @@ from ohm.distill.dp3.pointcloud_utils import (
     transform_poses_to_base_heading,
     transform_points_to_camera,
     transform_poses_to_camera,
+    quat_xyzw_to_matrix,
 )
 
 _TEMPLATES = TemplateLibrary()
@@ -57,6 +58,19 @@ _TRAJECTORY_TRANSFORM_FIELDS = (
     "trajectory_ankle_rotation_quat",
     "trajectory_ankle_translation",
     "trajectory_ankle_rotation_center",
+)
+
+_SOURCE_ROUTING_METADATA_FIELDS = frozenset(
+    {
+        "source_env_id",
+        "episode_index",
+        "episode_motion_start_timestep",
+        "remaining_motion_length",
+        "reference_motion_length",
+        "reference_motion_end_timestep",
+        "trajectory_id",
+        "source_key",
+    }
 )
 
 
@@ -139,6 +153,49 @@ def _array_to_npy_bytes(array: np.ndarray) -> bytes:
     return buffer.getvalue()
 
 
+def _anonymize_source_routing(
+    arrays: dict[str, np.ndarray],
+    metadata: dict[str, object],
+    *,
+    traj_id: int,
+) -> tuple[dict[str, np.ndarray], dict[str, object]]:
+    """Remove source-sequence identity while retaining a replayable trajectory.
+
+    The processed dataset is a flat collection of independently augmented
+    trajectories.  Source motion IDs and global source timesteps are collection
+    implementation details, not distillation labels.
+    """
+    arrays = dict(arrays)
+    arrays.pop("motion_id", None)
+    arrays.pop("motion_timestep", None)
+
+    metadata = dict(metadata)
+    for name in _SOURCE_ROUTING_METADATA_FIELDS:
+        metadata.pop(name, None)
+    for name in list(metadata):
+        normalized = name.lower()
+        if "motion_file" in normalized or normalized.endswith("motion_id"):
+            metadata.pop(name, None)
+
+    channel_groups = metadata.get("channel_groups")
+    if isinstance(channel_groups, dict):
+        metadata["channel_groups"] = {
+            str(group): [
+                value
+                for value in values
+                if value not in {"motion_id", "motion_timestep"}
+            ]
+            if isinstance(values, list)
+            else values
+            for group, values in channel_groups.items()
+        }
+
+    metadata["format"] = "ohm.distill_episode.v11"
+    metadata["traj_id"] = int(traj_id)
+    metadata["trajectory_identity"] = "traj_id"
+    return arrays, metadata
+
+
 class _ProcessedTarWriter:
     """Write WebDataset-style named arrays and publish the tar atomically."""
 
@@ -168,7 +225,9 @@ class _ProcessedTarWriter:
                 name,
                 {"shape": ["T", *array.shape[1:]], "dtype": str(array.dtype)},
             )
-        out_meta = {**metadata, "__key__": key, "length": length}
+        out_meta = {**metadata, "length": length}
+        if metadata.get("trajectory_identity") != "traj_id":
+            out_meta["__key__"] = key
         self._add_bytes(
             f"{key}.metadata.json",
             json.dumps(out_meta, indent=2).encode("utf-8"),
@@ -236,6 +295,65 @@ def _validate_base_pose_options(with_base: bool, relative_pose_to_base: bool) ->
         raise ValueError("relative_pose_to_base=True requires with_base=True")
 
 
+def _build_dynamic_proprio_terms(
+    channels: dict[str, np.ndarray],
+    base_quaternions: np.ndarray,
+    *,
+    include_vel: bool,
+    include_prev: bool,
+) -> tuple[list[np.ndarray], dict[str, list[int]], int]:
+    """Build the low-dimensional dynamics suffix used by DP3/DAgger.
+
+    These terms deliberately match OHM's RL observation definitions: angular
+    velocity is world root angular velocity rotated into the full pelvis frame,
+    gravity is ``[0, 0, -1]`` projected into that frame, and joint velocity is
+    in the simulator DOF order.  No velocity is emitted as an action.
+    """
+    parts: list[np.ndarray] = []
+    slices: dict[str, list[int]] = {}
+    cursor = 0
+    if include_vel:
+        root_state = channels.get("robot_root_state")
+        joint_vel = channels.get("robot_joint_vel")
+        if root_state is None or np.asarray(root_state).ndim != 2 or np.asarray(root_state).shape[1] < 13:
+            raise KeyError(
+                "include_vel=True requires robot_root_state with world angular velocity "
+                "in columns 10:13"
+            )
+        if joint_vel is None or np.asarray(joint_vel).ndim != 2:
+            raise KeyError("include_vel=True requires robot_joint_vel")
+        root_state = np.asarray(root_state, dtype=np.float32)
+        joint_vel = np.asarray(joint_vel, dtype=np.float32)
+        rotation = quat_xyzw_to_matrix(np.asarray(base_quaternions, dtype=np.float32))
+        rotation_inv = np.swapaxes(rotation, -1, -2)
+        base_ang_vel = np.einsum("tij,tj->ti", rotation_inv, root_state[:, 10:13])
+        gravity = np.broadcast_to(
+            np.asarray([0.0, 0.0, -1.0], dtype=np.float32), (root_state.shape[0], 3)
+        )
+        projected_gravity = np.einsum("tij,tj->ti", rotation_inv, gravity)
+        for name, value in (
+            ("base_ang_vel", base_ang_vel),
+            ("robot_joint_vel", joint_vel),
+            ("projected_gravity", projected_gravity),
+        ):
+            value = np.asarray(value, dtype=np.float32)
+            parts.append(value)
+            slices[name] = [cursor, cursor + value.shape[1]]
+            cursor += value.shape[1]
+    if include_prev:
+        previous_action = channels.get("previous_action")
+        if previous_action is None or np.asarray(previous_action).ndim != 2:
+            raise KeyError(
+                "include_prev=True requires previous_action in raw rollout channels; "
+                "recollect with the current collector"
+            )
+        previous_action = np.asarray(previous_action, dtype=np.float32)
+        parts.append(previous_action)
+        slices["previous_action"] = [cursor, cursor + previous_action.shape[1]]
+        cursor += previous_action.shape[1]
+    return parts, slices, cursor
+
+
 def _build_proprio(
     channels: dict[str, np.ndarray],
     metadata: dict[str, object],
@@ -243,6 +361,8 @@ def _build_proprio(
     *,
     with_base: bool = False,
     relative_pose_to_base: bool = False,
+    include_vel: bool = False,
+    include_prev: bool = False,
 ) -> tuple[np.ndarray, dict[str, object]]:
     """Build actual base/endpoint poses plus joint positions.
 
@@ -262,7 +382,7 @@ def _build_proprio(
     positions_camera, quaternions_camera = transform_poses_to_camera(
         positions, quaternions, camera_pose
     )
-    base_index = _find_body_index(body_names) if with_base else None
+    base_index = _find_body_index(body_names) if (with_base or include_vel) else None
     if relative_pose_to_base:
         assert base_index is not None
         endpoint_positions, endpoint_quaternions = transform_poses_to_base_heading(
@@ -323,15 +443,34 @@ def _build_proprio(
     parts.append(joint_pos)
     slices["robot_joint_pos"] = [cursor, cursor + joint_pos.shape[1]]
     cursor += joint_pos.shape[1]
+    dynamic_parts, dynamic_slices, dynamic_dim = _build_dynamic_proprio_terms(
+        channels,
+        quaternions[:, base_index] if base_index is not None else quaternions[:, 0],
+        include_vel=include_vel,
+        include_prev=include_prev,
+    )
+    for value in dynamic_parts:
+        parts.append(value)
+    for name, bounds in dynamic_slices.items():
+        slices[name] = [bounds[0] + cursor, bounds[1] + cursor]
+    cursor += dynamic_dim
     return np.concatenate(parts, axis=-1).astype(np.float32), {
         "dimension": cursor,
-        "coordinate_frame": "mixed" if with_base else "ego_camera",
+        "coordinate_frame": "mixed" if (with_base or include_vel) else "ego_camera",
         "quaternion_convention": "xyzw",
         "with_base": bool(with_base),
         "relative_pose_to_base": bool(relative_pose_to_base),
+        "include_vel": bool(include_vel),
+        "include_prev": bool(include_prev),
         "base_body_name": body_names[base_index] if base_index is not None else None,
         "base_heading_definition": "world_up_yaw_only" if relative_pose_to_base else None,
         "pose_coordinate_frames": pose_coordinate_frames,
+        "dynamic_coordinate_frames": {
+            "base_ang_vel": "pelvis",
+            "robot_joint_vel": "joint_local",
+            "projected_gravity": "pelvis",
+            "previous_action": "normalized_action",
+        },
         "endpoint_body_names": {label: body_names[index] for label, index in endpoints},
         "slices": slices,
     }
@@ -598,11 +737,16 @@ def process_episode(
     robot_pointcloud_mode: str = "both",
     use_synthetic_robot_pointcloud: bool = True,
     use_actual_object_condition: bool = False,
+    actual_condition_timestep_offset: int = 1,
     with_base: bool = False,
     relative_pose_to_base: bool = False,
+    include_vel: bool = False,
+    include_prev: bool = False,
 ) -> tuple[dict[str, np.ndarray], dict[str, object]]:
     """Build one named-array distillation sample from a raw rollout."""
     _validate_base_pose_options(with_base, relative_pose_to_base)
+    if int(actual_condition_timestep_offset) < 0:
+        raise ValueError("actual_condition_timestep_offset must be non-negative")
     randomize_trajectory = _validate_trajectory_reference_contract(raw)
     include_terrain = bool(
         raw.metadata.get("include_terrain", raw.metadata.get("use_terrain", False))
@@ -659,14 +803,36 @@ def process_episode(
             )
         actual_pos, actual_quat = reference_pos, reference_quat
     apply_actual_object_condition = use_actual_object_condition and has_object
+    actual_offset = int(actual_condition_timestep_offset)
 
     channels = {name: value for name, value in raw.channels.items()}
     next_reference_channels: dict[str, np.ndarray] = {}
+    actual_condition_base_positions: np.ndarray | None = None
+    actual_condition_base_quaternions: np.ndarray | None = None
+    actual_condition_camera_pose: np.ndarray | None = None
     if apply_actual_object_condition:
-        if next(iter(channels.values())).shape[0] < 2:
-            raise ValueError("use_actual_object_condition requires at least two frames")
-        condition_pos = actual_pos[1:]
-        condition_quat = actual_quat[1:]
+        source_length = next(iter(channels.values())).shape[0]
+        if source_length <= actual_offset:
+            raise ValueError(
+                "use_actual_object_condition requires more frames than the requested "
+                f"actual_condition_timestep_offset={actual_offset}; got {source_length}"
+            )
+        condition_pos = actual_pos[actual_offset:]
+        condition_quat = actual_quat[actual_offset:]
+        # Vid2Dex hindsight semantics: condition object(t+offset) is expressed
+        # in the body/camera frame belonging to t+offset, even though the
+        # observation, action, and motion condition remain transition row t.
+        if relative_pose_to_base:
+            actual_condition_base_positions = np.asarray(
+                raw.channels["robot_body_pos_w"][actual_offset:], dtype=np.float32
+            )
+            actual_condition_base_quaternions = np.asarray(
+                raw.channels["robot_body_quat_w"][actual_offset:], dtype=np.float32
+            )
+        else:
+            actual_condition_camera_pose = np.asarray(
+                raw.channels["ego_camera_pose"][actual_offset:], dtype=np.float32
+            )
         for name in (
             "reference_joint_pos",
             "reference_joint_vel",
@@ -680,8 +846,16 @@ def process_episode(
             "contact",
         ):
             if name in raw.channels:
-                next_reference_channels[f"next_{name}"] = np.asarray(raw.channels[name][1:])
-        channels = {name: value[:-1] for name, value in channels.items()}
+                next_reference_channels[f"next_{name}"] = np.asarray(raw.channels[name][actual_offset:])
+        # Keep the actual pelvis pose used to express hindsight object PCs so
+        # replay/visualization can map those PCs back to env-local/world space
+        # without incorrectly reusing pelvis(t).
+        for name in ("robot_body_pos_w", "robot_body_quat_w"):
+            if name in raw.channels:
+                next_reference_channels[f"next_{name}"] = np.asarray(
+                    raw.channels[name][actual_offset:]
+                )
+        channels = {name: value[:-actual_offset] if actual_offset else value for name, value in channels.items()}
     else:
         condition_pos = reference_pos
         condition_quat = reference_quat
@@ -694,8 +868,13 @@ def process_episode(
     if object_point_count > 0 and object_mesh_paths:
         if relative_pose_to_base:
             if apply_actual_object_condition:
-                base_positions = np.asarray(channels["robot_body_pos_w"], dtype=np.float32)
-                base_quaternions = np.asarray(channels["robot_body_quat_w"], dtype=np.float32)
+                if (
+                    actual_condition_base_positions is None
+                    or actual_condition_base_quaternions is None
+                ):
+                    raise RuntimeError("Missing t+offset actual pelvis pose")
+                base_positions = actual_condition_base_positions
+                base_quaternions = actual_condition_base_quaternions
                 base_names = [str(name) for name in raw.metadata.get("body_names", [])]
             else:
                 base_positions = np.asarray(channels["reference_body_pos_w"], dtype=np.float32)
@@ -710,8 +889,15 @@ def process_episode(
             )
             condition_object_pointcloud_frame = "pelvis_heading"
         else:
+            object_camera_pose = (
+                actual_condition_camera_pose
+                if apply_actual_object_condition
+                else camera_pose
+            )
+            if object_camera_pose is None:
+                raise RuntimeError("Missing t+offset actual camera pose")
             object_pos_condition, object_quat_condition = transform_poses_to_camera(
-                condition_pos, condition_quat, camera_pose
+                condition_pos, condition_quat, object_camera_pose
             )
             condition_object_pointcloud_frame = "ego_camera"
         condition_object_pointcloud = build_condition_pointcloud(
@@ -757,6 +943,8 @@ def process_episode(
         camera_pose,
         with_base=with_base,
         relative_pose_to_base=relative_pose_to_base,
+        include_vel=include_vel,
+        include_prev=include_prev,
     )
     motion_condition, motion_condition_layout = _build_motion_condition(
         channels,
@@ -813,14 +1001,22 @@ def process_episode(
         "reference_simulator_object_quat_w"
     )
     if actual_pose_pos is None or actual_pose_quat is None:
-        actual_pose_pos = actual_pos[:-1] if apply_actual_object_condition else actual_pos
-        actual_pose_quat = actual_quat[:-1] if apply_actual_object_condition else actual_quat
+        actual_pose_pos = (
+            actual_pos[:-actual_offset] if apply_actual_object_condition and actual_offset else actual_pos
+        )
+        actual_pose_quat = (
+            actual_quat[:-actual_offset] if apply_actual_object_condition and actual_offset else actual_quat
+        )
     object_pose = _as_object_pose(actual_pose_pos, actual_pose_quat)
     reference_pose_pos = channels.get("reference_object_pos_w")
     reference_pose_quat = channels.get("reference_object_quat_w")
     if reference_pose_pos is None or reference_pose_quat is None:
-        reference_pose_pos = reference_pos[:-1] if apply_actual_object_condition else reference_pos
-        reference_pose_quat = reference_quat[:-1] if apply_actual_object_condition else reference_quat
+        reference_pose_pos = (
+            reference_pos[:-actual_offset] if apply_actual_object_condition and actual_offset else reference_pos
+        )
+        reference_pose_quat = (
+            reference_quat[:-actual_offset] if apply_actual_object_condition and actual_offset else reference_quat
+        )
     object_condition = _as_object_pose(reference_pose_pos, reference_pose_quat)
     camera_intrinsics = np.asarray(
         channels.get("ego_camera_intrinsics", np.zeros((length, 3, 3))), dtype=np.float32
@@ -904,9 +1100,13 @@ def process_episode(
 
     metadata = {
         **raw.metadata,
-        "format": "ohm.distill_episode.v9",
+        "format": "ohm.distill_episode.v11",
         "source_length": source_length,
-        "proprio_source": "actual_robot_base_endpoint_poses_and_joint_positions",
+        "proprio_source": (
+            "actual_robot_base_endpoint_poses_and_joint_positions"
+            + ("_base_ang_vel_joint_vel_projected_gravity" if include_vel else "")
+            + ("_previous_action" if include_prev else "")
+        ),
         "motion_condition_source": (
             "validated_augmented_reference_base_and_body_trajectory"
             if randomize_trajectory
@@ -917,7 +1117,7 @@ def process_episode(
             if randomize_trajectory
             else "source_motion_reference"
         ),
-        "coordinate_frame": "mixed" if with_base else "ego_camera",
+        "coordinate_frame": "mixed" if (with_base or include_vel) else "ego_camera",
         "camera_pose_quaternion_convention": "xyzw",
         "pointcloud_coordinate_frames": {
             "observation_pointcloud": "ego_camera",
@@ -928,6 +1128,8 @@ def process_episode(
         },
         "with_base": bool(with_base),
         "relative_pose_to_base": bool(relative_pose_to_base),
+        "include_vel": bool(include_vel),
+        "include_prev": bool(include_prev),
         "base_body_name": proprio_layout.get("base_body_name"),
         "base_pose_coordinate_frame": "env_local" if with_base else None,
         "base_heading_definition": "world_up_yaw_only" if relative_pose_to_base else None,
@@ -972,7 +1174,10 @@ def process_episode(
         "motion_condition_layout": motion_condition_layout,
         "use_actual_object_condition": use_actual_object_condition,
         "actual_object_condition_applied": apply_actual_object_condition,
-        "actual_condition_timestep_offset": 1 if apply_actual_object_condition else 0,
+        "actual_condition_timestep_offset": actual_offset if apply_actual_object_condition else 0,
+        "object_condition_frame_timestep_offset": (
+            actual_offset if apply_actual_object_condition else 0
+        ),
         "use_synthetic_robot_pointcloud": use_synthetic_robot_pointcloud,
         "robot_pointcloud_path": robot_pointcloud_path,
         "robot_pointcloud_mode": robot_pointcloud_mode,
@@ -1029,6 +1234,20 @@ def main() -> None:
         default=False,
     )
     parser.add_argument(
+        "--include-vel",
+        "--include_vel",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Append base angular velocity, joint velocity, and projected gravity to proprio.",
+    )
+    parser.add_argument(
+        "--include-prev",
+        "--include_prev",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Append the previous normalized joint-position action to proprio.",
+    )
+    parser.add_argument(
         "--min-epi-len",
         type=int,
         default=20,
@@ -1061,6 +1280,15 @@ def main() -> None:
     )
     parser.add_argument("--use-actual-object-condition", action="store_true", default=False)
     parser.add_argument(
+        "--actual-condition-timestep-offset",
+        type=int,
+        default=1,
+        help=(
+            "Align actual simulator object[t+offset] with the sample's other fields at t. "
+            "The default 1 matches the Vid2Dex/legacy OHM contract."
+        ),
+    )
+    parser.add_argument(
         "--require-exact-state",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -1069,11 +1297,22 @@ def main() -> None:
             "Keep enabled for replay/eval initialization alignment."
         ),
     )
+    parser.add_argument(
+        "--anonymize-source-routing",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Write a flat traj_id-only dataset: remove source motion IDs, global "
+            "source timesteps, and per-episode collection routing metadata."
+        ),
+    )
     args = parser.parse_args()
     if args.min_epi_len < 0:
         parser.error("--min-epi-len must be non-negative")
     if args.relative_pose_to_base and not args.with_base:
         parser.error("--relative-pose-to-base requires --with-base")
+    if args.actual_condition_timestep_offset < 0:
+        parser.error("--actual-condition-timestep-offset must be non-negative")
 
     input_path = Path(args.input)
     input_tar_path = input_path / "data.tar" if input_path.is_dir() else input_path
@@ -1105,14 +1344,21 @@ def main() -> None:
             )
             expected_processed_length = raw_length - int(
                 args.use_actual_object_condition and has_object
-            )
+            ) * args.actual_condition_timestep_offset
+            if expected_processed_length < 0:
+                expected_processed_length = 0
             if expected_processed_length < args.min_epi_len:
                 skipped_episode_count += 1
                 skipped_raw_steps += raw_length
                 skipped_processed_steps += max(expected_processed_length, 0)
                 continue
             if args.require_exact_state:
-                missing = [name for name in _EXACT_STATE_FIELDS if name not in raw.channels]
+                exact_state_fields = tuple(
+                    name
+                    for name in _EXACT_STATE_FIELDS
+                    if not (args.anonymize_source_routing and name == "motion_timestep")
+                )
+                missing = [name for name in exact_state_fields if name not in raw.channels]
                 if missing:
                     raise KeyError(
                         f"Raw trajectory {index} is missing exact-state channels {missing}. "
@@ -1148,9 +1394,18 @@ def main() -> None:
                 robot_pointcloud_mode=args.robot_pointcloud_mode,
                 use_synthetic_robot_pointcloud=args.use_synthetic_robot_pointcloud,
                 use_actual_object_condition=args.use_actual_object_condition,
+                actual_condition_timestep_offset=args.actual_condition_timestep_offset,
                 with_base=args.with_base,
                 relative_pose_to_base=args.relative_pose_to_base,
+                include_vel=args.include_vel,
+                include_prev=args.include_prev,
             )
+            if args.anonymize_source_routing:
+                arrays, metadata = _anonymize_source_routing(
+                    arrays,
+                    metadata,
+                    traj_id=episode_count,
+                )
             expected_point_counts = {
                 "observation_pointcloud": int(metadata.get("num_observation_points", 0)),
                 "condition_pointcloud": int(metadata["num_condition_points"]),
@@ -1171,7 +1426,8 @@ def main() -> None:
                     raise ValueError(f"{field_name} contains non-finite values in trajectory {index}")
             source_key = f"trajectory_{index:06d}"
             output_key = f"trajectory_{episode_count:06d}"
-            metadata["source_key"] = source_key
+            if not args.anonymize_source_routing:
+                metadata["source_key"] = source_key
             writer.write(output_key, arrays, metadata)
             episode_count += 1
             total_steps += int(next(iter(arrays.values())).shape[0])
@@ -1194,10 +1450,8 @@ def main() -> None:
                 f"observed modes={sorted(trajectory_validation_modes)}"
             )
         dataset_validate_trajectory = next(iter(trajectory_validation_modes))
-        writer.close(
-            {
-                "source": str(input_tar_path),
-                "source_num_trajectories": source_episode_count,
+        dataset_metadata = {
+                "input_num_trajectories": source_episode_count,
                 "min_epi_len": args.min_epi_len,
                 "skipped_short_trajectories": skipped_episode_count,
                 "skipped_short_raw_steps": skipped_raw_steps,
@@ -1215,8 +1469,20 @@ def main() -> None:
                 ),
                 "delta_target_joint_limit": "soft" if args.use_delta_action else None,
                 "use_actual_object_condition": args.use_actual_object_condition,
+                "actual_condition_timestep_offset": (
+                    args.actual_condition_timestep_offset
+                    if args.use_actual_object_condition
+                    else 0
+                ),
+                "object_condition_frame_timestep_offset": (
+                    args.actual_condition_timestep_offset
+                    if args.use_actual_object_condition
+                    else 0
+                ),
                 "with_base": args.with_base,
                 "relative_pose_to_base": args.relative_pose_to_base,
+                "include_vel": args.include_vel,
+                "include_prev": args.include_prev,
                 "base_body_name": "pelvis" if args.with_base else None,
                 "base_pose_coordinate_frame": "env_local" if args.with_base else None,
                 "base_heading_definition": (
@@ -1244,7 +1510,16 @@ def main() -> None:
                     else "source_motion_reference"
                 ),
             }
-        )
+        if args.anonymize_source_routing:
+            dataset_metadata.update(
+                {
+                    "format": "ohm.distill_tar.v11",
+                    "trajectory_identity": "traj_id",
+                }
+            )
+        else:
+            dataset_metadata["source"] = str(input_tar_path)
+        writer.close(dataset_metadata)
     except BaseException:
         writer.abort()
         raise

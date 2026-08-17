@@ -7,48 +7,59 @@ import copy
 import json
 from pathlib import Path
 import random
+import time
 from typing import Any, Callable
 
 import hydra
 import numpy as np
 import torch
+import torch.nn.functional as F
 from tqdm import tqdm
 
 from ohm.distill.dagger.buffer import DAggerReplayBuffer
 from ohm.distill.dagger.config import DAggerConfig
+from ohm.distill.dagger.logging import DAggerLogger
 from ohm.distill.dagger.policy import save_student_checkpoint
-from ohm.distill.dagger.state import PolicyStateBuilder, refresh_observations_after_manual_reset
+from ohm.distill.dagger.state import (
+    PolicyStateBuilder,
+    align_online_actual_object_condition,
+    refresh_observations_after_manual_reset,
+)
 from ohm.distill.dp3.dataset.base_dataset import BaseDataset
+from ohm.rl.utils.rotations import quat_error_magnitude
 
 
 class DAggerTrainer:
     """Collect mixture-policy states and supervise every state with the expert.
 
-    The initial implementation is deliberately synchronous: one simulator
-    process alternates collection and updates. This keeps GPU usage predictable
-    while the BC run is active and isolates the OHM state/action adaptation from
-    future multiprocessing work.
+    The default path is synchronous; the launcher can replace collection with
+    isolated subprocesses when fresh simulator randomization is required.
     """
 
     def __init__(
         self,
         *,
-        env: Any,
+        env: Any | None,
         expert_policy: Callable[[dict[str, torch.Tensor]], torch.Tensor] | None,
         expert_actor_obs_keys: list[str],
         student_model: torch.nn.Module,
         student_cfg: Any,
         optimizer: torch.optim.Optimizer,
         replay: DAggerReplayBuffer,
-        state_builder: PolicyStateBuilder,
+        state_builder: PolicyStateBuilder | None,
         cfg: DAggerConfig,
         output_dir: str | Path,
+        logger: DAggerLogger | None = None,
+        collection_round: Callable[[int, Any], dict[str, Any]] | None = None,
     ) -> None:
         cfg.validate()
         self.env = env
         self.expert_policy = expert_policy
         self.expert_actor_obs_keys = list(expert_actor_obs_keys)
         self.student_model = student_model
+        # Request per-sample diffusion loss only for DAgger controller-split
+        # diagnostics. Regular offline DP3 training keeps its original output.
+        setattr(self.student_model, "_return_bc_loss_per_sample", True)
         self.student_cfg = student_cfg
         self.optimizer = optimizer
         self.replay = replay
@@ -56,7 +67,13 @@ class DAggerTrainer:
         self.cfg = cfg
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.device = torch.device(env.device)
+        self.logger = logger
+        self.collection_round = collection_round
+        try:
+            model_device = next(student_model.parameters()).device
+        except StopIteration:
+            model_device = torch.device("cpu")
+        self.device = torch.device(env.device if env is not None else model_device)
         self.global_step = 0
 
         self.horizon = int(student_cfg.horizon)
@@ -67,12 +84,20 @@ class DAggerTrainer:
         )
         self.action_dim = int(student_cfg.policy.shape_meta.action.shape[0])
         self.action_clip = tuple(float(value) for value in student_cfg.task.dataset.action_clip)
-        if int(env.dim_actions) != self.action_dim:
+        if env is not None and int(env.dim_actions) != self.action_dim:
             raise ValueError(
                 f"Student action_dim={self.action_dim} does not match env.dim_actions={env.dim_actions}"
             )
-        if cfg.require_expert_labels and expert_policy is None:
-            raise ValueError("require_expert_labels=true requires an expert checkpoint/policy")
+        if (
+            cfg.require_expert_labels
+            and expert_policy is None
+            and collection_round is None
+            and env is not None
+        ):
+            raise ValueError(
+                "require_expert_labels=true requires an in-process expert policy "
+                "or an external collection_round"
+            )
 
         self.ema_model = None
         self.ema = None
@@ -80,14 +105,56 @@ class DAggerTrainer:
             self.ema_model = copy.deepcopy(student_model).to(self.device)
             self.ema = hydra.utils.instantiate(student_cfg.ema, model=self.ema_model)
 
+        self.prefill_stats: dict[str, int] = {
+            "offline_dataset_train_episodes": 0,
+            "offline_dataset_train_steps": 0,
+            "bc_prefill_target_steps": 0,
+            "bc_prefill_episodes": 0,
+            "bc_prefill_added_steps": 0,
+        }
+
         random.seed(cfg.seed)
         np.random.seed(cfg.seed)
         torch.manual_seed(cfg.seed)
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(cfg.seed)
 
+    def _maybe_start_video(self, epoch: int, *, eval_video: bool = False) -> bool:
+        interval = int(
+            self.cfg.eval_video_interval_epochs if eval_video else self.cfg.video_interval_epochs
+        )
+        if interval <= 0 or (int(epoch) + 1) % interval != 0:
+            return False
+        recorder = getattr(getattr(self.env, "simulator", None), "video_recorder", None)
+        if recorder is None:
+            return False
+        # Keep train and eval clip names distinct even though they share the
+        # simulator recorder/output directory.
+        episode_id = int(epoch) + (1_000_000 if eval_video else 0)
+        self._video_started_at = time.time()
+        recorder.start_recording(episode_id=episode_id)
+        return True
+
+    def _finish_video(self, epoch: int, started: bool, *, eval_video: bool = False) -> str | None:
+        del epoch, eval_video
+        if not started:
+            return None
+        recorder = getattr(getattr(self.env, "simulator", None), "video_recorder", None)
+        if recorder is None:
+            return None
+        if recorder.is_recording:
+            recorder.stop_recording()
+        video_dir = self.output_dir / "videos"
+        candidates = list(video_dir.glob("*.mp4")) if video_dir.is_dir() else []
+        if not candidates:
+            return None
+        started_at = float(getattr(self, "_video_started_at", 0.0)) - 2.0
+        fresh = [path for path in candidates if path.stat().st_mtime >= started_at]
+        return str(max(fresh or candidates, key=lambda path: path.stat().st_mtime))
+
     def prefill_from_bc(self) -> int:
         target = min(int(self.cfg.bc_prefill_steps), int(self.cfg.buffer_capacity))
+        self.prefill_stats["bc_prefill_target_steps"] = target
         if target <= 0:
             return 0
         dataset = hydra.utils.instantiate(self.student_cfg.task.dataset)
@@ -97,8 +164,14 @@ class DAggerTrainer:
         candidate_ids = sorted(
             getattr(dataset, "_train_episode_ids", range(len(dataset.episodes)))
         )
+        self.prefill_stats["offline_dataset_train_episodes"] = len(candidate_ids)
+        self.prefill_stats["offline_dataset_train_steps"] = sum(
+            int(dataset.episodes[int(episode_id)]["actions"].shape[0])
+            for episode_id in candidate_ids
+        )
         random.Random(self.cfg.seed).shuffle(candidate_ids)
         added = 0
+        added_episodes = 0
         for episode_id in candidate_ids:
             if added >= target:
                 break
@@ -116,8 +189,11 @@ class DAggerTrainer:
                 "expert_action": np.clip(actions, *self.action_clip),
                 "action_loss_mask": mask,
             }
-            added += self.replay.add_episode(episode)
+            added += self.replay.add_episode(episode, provenance="offline")
+            added_episodes += 1
         del dataset
+        self.prefill_stats["bc_prefill_episodes"] = added_episodes
+        self.prefill_stats["bc_prefill_added_steps"] = added
         return added
 
     def _expert_action(self, obs: dict[str, torch.Tensor]) -> torch.Tensor | None:
@@ -144,14 +220,637 @@ class DAggerTrainer:
         values[env_ids] = (uniform * (selected_max.float() + 1.0)).long()
         return values
 
-    def collect_epoch(self, epoch: int) -> dict[str, float | int]:
-        self.student_model.eval()
+    def _reset_round(self, *, evaluating: bool) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+        """Reset the complete vector for one collection/evaluation round.
+
+        Collection rounds must invalidate the command's cached trajectory batch
+        before reset so augmentation, validation, and invalid-candidate
+        replacement are rerun for every epoch. Evaluation also gets a fresh
+        reset, but the command sees ``is_evaluating`` and therefore uses exact
+        source references with no trajectory augmentation/validation. The
+        configured reset-state noise remains enabled for eval.
+        """
         env = self.env
-        env.set_is_evaluating()
+        env.set_is_evaluating(evaluating)
+        motion = env.command_manager.get_state("motion_command")
+        if motion is not None and hasattr(motion, "prepare_new_trajectory_batch"):
+            motion.prepare_new_trajectory_batch()
+
+        # WholeBodyTrackingManager.reset_all() performs the full trajectory
+        # validation pass when collecting. Rebuild observations without its
+        # bootstrap action, matching the standalone collection contract.
+        env.reset_all()
         all_env_ids = torch.arange(env.num_envs, device=self.device, dtype=torch.long)
         obs = refresh_observations_after_manual_reset(env, all_env_ids)
-        episode_start_steps, _, motion_ends = self.state_builder.motion_bounds()
+        stats = dict(getattr(motion, "trajectory_validation_stats", {})) if motion is not None else {}
+        return obs, stats
 
+    def collect_epoch(self, epoch: int) -> dict[str, Any]:
+        """Collect synchronized vector rounds like play_collect_data_with_pc.py.
+
+        Every environment contributes at most one completed rollout per round.
+        If the transition quota is still short, the complete vector receives a
+        newly sampled trajectory batch and starts another round. DAgger only
+        changes action selection and stores the RL expert action as the label.
+        """
+        self.student_model.eval()
+        env = self.env
+        all_env_ids = torch.arange(env.num_envs, device=self.device, dtype=torch.long)
+
+        half_half_expert_mask = torch.zeros(
+            env.num_envs, device=self.device, dtype=torch.bool
+        )
+        if self.cfg.rollout_mode == "half_half":
+            half_half_expert_mask[: env.num_envs // 2] = True
+        half_half_student_count = int((~half_half_expert_mask).sum().item())
+        expert_env_count = int(half_half_expert_mask.sum().item())
+
+        schedule_epoch = max(int(epoch), 0)
+        expert_probability = (
+            float(half_half_expert_mask.float().mean().item())
+            if self.cfg.rollout_mode == "half_half"
+            else self.cfg.expert_probability(schedule_epoch)
+        )
+        target_steps = int(
+            self.cfg.collect_steps_before_training
+            if epoch < 0 and self.cfg.collect_steps_before_training is not None
+            else self.cfg.steps_per_epoch
+        )
+        if self.cfg.rollout_mode == "half_half":
+            expert_target_steps = (
+                target_steps * expert_env_count // max(env.num_envs, 1)
+            )
+            student_target_steps = target_steps - expert_target_steps
+        else:
+            expert_target_steps = 0
+            student_target_steps = 0
+
+        saved_steps = 0
+        saved_episodes = 0
+        saved_controller_steps: dict[str, int] = defaultdict(int)
+        saved_controller_episodes: dict[str, int] = defaultdict(int)
+        discarded_episodes = 0
+        discarded_steps = 0
+        expert_exec_count = 0
+        executed_count = 0
+        completed_rounds = 0
+        round_summaries: list[dict[str, Any]] = []
+        trajectory_validation_stats: dict[str, Any] = {}
+        sim_steps = 0
+
+        # Match the standalone collector's implicit estimate. When no explicit
+        # limit is supplied, this display/safety estimate is extended by one
+        # complete motion wave whenever another synchronized round is needed.
+        obs, trajectory_validation_stats = self._reset_round(evaluating=False)
+        _, initial_motion_starts, initial_motion_ends = self.state_builder.motion_bounds()
+        initial_lengths = initial_motion_ends - initial_motion_starts
+        max_motion_length = int(initial_lengths.max().item())
+        steps_per_round_estimate = 0.5 * float(initial_lengths.sum().item())
+        estimated_rounds = max(
+            1,
+            int(np.ceil(target_steps / steps_per_round_estimate))
+            if steps_per_round_estimate > 0
+            else 1,
+        )
+        explicit_max_sim_steps = self.cfg.max_sim_steps_per_epoch
+        max_steps_limit = (
+            int(explicit_max_sim_steps)
+            if explicit_max_sim_steps is not None
+            else estimated_rounds * max_motion_length
+        )
+        video_started = self._maybe_start_video(epoch)
+        if video_started:
+            max_steps_limit = max(max_steps_limit, int(self.cfg.video_steps))
+        pbar = tqdm(
+            total=max_steps_limit,
+            desc=f"DAgger collect epoch {epoch}",
+            leave=False,
+        )
+
+        collection_complete = False
+        while not collection_complete:
+            episode_start_steps, _, _ = self.state_builder.motion_bounds()
+            initial_obs, _, _ = self.state_builder.build(
+                episode_start_steps=episode_start_steps,
+                build_conditions=False,
+            )
+            obs_history = {
+                key: value.unsqueeze(1)
+                .expand(-1, self.n_obs_steps, *value.shape[1:])
+                .clone()
+                for key, value in initial_obs.items()
+            }
+            episode_buffers = [defaultdict(list) for _ in range(env.num_envs)]
+            episode_steps = torch.zeros(
+                env.num_envs, device=self.device, dtype=torch.long
+            )
+            round_finished = torch.zeros(
+                env.num_envs, device=self.device, dtype=torch.bool
+            )
+            takeover_steps = torch.zeros_like(episode_steps)
+            if self.cfg.use_student_prefix_expert_takeover:
+                takeover_steps = self._sample_takeover_steps(all_env_ids)
+
+            while not bool(torch.all(round_finished).item()):
+                if (
+                    explicit_max_sim_steps is not None
+                    and sim_steps >= int(explicit_max_sim_steps)
+                ):
+                    break
+                pre_motion_steps, _, pre_motion_ends = self.state_builder.motion_bounds()
+                current_obs, policy_cond, future_cond = self.state_builder.build(
+                    episode_start_steps=episode_start_steps,
+                )
+                actual_condition_pc = (
+                    self.state_builder.build_actual_object_condition_pointcloud()
+                    if self.cfg.use_actual_object_condition
+                    else None
+                )
+                for key, value in current_obs.items():
+                    obs_history[key] = torch.cat(
+                        [obs_history[key][:, 1:], value.unsqueeze(1)], dim=1
+                    )
+
+                with torch.inference_mode():
+                    expert_action = self._expert_action(obs)
+                    student_result = self.student_model.predict_action(
+                        obs_history, policy_cond, future_cond
+                    )
+                    student_action = student_result["action"][:, 0].detach()
+
+                if self.cfg.use_student_prefix_expert_takeover:
+                    use_expert = episode_steps >= takeover_steps
+                elif self.cfg.rollout_mode == "half_half":
+                    use_expert = half_half_expert_mask
+                elif self.cfg.rollout_mode == "pure_student":
+                    use_expert = torch.zeros(
+                        env.num_envs, device=self.device, dtype=torch.bool
+                    )
+                elif expert_action is not None:
+                    use_expert = (
+                        torch.rand(env.num_envs, device=self.device)
+                        < expert_probability
+                    )
+                else:
+                    use_expert = torch.zeros(
+                        env.num_envs, device=self.device, dtype=torch.bool
+                    )
+                if expert_action is None:
+                    executed_action = student_action
+                    label_action = student_action
+                else:
+                    executed_action = torch.where(
+                        use_expert.unsqueeze(-1), expert_action, student_action
+                    )
+                    label_action = expert_action
+
+                active_before_step = ~round_finished
+                condition_index = self.n_obs_steps - 1
+                for env_id in active_before_step.nonzero(
+                    as_tuple=False
+                ).flatten().detach().cpu().tolist():
+                    buffer = episode_buffers[env_id]
+                    for key, value in current_obs.items():
+                        buffer[key].append(value[env_id].detach().cpu().numpy())
+                    for key, value in policy_cond.items():
+                        if key == "condition_pointcloud" and actual_condition_pc is not None:
+                            value = actual_condition_pc.unsqueeze(1).expand(
+                                -1, policy_cond[key].shape[1], -1, -1
+                            )
+                        buffer[key].append(
+                            value[env_id, condition_index].detach().cpu().numpy()
+                        )
+                    buffer["expert_action"].append(
+                        label_action[env_id].detach().cpu().numpy()
+                    )
+                    buffer["action_loss_mask"].append(
+                        np.ones((self.action_dim,), dtype=np.float32)
+                    )
+
+                obs, _, dones, extras = env.step({"actions": executed_action})
+                del extras, future_cond
+                episode_steps[active_before_step] += 1
+                expert_exec_count += int(
+                    (use_expert & active_before_step).sum().item()
+                )
+                executed_count += int(active_before_step.sum().item())
+                motion_ended = pre_motion_steps + 1 >= pre_motion_ends
+                round_finished |= (dones.bool() | motion_ended.bool())
+                sim_steps += 1
+                pbar.update(1)
+                pbar.set_postfix(
+                    round=completed_rounds,
+                    saved=saved_steps,
+                    active=int((~round_finished).sum().item()),
+                )
+
+            if not bool(torch.all(round_finished).item()):
+                break
+
+            round_saved_steps = 0
+            round_saved_episodes = 0
+            round_discarded_episodes = 0
+            # Evaluate a complete vector round together, preferring longer
+            # candidates near the quota. Unlike the offline collector, DAgger
+            # intentionally keeps early failures: only a fixed sanity minimum
+            # is applied after actual-condition/action time alignment.
+            candidate_order = sorted(
+                range(env.num_envs),
+                key=lambda env_id: -len(
+                    episode_buffers[env_id].get("expert_action", [])
+                ),
+            )
+            for env_id in candidate_order:
+                raw_length = len(episode_buffers[env_id].get("expert_action", []))
+                raw_episode = {
+                    field: np.stack(values)
+                    for field, values in episode_buffers[env_id].items()
+                }
+                episode = (
+                    align_online_actual_object_condition(
+                        raw_episode,
+                        timestep_offset=(
+                            self.state_builder.contract.object_condition_timestep_offset
+                        ),
+                    )
+                    if self.cfg.use_actual_object_condition
+                    else raw_episode
+                )
+                length = len(episode["expert_action"])
+                if length < int(self.cfg.min_episode_len_to_save):
+                    discarded_episodes += 1
+                    discarded_steps += raw_length
+                    round_discarded_episodes += 1
+                    continue
+
+                if self.cfg.rollout_mode == "half_half":
+                    rollout_controller = (
+                        "expert"
+                        if bool(half_half_expert_mask[env_id].item())
+                        else "student"
+                    )
+                    controller_target = (
+                        expert_target_steps
+                        if rollout_controller == "expert"
+                        else student_target_steps
+                    )
+                    remaining_controller_steps = max(
+                        controller_target
+                        - saved_controller_steps[rollout_controller],
+                        0,
+                    )
+                    if remaining_controller_steps <= 0:
+                        continue
+                    if length > remaining_controller_steps:
+                        # Never create a sub-sanity fragment only to hit the
+                        # scalar quota exactly. Keep at least one valid
+                        # 10-step segment; this can overshoot by at most 9.
+                        keep_steps = max(
+                            remaining_controller_steps,
+                            int(self.cfg.min_episode_len_to_save),
+                        )
+                        episode = {
+                            field: values[:keep_steps].copy()
+                            for field, values in episode.items()
+                        }
+                        length = min(length, keep_steps)
+                elif self.cfg.rollout_mode == "pure_student":
+                    rollout_controller = "student"
+                    remaining_steps = max(target_steps - saved_steps, 0)
+                    if remaining_steps <= 0:
+                        continue
+                    if length > remaining_steps:
+                        keep_steps = max(
+                            remaining_steps,
+                            int(self.cfg.min_episode_len_to_save),
+                        )
+                        episode = {
+                            field: values[:keep_steps].copy()
+                            for field, values in episode.items()
+                        }
+                        length = min(length, keep_steps)
+                else:
+                    rollout_controller = "mixed"
+                    remaining_steps = max(target_steps - saved_steps, 0)
+                    if remaining_steps <= 0:
+                        continue
+                    if length > remaining_steps:
+                        keep_steps = max(
+                            remaining_steps,
+                            int(self.cfg.min_episode_len_to_save),
+                        )
+                        episode = {
+                            field: values[:keep_steps].copy()
+                            for field, values in episode.items()
+                        }
+                        length = min(length, keep_steps)
+
+                added_steps = self.replay.add_episode(
+                    episode,
+                    provenance="online",
+                    rollout_controller=rollout_controller,
+                )
+                saved_steps += added_steps
+                round_saved_steps += added_steps
+                saved_controller_steps[rollout_controller] += added_steps
+                saved_controller_episodes[rollout_controller] += 1
+                saved_episodes += 1
+                round_saved_episodes += 1
+
+            completed_rounds += 1
+            round_summaries.append(
+                {
+                    "round": completed_rounds - 1,
+                    "saved_episodes": round_saved_episodes,
+                    "saved_steps": round_saved_steps,
+                    "discarded_episodes": round_discarded_episodes,
+                    "sim_step_end": sim_steps,
+                    "trajectory_validation_stats": trajectory_validation_stats,
+                }
+            )
+            if round_saved_episodes == 0:
+                raise RuntimeError(
+                    "DAgger synchronized collection round produced no rollout "
+                    "meeting min_episode_len_to_save="
+                    f"{self.cfg.min_episode_len_to_save}"
+                )
+
+            if self.cfg.rollout_mode == "half_half":
+                collection_complete = (
+                    saved_controller_steps["expert"] >= expert_target_steps
+                    and saved_controller_steps["student"] >= student_target_steps
+                )
+            else:
+                collection_complete = saved_steps >= target_steps
+            if collection_complete:
+                break
+            if (
+                explicit_max_sim_steps is not None
+                and sim_steps >= int(explicit_max_sim_steps)
+            ):
+                break
+
+            # Exact run_collect_with_pc_box behavior between rounds: invalidate
+            # the cached reference batch, reset the complete vector, and obtain
+            # new trajectory augmentation/reset-state samples.
+            obs, trajectory_validation_stats = self._reset_round(evaluating=False)
+            if explicit_max_sim_steps is None:
+                max_steps_limit = sim_steps + max_motion_length
+                pbar.total = max_steps_limit
+                pbar.refresh()
+
+        pbar.close()
+        if self.cfg.rollout_mode == "half_half":
+            collection_complete = (
+                saved_controller_steps["expert"] >= expert_target_steps
+                and saved_controller_steps["student"] >= student_target_steps
+            )
+        else:
+            collection_complete = saved_steps >= target_steps
+        if not collection_complete:
+            raise RuntimeError(
+                "DAgger collection hit max_sim_steps_per_epoch before filling "
+                "its transition budget: "
+                f"target={target_steps}, saved={saved_steps}, "
+                f"expert={saved_controller_steps['expert']}/{expert_target_steps}, "
+                f"student={saved_controller_steps['student']}/{student_target_steps}, "
+                f"max_sim_steps={explicit_max_sim_steps}. Increase "
+                "MAX_SIM_STEPS_PER_EPOCH or inspect short/failed episodes."
+            )
+        video_path = self._finish_video(epoch, video_started)
+        validation_scalars = {
+            f"trajectory_validation_{key}": value
+            for key, value in trajectory_validation_stats.items()
+            if isinstance(value, (int, float))
+            and key in {
+                "initial_valid",
+                "initial_invalid",
+                "replaced",
+                "recovered_by_resampling",
+                "final_valid",
+            }
+        }
+        return {
+            "collected_steps": saved_steps,
+            "saved_episodes": saved_episodes,
+            "discarded_episodes": discarded_episodes,
+            "discarded_steps": discarded_steps,
+            "collection_rounds_completed": completed_rounds,
+            "collection_round_summaries": round_summaries,
+            "collection_sim_steps": sim_steps,
+            "min_episode_len_to_save": int(self.cfg.min_episode_len_to_save),
+            "trajectory_validation_stats": trajectory_validation_stats,
+            **validation_scalars,
+            "expert_probability": expert_probability,
+            "expert_execution_fraction": (
+                expert_exec_count / executed_count if executed_count else 0.0
+            ),
+            "expert_rollout_envs": int(half_half_expert_mask.sum().item()),
+            "student_rollout_envs": half_half_student_count,
+            "collection_expert_rollout_steps": int(
+                saved_controller_steps["expert"]
+            ),
+            "collection_student_rollout_steps": int(
+                saved_controller_steps["student"]
+            ),
+            "collection_expert_rollout_episodes": int(
+                saved_controller_episodes["expert"]
+            ),
+            "collection_student_rollout_episodes": int(
+                saved_controller_episodes["student"]
+            ),
+            "replay_source": (
+                "fresh_current_round_expert_and_student_envs_only"
+                if self.cfg.rollout_mode == "half_half"
+                else "all_envs"
+            ),
+            "executed_actions": executed_count,
+            "video_path": video_path,
+        }
+
+    def update_student(self, new_steps: int) -> dict[str, float | int]:
+        if len(self.replay) < max(self.cfg.batch_size, self.cfg.min_buffer_size_before_training):
+            return {
+                "num_update_batches": 0,
+                "num_train_samples": 0,
+            }
+        if self.cfg.rollout_mode == "half_half":
+            candidates = self.replay.window_candidates(
+                horizon=self.horizon,
+                n_obs_steps=self.n_obs_steps,
+                n_action_steps=self.n_action_steps,
+                future_cond_offsets=self.future_cond_offsets,
+            )
+            if not candidates:
+                raise RuntimeError("Fresh half_half collection has no trainable windows")
+            batch_windows: list[list[tuple[int, int]]] = []
+            window_rng = random.Random(
+                int(self.cfg.seed) + 1_000_003 * int(self.global_step + 1)
+            )
+            for _ in range(int(self.cfg.train_passes_per_collection)):
+                shuffled = list(candidates)
+                window_rng.shuffle(shuffled)
+                batch_windows.extend(
+                    shuffled[start : start + int(self.cfg.batch_size)]
+                    for start in range(0, len(shuffled), int(self.cfg.batch_size))
+                )
+            num_batches = len(batch_windows)
+            train_sampling = "fresh_collection_no_replacement"
+        else:
+            # Compatibility path for the older cumulative replay modes.
+            num_batches = max(
+                1,
+                int(
+                    (int(new_steps) / int(self.cfg.batch_size))
+                    * float(self.cfg.update_batches_ratio)
+                ),
+            )
+            batch_windows = [None] * num_batches
+            train_sampling = "cumulative_replay_with_replacement"
+        self.student_model.train()
+        losses: list[float] = []
+        action_mses: list[float] = []
+        controller_bc_loss_sums: dict[str, float] = defaultdict(float)
+        controller_action_mse_sums: dict[str, float] = defaultdict(float)
+        controller_sample_counts: dict[str, int] = defaultdict(int)
+        sampled_offline_windows = 0
+        sampled_online_windows = 0
+        for selected_windows in tqdm(
+            batch_windows, desc="DAgger update", leave=False
+        ):
+            this_batch_size = (
+                len(selected_windows)
+                if selected_windows is not None
+                else int(self.cfg.batch_size)
+            )
+            batch = self.replay.sample_batch(
+                this_batch_size,
+                horizon=self.horizon,
+                n_obs_steps=self.n_obs_steps,
+                n_action_steps=self.n_action_steps,
+                future_cond_offsets=self.future_cond_offsets,
+                action_clip=self.action_clip,
+                device=self.device,
+                return_provenance=True,
+                return_rollout_controller=True,
+                windows=selected_windows,
+            )
+            provenance = batch.pop("_provenance")
+            rollout_controllers = batch.pop("_rollout_controller")
+            sampled_offline_windows += sum(source == "offline" for source in provenance)
+            sampled_online_windows += sum(source == "online" for source in provenance)
+            loss, loss_info = self.student_model.compute_loss(batch)
+            loss_per_sample = loss_info.get("bc_loss_per_sample")
+            self.optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            self.optimizer.step()
+            if self.ema is not None:
+                self.ema.step(self.student_model)
+            losses.append(float(loss.detach().item()))
+
+            # Match the regular DP3 distillation logger: this is the action
+            # prediction MSE in the original action space, distinct from the
+            # diffusion/noise BC loss above.
+            was_training = self.student_model.training
+            self.student_model.eval()
+            with torch.inference_mode():
+                predicted = self.student_model.predict_action(
+                    batch["obs"], batch["cond"], batch.get("future_cond")
+                )["action_pred"]
+                target = batch["action"]
+                action_mses.append(float(F.mse_loss(predicted, target).item()))
+                action_mse_per_sample = F.mse_loss(
+                    predicted, target, reduction="none"
+                ).reshape(predicted.shape[0], -1).mean(dim=1)
+                for controller in ("expert", "student", "mixed", "offline"):
+                    indices = [
+                        index
+                        for index, value in enumerate(rollout_controllers)
+                        if value == controller
+                    ]
+                    if not indices:
+                        continue
+                    index_tensor = torch.as_tensor(
+                        indices, device=self.device, dtype=torch.long
+                    )
+                    controller_sample_counts[controller] += len(indices)
+                    controller_action_mse_sums[controller] += float(
+                        action_mse_per_sample.index_select(
+                            0, index_tensor
+                        ).sum().item()
+                    )
+
+                    if isinstance(loss_per_sample, torch.Tensor):
+                        controller_bc_loss_sums[controller] += float(
+                            loss_per_sample.index_select(
+                                0, index_tensor
+                            ).sum().item()
+                        )
+            if was_training:
+                self.student_model.train()
+
+            self.global_step += 1
+        mean_loss = float(np.mean(losses))
+        mean_action_mse = float(np.mean(action_mses))
+        metrics = {
+            "num_update_batches": num_batches,
+            "train_sampling": train_sampling,
+            "train_passes_per_collection": (
+                int(self.cfg.train_passes_per_collection)
+                if self.cfg.rollout_mode == "half_half"
+                else float("nan")
+            ),
+            "fresh_trainable_windows": (
+                len(candidates)
+                if self.cfg.rollout_mode == "half_half"
+                else float("nan")
+            ),
+            "num_train_samples": sampled_offline_windows + sampled_online_windows,
+            "train_online_fraction": sampled_online_windows
+            / max(sampled_offline_windows + sampled_online_windows, 1),
+            # Keep the existing OHM/DP3 names and expose short aliases for a
+            # dashboard that compares DAgGER directly with GR00T BC curves.
+            "train_loss": mean_loss,
+            "train_action_mse_error": mean_action_mse,
+            "bc_loss": mean_loss,
+            "action_mse": mean_action_mse,
+        }
+        if sampled_offline_windows > 0:
+            metrics["train_offline_windows"] = sampled_offline_windows
+        if sampled_online_windows > 0:
+            metrics["train_online_windows"] = sampled_online_windows
+        # Only emit controller-specific metrics for sources that actually
+        # participated in this update.  In half_half, mixed is structurally
+        # absent; with BC_PREFILL_STEPS=0, offline is absent. Logging NaN for
+        # those inactive categories pollutes TensorBoard/WandB and suggests a
+        # numerical failure even though no denominator exists.
+        for controller in ("expert", "student", "mixed", "offline"):
+            count = int(controller_sample_counts.get(controller, 0))
+            if count <= 0:
+                continue
+            metrics[f"train_{controller}_rollout_windows"] = count
+            metrics[f"bc_loss/{controller}_rollout"] = (
+                controller_bc_loss_sums[controller] / count
+            )
+            metrics[f"action_mse/{controller}_rollout"] = (
+                controller_action_mse_sums[controller] / count
+            )
+        return metrics
+
+    def evaluate_student(self, epoch: int) -> dict[str, float | int | str | None]:
+        """Run an independent closed-loop rollout with the student only.
+
+        This path intentionally does not query the expert and never writes to
+        the DAgGER replay. It mirrors the RL evaluator's completion taxonomy:
+        motion_end is success, non-timeout termination is bad tracking, and a
+        timeout is counted separately.
+        """
+        env = self.env
+        was_training = self.student_model.training
+        self.student_model.eval()
+        _, _ = self._reset_round(evaluating=True)
+        all_env_ids = torch.arange(env.num_envs, device=self.device, dtype=torch.long)
+        episode_start_steps, _, motion_ends = self.state_builder.motion_bounds()
         initial_obs, _, _ = self.state_builder.build(
             episode_start_steps=episode_start_steps,
             build_conditions=False,
@@ -160,171 +859,169 @@ class DAggerTrainer:
             key: value.unsqueeze(1).expand(-1, self.n_obs_steps, *value.shape[1:]).clone()
             for key, value in initial_obs.items()
         }
-        episode_buffers = [defaultdict(list) for _ in range(env.num_envs)]
-        episode_steps = torch.zeros(env.num_envs, device=self.device, dtype=torch.long)
-        takeover_steps = torch.zeros_like(episode_steps)
-        if self.cfg.use_student_prefix_expert_takeover:
-            takeover_steps = self._sample_takeover_steps(all_env_ids)
 
-        expert_probability = self.cfg.expert_probability(epoch)
-        target_steps = int(self.cfg.steps_per_epoch)
+        current_rewards = torch.zeros(env.num_envs, device=self.device)
+        current_lengths = torch.zeros(env.num_envs, dtype=torch.long, device=self.device)
+        reference_lengths = (motion_ends - episode_start_steps).clamp_min(1)
+        metric_sums: dict[str, torch.Tensor] = {}
+        episode_metric_values: dict[str, list[float]] = defaultdict(list)
+        episode_rewards: list[float] = []
+        episode_lengths: list[int] = []
+        episode_reference_lengths: list[int] = []
+        episode_success: list[float] = []
+        reason_counts = {"bad_tracking": 0, "timeout": 0, "motion_end": 0}
+
+        video_started = self._maybe_start_video(epoch, eval_video=True)
         max_motion_length = int((motion_ends - episode_start_steps).max().item())
-        max_sim_steps = self.cfg.max_sim_steps_per_epoch
-        if max_sim_steps is None:
-            max_sim_steps = max(max_motion_length, 3 * max(1, target_steps // env.num_envs))
+        target_episodes = int(self.cfg.eval_num_episodes)
+        max_steps = max_motion_length * max(2, int(np.ceil(target_episodes / env.num_envs)) + 1)
 
-        saved_steps = 0
-        saved_episodes = 0
-        discarded_episodes = 0
-        expert_exec_count = 0
-        executed_count = 0
-        pbar = tqdm(total=max_sim_steps, desc=f"DAgger collect epoch {epoch}", leave=False)
-        for _ in range(max_sim_steps):
-            if saved_steps >= target_steps:
-                break
-            pbar.update(1)
+        error_name_map = {
+            "motion/error_ref_pos": "ref_pos_error",
+            "motion/error_ref_rot": "ref_rot_error",
+            "motion/error_ref_lin_vel": "ref_lin_vel_error",
+            "motion/error_ref_ang_vel": "ref_ang_vel_error",
+            "motion/error_body_pos": "body_pos_error",
+            "motion/error_body_rot": "body_rot_error",
+            "motion/error_body_lin_vel": "body_lin_vel_error",
+            "motion/error_body_ang_vel": "body_ang_vel_error",
+            "motion/error_joint_pos": "joint_pos_error",
+            "motion/error_joint_vel": "joint_vel_error",
+
+
+        }
+
+        for _ in tqdm(range(max_steps), desc="DAgger student eval", leave=False):
             pre_motion_steps, _, pre_motion_ends = self.state_builder.motion_bounds()
             current_obs, policy_cond, future_cond = self.state_builder.build(
                 episode_start_steps=episode_start_steps,
+                use_actual_object_condition=False,
             )
             for key, value in current_obs.items():
                 obs_history[key] = torch.cat(
                     [obs_history[key][:, 1:], value.unsqueeze(1)], dim=1
                 )
 
+            motion_command = env.command_manager.get_state("motion_command")
+            motion_command.update_metrics()
+            step_metrics: dict[str, torch.Tensor] = {}
+            for key, value in getattr(motion_command, "metrics", {}).items():
+                if not isinstance(value, torch.Tensor) or value.ndim == 0:
+                    continue
+                if value.shape[0] != env.num_envs:
+                    continue
+                step_metrics[key] = value.reshape(env.num_envs, -1).mean(dim=1)
+                if key not in metric_sums:
+                    metric_sums[key] = torch.zeros(env.num_envs, device=self.device)
+                metric_sums[key] += step_metrics[key]
+
             with torch.inference_mode():
-                expert_action = self._expert_action(obs)
                 student_result = self.student_model.predict_action(
                     obs_history, policy_cond, future_cond
                 )
-                student_action = student_result["action"][:, 0].detach()
-
-            if self.cfg.use_student_prefix_expert_takeover:
-                use_expert = episode_steps >= takeover_steps
-            elif expert_action is not None:
-                use_expert = torch.rand(env.num_envs, device=self.device) < expert_probability
-            else:
-                use_expert = torch.zeros(env.num_envs, device=self.device, dtype=torch.bool)
-            if expert_action is None:
-                executed_action = student_action
-                label_action = student_action
-            else:
-                executed_action = torch.where(
-                    use_expert.unsqueeze(-1), expert_action, student_action
-                )
-                # Standard DAgger invariant: every visited state keeps the expert
-                # action as its label, regardless of which policy was executed.
-                label_action = expert_action
-
-            # Store the condition corresponding to the current action index.
-            condition_index = self.n_obs_steps - 1
-            for env_id in range(env.num_envs):
-                buffer = episode_buffers[env_id]
-                for key, value in current_obs.items():
-                    buffer[key].append(value[env_id].detach().cpu().numpy())
-                for key, value in policy_cond.items():
-                    buffer[key].append(
-                        value[env_id, condition_index].detach().cpu().numpy()
-                    )
-                buffer["expert_action"].append(
-                    label_action[env_id].detach().cpu().numpy()
-                )
-                buffer["action_loss_mask"].append(
-                    np.ones((self.action_dim,), dtype=np.float32)
-                )
-
-            obs, _, dones, extras = env.step({"actions": executed_action})
-            episode_steps += 1
-            expert_exec_count += int(use_expert.sum().item())
-            executed_count += int(env.num_envs)
+            student_action = student_result["action"][:, 0].detach()
+            obs, rewards, dones, extras = env.step({"actions": student_action})
+            del obs
+            rewards = rewards.reshape(-1)
+            dones = dones.reshape(-1).bool()
+            current_rewards += rewards
+            current_lengths += 1
 
             motion_ended = pre_motion_steps + 1 >= pre_motion_ends
-            rollout_done = dones.bool() | motion_ended.bool()
-            done_ids = rollout_done.nonzero(as_tuple=False).flatten()
-            for env_id in done_ids.detach().cpu().tolist():
-                buffer = episode_buffers[env_id]
-                length = len(buffer["expert_action"])
-                if length >= int(self.cfg.min_episode_len_to_save):
-                    episode = {
-                        field: np.stack(values)
-                        for field, values in buffer.items()
-                    }
-                    saved_steps += self.replay.add_episode(episode)
-                    saved_episodes += 1
-                else:
-                    discarded_episodes += 1
-                episode_buffers[env_id] = defaultdict(list)
+            completed = dones | motion_ended.bool()
+            completed_ids = completed.nonzero(as_tuple=False).flatten()
+            if completed_ids.numel() > 0:
+                timeouts = extras.get("time_outs")
+                for env_id_tensor in completed_ids:
+                    env_id = int(env_id_tensor.item())
+                    # Keep exactly eval_num_episodes in the reported metrics.
+                    # When a clip is being recorded, later completed episodes
+                    # still reset normally but are not added to the score.
+                    if len(episode_rewards) < target_episodes:
+                        if bool(dones[env_id].item()):
+                            is_timeout = (
+                                isinstance(timeouts, torch.Tensor)
+                                and bool(timeouts[env_id].item())
+                            )
+                            reason = "timeout" if is_timeout else "bad_tracking"
+                        else:
+                            reason = "motion_end"
+                        reason_counts[reason] += 1
+                        length = int(current_lengths[env_id].item())
+                        reference_length = int(reference_lengths[env_id].item())
+                        episode_rewards.append(float(current_rewards[env_id].item()))
+                        episode_lengths.append(length)
+                        episode_reference_lengths.append(reference_length)
+                        episode_success.append(float(reason == "motion_end"))
+                        for key, values in metric_sums.items():
+                            values_for_episode = float(values[env_id].item()) / max(length, 1)
+                            episode_metric_values[key].append(values_for_episode)
+                    current_rewards[env_id] = 0.0
+                    current_lengths[env_id] = 0
+                    for values in metric_sums.values():
+                        values[env_id] = 0.0
 
-            manual_reset_ids = (motion_ended.bool() & ~dones.bool()).nonzero(
-                as_tuple=False
-            ).flatten()
-            if manual_reset_ids.numel() > 0:
-                obs = refresh_observations_after_manual_reset(env, manual_reset_ids)
+                manual_reset_ids = (motion_ended & ~dones).nonzero(as_tuple=False).flatten()
+                if manual_reset_ids.numel() > 0:
+                    refresh_observations_after_manual_reset(env, manual_reset_ids)
 
-            if done_ids.numel() > 0:
-                episode_steps[done_ids] = 0
-                current_steps, _, _ = self.state_builder.motion_bounds()
-                episode_start_steps[done_ids] = current_steps[done_ids]
-                if self.cfg.use_student_prefix_expert_takeover:
-                    sampled = self._sample_takeover_steps(done_ids)
-                    takeover_steps[done_ids] = sampled[done_ids]
+                current_steps, current_starts, current_ends = self.state_builder.motion_bounds()
+                episode_start_steps[completed_ids] = current_steps[completed_ids]
+                reference_lengths[completed_ids] = (
+                    current_ends[completed_ids] - current_starts[completed_ids]
+                ).clamp_min(1)
                 reset_obs, _, _ = self.state_builder.build(
                     episode_start_steps=episode_start_steps,
                     build_conditions=False,
                 )
                 for key, value in reset_obs.items():
-                    obs_history[key][done_ids] = value[done_ids].unsqueeze(1).expand(
+                    obs_history[key][completed_ids] = value[completed_ids].unsqueeze(1).expand(
                         -1, self.n_obs_steps, *value.shape[1:]
                     )
-            pbar.set_postfix(saved=saved_steps, buffer=len(self.replay))
-        pbar.close()
-        return {
-            "collected_steps": saved_steps,
-            "saved_episodes": saved_episodes,
-            "discarded_episodes": discarded_episodes,
-            "expert_probability": expert_probability,
-            "expert_execution_fraction": (
-                expert_exec_count / executed_count if executed_count else 0.0
-            ),
-        }
 
-    def update_student(self, new_steps: int) -> dict[str, float | int]:
-        if len(self.replay) < max(self.cfg.batch_size, self.cfg.min_buffer_size_before_training):
-            return {"num_update_batches": 0, "train_loss": float("nan")}
-        # ``update_batches_ratio`` is an update-to-new-data ratio, not a full
-        # replay pass. A full pass would make every epoch progressively more
-        # expensive as the online buffer grows.
-        num_batches = max(
-            1,
-            int(
-                (int(new_steps) / int(self.cfg.batch_size))
-                * float(self.cfg.update_batches_ratio)
+                recorder = getattr(getattr(env, "simulator", None), "video_recorder", None)
+                recording_for_video = (
+                    video_started
+                    and recorder is not None
+                    and recorder.is_recording
+                )
+                if len(episode_rewards) >= target_episodes and not recording_for_video:
+                    break
+
+        video_path = self._finish_video(epoch, video_started, eval_video=True)
+        num_episodes = len(episode_rewards)
+        result: dict[str, float | int | str | None] = {
+            "eval/episodes": num_episodes,
+            "eval/success_rate": float(np.mean(episode_success)) if episode_success else 0.0,
+            "eval/completion_ratio": (
+                float(np.mean([l / max(r, 1) for l, r in zip(episode_lengths, episode_reference_lengths)]))
+                if episode_lengths else 0.0
             ),
-        )
-        self.student_model.train()
-        losses: list[float] = []
-        for _ in tqdm(range(num_batches), desc="DAgger update", leave=False):
-            batch = self.replay.sample_batch(
-                int(self.cfg.batch_size),
-                horizon=self.horizon,
-                n_obs_steps=self.n_obs_steps,
-                n_action_steps=self.n_action_steps,
-                future_cond_offsets=self.future_cond_offsets,
-                action_clip=self.action_clip,
-                device=self.device,
-            )
-            loss, _ = self.student_model.compute_loss(batch)
-            self.optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            self.optimizer.step()
-            if self.ema is not None:
-                self.ema.step(self.student_model)
-            losses.append(float(loss.detach().item()))
-            self.global_step += 1
-        return {
-            "num_update_batches": num_batches,
-            "train_loss": float(np.mean(losses)),
+            "eval/mean_return": float(np.mean(episode_rewards)) if episode_rewards else 0.0,
+            "eval/mean_episode_length": float(np.mean(episode_lengths)) if episode_lengths else 0.0,
+            "eval/bad_tracking_rate": reason_counts["bad_tracking"] / max(num_episodes, 1),
+            "eval/timeout_rate": reason_counts["timeout"] / max(num_episodes, 1),
+            "eval/motion_end_rate": reason_counts["motion_end"] / max(num_episodes, 1),
+            "eval/epoch": int(epoch),
+            "eval/trajectory_randomization": 0.0,
+            "eval/trajectory_validation": 0.0,
         }
+        for key, values in episode_metric_values.items():
+            if not values or key not in error_name_map:
+                continue
+            name = error_name_map[key]
+            result[f"eval/{name}_mean"] = float(np.mean(values))
+            result[f"eval/{name}_p95"] = float(np.percentile(values, 95))
+        if video_path:
+            result["eval/video_path"] = video_path
+
+        eval_log_path = self.output_dir / "eval_metrics.jsonl"
+        with eval_log_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(result) + "\n")
+        print(json.dumps(result, indent=2))
+        if was_training:
+            self.student_model.train()
+        return result
 
     def _save(self, epoch: int, name: str) -> Path:
         return save_student_checkpoint(
@@ -340,26 +1037,126 @@ class DAggerTrainer:
         )
 
     def train(self) -> None:
-        prefilled = self.prefill_from_bc()
-        log_path = self.output_dir / "dagger_log.jsonl"
-        self._save(epoch=-1, name="latest.ckpt")
-        for epoch in range(int(self.cfg.num_epochs)):
-            collection = self.collect_epoch(epoch)
-            update_steps = int(collection["collected_steps"])
-            if epoch == 0:
-                update_steps += prefilled
-            update = self.update_student(update_steps)
-            record = {
-                "epoch": epoch,
-                "global_step": self.global_step,
-                "bc_prefilled_steps": prefilled,
-                **self.replay.summary(),
-                **collection,
-                **update,
-            }
-            with log_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record) + "\n")
-            print(json.dumps(record, indent=2))
-            self._save(epoch=epoch, name="latest.ckpt")
-            if (epoch + 1) % int(self.cfg.checkpoint_every_epochs) == 0:
-                self._save(epoch=epoch, name=f"epoch={epoch + 1:04d}.ckpt")
+        epoch_budget = int(self.cfg.num_epochs)
+        print(f"[DAgger] training epoch budget: {epoch_budget}", flush=True)
+        try:
+            prefilled = self.prefill_from_bc()
+            log_path = self.output_dir / "dagger_log.jsonl"
+            self._save(epoch=-1, name="latest.ckpt")
+
+            def finish_round(
+                *,
+                phase: str,
+                epoch: int,
+                collection: dict[str, Any],
+                update: dict[str, Any],
+                evaluation: dict[str, Any] | None = None,
+            ) -> None:
+                evaluation = evaluation or {}
+                video_path = collection.get("video_path")
+                record = {
+                    "phase": phase,
+                    "epoch": epoch,
+                    "global_step": self.global_step,
+                    **self.replay.summary(),
+                    **collection,
+                    **update,
+                    **evaluation,
+                }
+                if prefilled > 0:
+                    record["bc_prefilled_steps"] = prefilled
+                    record.update(self.prefill_stats)
+                with log_path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(record) + "\n")
+                print(json.dumps(record, indent=2))
+                if self.logger is not None:
+                    log_step = max(self.global_step, epoch + 1)
+                    self.logger.log(record, step=log_step)
+                    if video_path:
+                        self.logger.log_video(
+                            video_path, step=log_step, key="rollout_video"
+                        )
+                    eval_video_path = evaluation.get("eval/video_path")
+                    if isinstance(eval_video_path, str):
+                        self.logger.log_video(
+                            eval_video_path, step=log_step, key="eval_video"
+                        )
+
+            # COLLECT_STEPS_BEFORE_TRAINING is a one-time online bootstrap,
+            # before epoch 0. It is not a per-epoch override for STEPS_PER_EPOCH.
+            bootstrap_steps = self.cfg.collect_steps_before_training
+            if bootstrap_steps is not None and int(bootstrap_steps) > 0:
+                print(
+                    f"[DAgger] bootstrap collection before epoch 0: "
+                    f"{int(bootstrap_steps)} transitions",
+                    flush=True,
+                )
+                if self.cfg.rollout_mode == "half_half":
+                    self.replay.clear()
+                bootstrap_collection = (
+                    self.collection_round(-1, self.replay)
+                    if self.collection_round is not None
+                    else self.collect_epoch(-1)
+                )
+                bootstrap_update = self.update_student(
+                    int(bootstrap_collection["collected_steps"]) + prefilled
+                )
+                finish_round(
+                    phase="bootstrap",
+                    epoch=-1,
+                    collection=bootstrap_collection,
+                    update=bootstrap_update,
+                )
+                self._save(epoch=-1, name="latest.ckpt")
+                if self.cfg.rollout_mode == "half_half":
+                    self.replay.clear()
+
+            for epoch in range(epoch_budget):
+                print(
+                    f"[DAgger] starting epoch {epoch + 1}/{epoch_budget}",
+                    flush=True,
+                )
+                if self.cfg.rollout_mode == "half_half":
+                    # GR00T semantics: train only this round's rollout. No
+                    # episode/window survives from bootstrap or prior epochs.
+                    self.replay.clear()
+                collection = (
+                    self.collection_round(epoch, self.replay)
+                    if self.collection_round is not None
+                    else self.collect_epoch(epoch)
+                )
+                update_steps = int(collection["collected_steps"])
+                if epoch == 0 and bootstrap_steps is None:
+                    update_steps += prefilled
+                update = self.update_student(update_steps)
+                evaluation: dict[str, float | int | str | None] = {}
+                eval_interval = int(self.cfg.eval_interval_epochs)
+                if eval_interval > 0 and (epoch + 1) % eval_interval == 0:
+                    if self.env is None:
+                        raise RuntimeError(
+                            "eval_interval_epochs > 0 requires a dedicated evaluation worker; "
+                            "the simulator-free trainer cannot evaluate in-process"
+                        )
+                    evaluation = self.evaluate_student(epoch)
+                finish_round(
+                    phase="epoch",
+                    epoch=epoch,
+                    collection=collection,
+                    update=update,
+                    evaluation=evaluation,
+                )
+                self._save(epoch=epoch, name="latest.ckpt")
+                if (epoch + 1) % int(self.cfg.checkpoint_every_epochs) == 0:
+                    self._save(epoch=epoch, name=f"epoch={epoch + 1:04d}.ckpt")
+                if self.cfg.rollout_mode == "half_half":
+                    self.replay.clear()
+        except BaseException as exc:
+            print(
+                f"[DAgger] training exited during epoch loop with "
+                f"{type(exc).__name__}: {exc!r}",
+                flush=True,
+            )
+            raise
+        finally:
+            if self.logger is not None:
+                self.logger.close()

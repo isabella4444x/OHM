@@ -522,21 +522,46 @@ def _build_policy_state(
         raise RuntimeError("Failed to build observation_pointcloud from ego camera.")
 
     origins = _env_origins(env)
+    previous_action = getattr(getattr(env, "action_manager", None), "action", None)
+    if not isinstance(previous_action, torch.Tensor):
+        previous_action = torch.zeros(
+            env.num_envs, int(sim.dof_pos.shape[-1]), device=device
+        )
     channels = {
         "robot_body_pos_w": _tensor_to_numpy(_localized_position(sim._rigid_body_pos, origins)),
         "robot_body_quat_w": _tensor_to_numpy(sim._rigid_body_rot),
         "robot_joint_pos": _tensor_to_numpy(sim.dof_pos),
+        "robot_joint_vel": _tensor_to_numpy(sim.dof_vel),
+        "robot_root_state": _tensor_to_numpy(sim.robot_root_states),
+        "previous_action": _tensor_to_numpy(previous_action),
         "reference_body_pos_w": _tensor_to_numpy(_localized_position(motion.body_pos_w, origins)),
         "reference_body_quat_w": _tensor_to_numpy(motion.body_quat_w),
     }
     camera_pose_np = _tensor_to_numpy(camera_pose)
     metadata = _metadata(env, motion)
+    task_cfg = getattr(cfg, "task", None)
+    include_vel = bool(
+        getattr(cfg, "include_vel", getattr(task_cfg, "include_vel", False))
+    )
+    include_prev = bool(
+        getattr(cfg, "include_prev", getattr(task_cfg, "include_prev", False))
+    )
+    dataset_include_vel = bool(student_metadata.get("include_vel", False))
+    dataset_include_prev = bool(student_metadata.get("include_prev", False))
+    if dataset_include_vel != include_vel or dataset_include_prev != include_prev:
+        raise ValueError(
+            "Processed dataset/student dynamics contract mismatch: "
+            f"dataset include_vel/include_prev={dataset_include_vel}/{dataset_include_prev}, "
+            f"student config={include_vel}/{include_prev}. Reprocess or select the matching config."
+        )
     proprio, _ = _build_proprio(
         channels,
         metadata,
         camera_pose_np,
         with_base=with_base,
         relative_pose_to_base=relative_pose_to_base,
+        include_vel=include_vel,
+        include_prev=include_prev,
     )
 
     robot_pos_cam, robot_quat_cam = transform_poses_to_camera(
@@ -622,16 +647,36 @@ def _build_policy_state(
             else:
                 ref_obj_pos_np = _tensor_to_numpy(_localized_position(ref_obj_pos, origins))
                 ref_obj_quat_np = _tensor_to_numpy(ref_obj_quat)
+                object_body_pos = _tensor_to_numpy(
+                    _localized_position(motion.body_pos_w, origins)
+                )
+                object_body_quat = _tensor_to_numpy(motion.body_quat_w)
+                object_base_pos = object_body_pos[:, reference_base_index]
+                object_base_quat = object_body_quat[:, reference_base_index]
                 if ref_obj_pos_np.ndim == 2:
                     ref_obj_pos_np = ref_obj_pos_np[:, None, :]
                 if ref_obj_quat_np.ndim == 2:
                     ref_obj_quat_np = ref_obj_quat_np[:, None, :]
-                obj_pos_condition, obj_quat_condition = transform_poses_to_base_heading(
-                    ref_obj_pos_np,
-                    ref_obj_quat_np,
-                    reference_base_pos,
-                    reference_base_quat,
-                )
+                if relative_pose_to_base:
+                    obj_pos_condition, obj_quat_condition = transform_poses_to_base_heading(
+                        ref_obj_pos_np,
+                        ref_obj_quat_np,
+                        object_base_pos,
+                        object_base_quat,
+                    )
+                else:
+                    object_camera_pose_np = _reference_camera_pose_from_rigid_mount(
+                        current_camera_parent_pos,
+                        current_camera_parent_quat,
+                        camera_pose_np,
+                        object_body_pos[:, reference_camera_parent_index],
+                        object_body_quat[:, reference_camera_parent_index],
+                    )
+                    obj_pos_condition, obj_quat_condition = transform_poses_to_camera(
+                        ref_obj_pos_np,
+                        ref_obj_quat_np,
+                        object_camera_pose_np,
+                    )
                 step_object_pc = build_condition_pointcloud(
                     _as_object_pose(obj_pos_condition, obj_quat_condition),
                     object_mesh_paths,
@@ -1125,7 +1170,16 @@ def main() -> None:
             "targets in pelvis_heading, but the remaining tracked-body positions "
             f"use {motion_remaining_frame!r}. Reprocess and retrain."
         )
-    expected_proprio_dim = 64 if with_base else 57
+    task_cfg = getattr(cfg, "task", None)
+    include_vel = bool(
+        getattr(cfg, "include_vel", getattr(task_cfg, "include_vel", False))
+    )
+    include_prev = bool(
+        getattr(cfg, "include_prev", getattr(task_cfg, "include_prev", False))
+    )
+    expected_proprio_dim = (64 if with_base else 57) + (
+        35 if include_vel else 0
+    ) + (29 if include_prev else 0)
     expected_motion_condition_dim = 62 if with_base else 58
     configured_proprio_dim = _shape_first_dim(cfg, "policy.shape_meta.obs.proprio")
     configured_motion_condition_dim = _shape_first_dim(
@@ -1134,8 +1188,8 @@ def main() -> None:
     if configured_proprio_dim != expected_proprio_dim:
         raise ValueError(
             "Checkpoint proprio shape does not match base-pose contract: "
-            f"with_base={with_base}, configured={configured_proprio_dim}, "
-            f"expected={expected_proprio_dim}"
+            f"with_base={with_base}, include_vel={include_vel}, include_prev={include_prev}, "
+            f"configured={configured_proprio_dim}, expected={expected_proprio_dim}"
         )
     if configured_motion_condition_dim != expected_motion_condition_dim:
         raise ValueError(
@@ -1181,11 +1235,56 @@ def main() -> None:
         "cyan",
     )
 
-    object_condition_timestep_offset = int(student_metadata.get("actual_condition_timestep_offset", 0))
+    uses_actual_condition = bool(
+        student_metadata.get("use_actual_object_condition", False)
+    )
+    object_condition_timestep_offset = int(
+        student_metadata.get(
+            "actual_condition_timestep_offset",
+            1 if uses_actual_condition else 0,
+        )
+    )
     if object_condition_timestep_offset < 0:
         raise ValueError(
             "actual_condition_timestep_offset must be non-negative, got "
             f"{object_condition_timestep_offset}"
+        )
+    if "object_condition_frame_timestep_offset" not in student_metadata:
+        raise ValueError(
+            "Processed student dataset does not declare "
+            "object_condition_frame_timestep_offset. It predates the "
+            "object(t+1) @ pelvis(t+1) contract; reprocess and retrain."
+        )
+    object_condition_frame_timestep_offset = int(
+        student_metadata["object_condition_frame_timestep_offset"]
+    )
+    if object_condition_frame_timestep_offset != object_condition_timestep_offset:
+        raise ValueError(
+            "Object-condition temporal frame mismatch: the policy expects "
+            f"object(t+{object_condition_timestep_offset}) but the processed dataset "
+            f"declares frame(t+{object_condition_frame_timestep_offset}). "
+            "Reprocess and retrain with object(t+1) relative to pelvis(t+1)."
+        )
+    checkpoint_object_offset = OmegaConf.select(
+        cfg, "actual_condition_timestep_offset"
+    )
+    checkpoint_frame_offset = OmegaConf.select(
+        cfg, "object_condition_frame_timestep_offset"
+    )
+    if checkpoint_object_offset is None or checkpoint_frame_offset is None:
+        raise ValueError(
+            "Student checkpoint predates the explicit object(t+1) @ pelvis(t+1) "
+            "contract. Reprocess the offline data and retrain before evaluation."
+        )
+    if int(checkpoint_object_offset) != object_condition_timestep_offset:
+        raise ValueError(
+            "Checkpoint/data object-condition timestep mismatch: "
+            f"checkpoint={checkpoint_object_offset}, data={object_condition_timestep_offset}."
+        )
+    if int(checkpoint_frame_offset) != object_condition_frame_timestep_offset:
+        raise ValueError(
+            "Checkpoint/data object-condition frame-timestep mismatch: "
+            f"checkpoint={checkpoint_frame_offset}, data={object_condition_frame_timestep_offset}."
         )
     obs_total = _shape_first_dim(cfg, "policy.shape_meta.obs.observation_pointcloud")
     robot_total = _shape_first_dim(cfg, "policy.shape_meta.obs.synthetic_robot_pointcloud") or 0
@@ -1984,6 +2083,14 @@ def main() -> None:
                 f"({distribution_rows} env-policy rows)",
                 "green",
             )
+    except BaseException as exc:
+        import traceback
+
+        cprint(
+            f"[EVAL ERROR] {type(exc).__name__}: {exc!r}\n{traceback.format_exc()}",
+            "red",
+        )
+        raise
     finally:
         if video_recorder is not None:
             video_recorder.cleanup()

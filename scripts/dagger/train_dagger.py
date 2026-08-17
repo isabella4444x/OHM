@@ -1,0 +1,868 @@
+#!/usr/bin/env python3
+"""Run synchronous online DAgger for an OHM DP3 student."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable
+from dataclasses import replace
+import json
+import os
+import pickle
+import shutil
+import subprocess
+from pathlib import Path
+import sys
+import tempfile
+
+import torch
+import tyro
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import ohm.rl.config_values.logger as logger_values
+from ohm.collect.play_collect_data_with_pc import _object_mesh_paths
+from ohm.distill.dagger import DAggerConfig, DAggerReplayBuffer
+from ohm.distill.dagger.logging import DAggerLogger
+from ohm.distill.dagger.policy import load_student, make_optimizer
+from ohm.distill.dagger.state import PointCloudContract, PolicyStateBuilder
+from ohm.distill.dagger.trainer import DAggerTrainer
+from ohm.rl.agents.base_algo.base_algo import BaseAlgo
+from ohm.rl.config_types.experiment import ExperimentConfig
+from ohm.rl.config_types.logger import DisabledLoggerConfig
+from ohm.rl.config_types.video import CartesianCameraConfig, FixedCameraConfig, VideoConfig
+from ohm.rl.utils.eval_utils import (
+    CheckpointConfig,
+    init_eval_logging,
+    load_checkpoint,
+    load_saved_experiment_config,
+)
+from ohm.rl.utils.helpers import get_class
+from ohm.rl.utils.sim_utils import close_simulation_app, setup_simulation_environment
+from ohm.rl.utils.tyro_utils import TYRO_CONIFG
+
+
+DEFAULT_ROBOT_PC_PATH = Path(
+    "assets/robots/g1/pointclouds/main_mesh_collision_halfspherehand_links_pc.npz"
+)
+
+
+def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[str]]:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--expert-checkpoint", type=str, default=None)
+    parser.add_argument("--student-checkpoint", type=Path, default=None)
+    parser.add_argument("--student-config-name", default="train_ohm_dp3")
+    parser.add_argument(
+        "--student-override",
+        action="append",
+        default=[],
+        help="Hydra override used only when --student-checkpoint is omitted.",
+    )
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--device", default=None)
+    parser.add_argument("--num-envs", type=int, default=8)
+    parser.add_argument(
+        "--headless", action=argparse.BooleanOptionalAction, default=True
+    )
+    parser.add_argument("--seed", type=int, default=42)
+
+    parser.add_argument("--num-epochs", type=int, default=20)
+    parser.add_argument("--steps-per-epoch", type=int, default=5_000)
+    parser.add_argument(
+        "--collect-steps-before-training",
+        type=int,
+        default=None,
+        help=(
+            "One-time bootstrap online transition budget collected before "
+            "epoch 0. Later epochs use --steps-per-epoch."
+        ),
+    )
+    parser.add_argument("--max-sim-steps-per-epoch", type=int, default=None)
+    parser.add_argument("--num-workers", type=int, default=1,
+                        help="Fresh IsaacSim collection processes per epoch.")
+    parser.add_argument("--worker-device", action="append", default=[],
+                        help="Device per collection worker; may be repeated.")
+    parser.add_argument("--recreate-simulator-each-collection",
+                        action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--collection-trajectory-validation",
+                        action=argparse.BooleanOptionalAction, default=False,
+                        help="Match Vid2Dex collection: augmentation without validation/replacement.")
+    parser.add_argument(
+        "--use-actual-object-condition",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Replace saved online condition PCs with post-step actual object "
+            "conditions. Rollout/eval inference still uses reference conditions."
+        ),
+    )
+    parser.add_argument("--collection-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--collection-output", type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--collection-epoch", type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--rollout-mode",
+        choices=("pure_student", "teacher_mix", "half_half"),
+        default="pure_student",
+        help=(
+            "pure_student: student executes every step and the expert only "
+            "provides labels; teacher_mix: choose expert/student per env and "
+            "step using the scheduled probability; half_half: fixed first "
+            "half of envs execute expert and the remaining envs execute student, "
+            "with both fresh partitions trained and then discarded."
+        ),
+    )
+    parser.add_argument("--expert-prob-start", type=float, default=1.0)
+    parser.add_argument("--expert-prob-end", type=float, default=0.1)
+    parser.add_argument("--expert-prob-decay", type=float, default=0.9)
+    parser.add_argument(
+        "--require-expert-labels",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Disable only for a debugging self-label baseline; standard DAgger requires this.",
+    )
+    parser.add_argument(
+        "--use-student-prefix-expert-takeover",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    parser.add_argument("--takeover-max-prefix-steps", type=int, default=None)
+    parser.add_argument("--takeover-expert-margin-steps", type=int, default=20)
+    parser.add_argument("--buffer-capacity", type=int, default=200_000)
+    parser.add_argument("--bc-prefill-steps", type=int, default=10_000)
+    parser.add_argument("--min-buffer-size-before-training", type=int, default=1_000)
+    parser.add_argument("--min-episode-len-to-save", type=int, default=10)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument(
+        "--train-passes-per-collection",
+        type=int,
+        default=1,
+        help=(
+            "For half_half, number of shuffled no-replacement passes over "
+            "the current fresh collection before it is discarded."
+        ),
+    )
+    parser.add_argument("--update-batches-ratio", type=float, default=1.0)
+    parser.add_argument("--student-lr", type=float, default=8.0e-5)
+    parser.add_argument("--checkpoint-every-epochs", type=int, default=1)
+    parser.add_argument(
+        "--logging-backend",
+        choices=("none", "tensorboard", "wandb", "both"),
+        default="tensorboard",
+        help="Scalar logging backend; TensorBoard is local and WandB is optional.",
+    )
+    parser.add_argument("--wandb-project", default="ohm-dagger")
+    parser.add_argument("--wandb-name", default=None)
+    parser.add_argument("--wandb-entity", default=None)
+    parser.add_argument("--wandb-group", default=None)
+    parser.add_argument(
+        "--wandb-mode", choices=("online", "offline", "disabled"), default="online"
+    )
+    parser.add_argument(
+        "--video-interval-epochs",
+        type=int,
+        default=0,
+        help="Record one rollout every N epochs; 0 disables training-time video.",
+    )
+    parser.add_argument("--video-steps", type=int, default=500)
+    parser.add_argument("--video-width", type=int, default=1280)
+    parser.add_argument("--video-height", type=int, default=720)
+    parser.add_argument(
+        "--video-camera-mode", choices=("cartesian", "fixed"), default="fixed"
+    )
+    parser.add_argument(
+        "--eval-interval-epochs",
+        type=int,
+        default=5,
+        help="Run independent pure-student closed-loop eval every N epochs; 0 disables.",
+    )
+    parser.add_argument("--eval-num-episodes", type=int, default=64)
+    parser.add_argument(
+        "--eval-video-interval-epochs",
+        type=int,
+        default=5,
+        help="Record an eval video every N eval epochs; 0 disables eval video.",
+    )
+
+    parser.add_argument(
+        "--object-pointcloud-path", type=Path, action="append", default=[]
+    )
+    parser.add_argument(
+        "--robot-pointcloud-path", type=Path, default=DEFAULT_ROBOT_PC_PATH
+    )
+    parser.add_argument(
+        "--robot-pointcloud-mode",
+        choices=("hands", "foots", "both", "whole_body"),
+        default="hands",
+    )
+    parser.add_argument("--obs-object-points", type=int, default=1024)
+    parser.add_argument("--obs-robot-points", type=int, default=1024)
+    parser.add_argument("--obs-terrain-points", type=int, default=0)
+    parser.add_argument("--cond-object-points", type=int, default=1024)
+    parser.add_argument("--cond-terrain-points", type=int, default=0)
+    parser.add_argument("--object-condition-timestep-offset", type=int, default=1)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate arguments and print the plan without loading models or Isaac Sim.",
+    )
+    parser.add_argument(
+        "--eval-only",
+        action="store_true",
+        help=(
+            "Run only the independent pure-student closed-loop evaluator; "
+            "do not collect transitions, query the expert, or update the student."
+        ),
+    )
+    return parser.parse_known_args(argv)
+
+
+def build_dagger_config(args: argparse.Namespace) -> DAggerConfig:
+    cfg = DAggerConfig(
+        num_epochs=args.num_epochs,
+        steps_per_epoch=args.steps_per_epoch,
+        collect_steps_before_training=args.collect_steps_before_training,
+        max_sim_steps_per_epoch=args.max_sim_steps_per_epoch,
+        num_workers=args.num_workers,
+        worker_devices=tuple(args.worker_device),
+        recreate_simulator_each_collection=args.recreate_simulator_each_collection,
+        collection_trajectory_validation=args.collection_trajectory_validation,
+        use_actual_object_condition=args.use_actual_object_condition,
+        rollout_mode=args.rollout_mode,
+        expert_prob_start=args.expert_prob_start,
+        expert_prob_end=args.expert_prob_end,
+        expert_prob_decay=args.expert_prob_decay,
+        require_expert_labels=args.require_expert_labels,
+        use_student_prefix_expert_takeover=args.use_student_prefix_expert_takeover,
+        takeover_max_prefix_steps=args.takeover_max_prefix_steps,
+        takeover_expert_margin_steps=args.takeover_expert_margin_steps,
+        buffer_capacity=args.buffer_capacity,
+        bc_prefill_steps=args.bc_prefill_steps,
+        min_buffer_size_before_training=args.min_buffer_size_before_training,
+        min_episode_len_to_save=args.min_episode_len_to_save,
+        batch_size=args.batch_size,
+        train_passes_per_collection=args.train_passes_per_collection,
+        update_batches_ratio=args.update_batches_ratio,
+        student_lr=args.student_lr,
+        checkpoint_every_epochs=args.checkpoint_every_epochs,
+        seed=args.seed,
+        logging_backend=args.logging_backend,
+        wandb_project=args.wandb_project,
+        wandb_name=args.wandb_name,
+        wandb_entity=args.wandb_entity,
+        wandb_group=args.wandb_group,
+        wandb_mode=args.wandb_mode,
+        video_interval_epochs=args.video_interval_epochs,
+        video_steps=args.video_steps,
+        video_width=args.video_width,
+        video_height=args.video_height,
+        video_camera_mode=args.video_camera_mode,
+        eval_interval_epochs=args.eval_interval_epochs,
+        eval_num_episodes=args.eval_num_episodes,
+        eval_video_interval_epochs=args.eval_video_interval_epochs,
+    )
+    cfg.validate()
+    return cfg
+
+
+def build_pointcloud_contract(args: argparse.Namespace) -> PointCloudContract:
+    contract = PointCloudContract(
+        object_pointcloud_paths=tuple(
+            str(path.expanduser().resolve()) for path in args.object_pointcloud_path
+        ),
+        robot_pointcloud_path=str(args.robot_pointcloud_path.expanduser().resolve()),
+        robot_pointcloud_mode=args.robot_pointcloud_mode,
+        obs_object_points=args.obs_object_points,
+        obs_robot_points=args.obs_robot_points,
+        obs_terrain_points=args.obs_terrain_points,
+        cond_object_points=args.cond_object_points,
+        cond_terrain_points=args.cond_terrain_points,
+        object_condition_timestep_offset=args.object_condition_timestep_offset,
+    )
+    contract.validate()
+    return contract
+
+
+def validate_paths(args: argparse.Namespace, contract: PointCloudContract) -> None:
+    if args.require_expert_labels and not args.expert_checkpoint:
+        raise ValueError("--require-expert-labels needs --expert-checkpoint")
+    if args.eval_only and not args.expert_checkpoint:
+        raise ValueError("--eval-only needs --expert-checkpoint for the environment config")
+    if args.eval_only and args.student_checkpoint is None:
+        raise ValueError("--eval-only needs an explicit --student-checkpoint")
+    if args.student_checkpoint is not None and not args.student_checkpoint.is_file():
+        raise FileNotFoundError(args.student_checkpoint)
+    if args.expert_checkpoint and not args.expert_checkpoint.startswith("wandb://"):
+        if not Path(args.expert_checkpoint).expanduser().is_file():
+            raise FileNotFoundError(args.expert_checkpoint)
+    required = [Path(contract.robot_pointcloud_path)]
+    required.extend(Path(path) for path in contract.object_pointcloud_paths)
+    missing = [str(path) for path in required if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(f"Missing point-cloud assets: {missing}")
+
+
+def build_simulation_logger(args: argparse.Namespace, dagger_cfg: DAggerConfig):
+    """Enable capture for optional training and independent eval videos."""
+    if (
+        int(dagger_cfg.video_interval_epochs) <= 0
+        and int(dagger_cfg.eval_video_interval_epochs) <= 0
+    ):
+        return logger_values.disabled
+    camera = (
+        # Keep DAgGER's internal eval clips identical to run_eval_distill.sh.
+        # The dataclass default is [5, 5, 3] -> [0, 0, 1], which is too far for
+        # the large-box interaction clips.
+        FixedCameraConfig(
+            position=[2.5, -2.5, 1.6],
+            target=[0.0, 0.0, 0.8],
+        )
+        if dagger_cfg.video_camera_mode == "fixed"
+        else CartesianCameraConfig(
+            offset=[2.5, -2.5, 1.4],
+            target_offset=[0.0, 0.0, 0.6],
+            smoothing=0.0,
+            tracking_body_name="pelvis",
+        )
+    )
+    video = VideoConfig(
+        enabled=True,
+        interval=1,
+        continuous=True,
+        auto_start=False,
+        video_length=int(dagger_cfg.video_steps),
+        width=int(dagger_cfg.video_width),
+        height=int(dagger_cfg.video_height),
+        save_dir=str(args.output_dir / "videos"),
+        upload_to_wandb=False,
+        camera=camera,
+        # In half_half mode env 0 belongs to the expert partition. Record the
+        # first student-controlled env so videos expose closed-loop student
+        # performance even though both partitions now supply replay states.
+        record_env_id=(
+            int(args.num_envs) // 2
+            if dagger_cfg.rollout_mode == "half_half"
+            else 0
+        ),
+    )
+    return DisabledLoggerConfig(video=video)
+
+
+def _collection_worker_command(
+    *,
+    args: argparse.Namespace, worker_dir: Path, worker_envs: int,
+    worker_steps: int, worker_seed: int, worker_device: str | None,
+    worker_collection_epoch: int,
+    worker_record_video: bool, worker_video_steps: int,
+    latest_checkpoint_path: Path, expert_overrides: list[str],
+) -> list[str]:
+    command = [
+        sys.executable, str(Path(__file__).resolve()),
+        "--expert-checkpoint", str(args.expert_checkpoint),
+        "--student-config-name", str(args.student_config_name),
+        # Read the one formal checkpoint already maintained by the parent.
+        # No worker snapshot/copy is created.
+        "--student-checkpoint", str(latest_checkpoint_path),
+        "--output-dir", str(worker_dir),
+        "--num-envs", str(worker_envs), "--num-epochs", "1",
+        "--steps-per-epoch", str(worker_steps),
+        "--buffer-capacity", str(args.buffer_capacity),
+        "--min-episode-len-to-save", str(args.min_episode_len_to_save),
+        "--bc-prefill-steps", "0", "--min-buffer-size-before-training", "0",
+        "--logging-backend", "none", "--eval-interval-epochs", "0",
+        "--eval-video-interval-epochs", "0",
+        "--video-interval-epochs", "1" if worker_record_video else "0",
+        "--video-steps", str(worker_video_steps),
+        "--video-width", str(args.video_width),
+        "--video-height", str(args.video_height),
+        "--video-camera-mode", str(args.video_camera_mode),
+        "--rollout-mode", str(args.rollout_mode),
+        # Preserve the complete schedule in every worker config. The explicit
+        # global collection epoch selects this worker's scheduled probability.
+        "--expert-prob-start", str(args.expert_prob_start),
+        "--expert-prob-end", str(args.expert_prob_end),
+        "--expert-prob-decay", str(args.expert_prob_decay),
+        "--collection-epoch", str(worker_collection_epoch),
+        "--seed", str(worker_seed),
+        "--collection-only",
+        "--collection-output", str(worker_dir / "worker_payload.tmp"),
+    ]
+    for override in args.student_override:
+        command.extend(["--student-override", str(override)])
+    command.append("--headless" if args.headless else "--no-headless")
+    command.append(
+        "--require-expert-labels"
+        if args.require_expert_labels
+        else "--no-require-expert-labels"
+    )
+    command.append(
+        "--use-student-prefix-expert-takeover"
+        if args.use_student_prefix_expert_takeover
+        else "--no-use-student-prefix-expert-takeover"
+    )
+    command.append(
+        "--collection-trajectory-validation"
+        if args.collection_trajectory_validation
+        else "--no-collection-trajectory-validation"
+    )
+    command.append(
+        "--use-actual-object-condition"
+        if args.use_actual_object_condition
+        else "--no-use-actual-object-condition"
+    )
+    if args.max_sim_steps_per_epoch is not None:
+        command.extend(
+            # A simulator step advances the complete vector in this worker.
+            # Parallel worker sim-step caps are not an additive transition
+            # budget, so every worker receives the same explicit ceiling.
+            ["--max-sim-steps-per-epoch", str(args.max_sim_steps_per_epoch)]
+        )
+    if args.takeover_max_prefix_steps is not None:
+        command.extend(
+            ["--takeover-max-prefix-steps", str(args.takeover_max_prefix_steps)]
+        )
+    command.extend(
+        ["--takeover-expert-margin-steps", str(args.takeover_expert_margin_steps)]
+    )
+    if worker_device:
+        command.extend(["--device", worker_device])
+    for path in args.object_pointcloud_path:
+        command.extend(["--object-pointcloud-path", str(path)])
+    command.extend(["--robot-pointcloud-path", str(args.robot_pointcloud_path)])
+    command.extend(["--robot-pointcloud-mode", str(args.robot_pointcloud_mode)])
+    command.extend(["--obs-object-points", str(args.obs_object_points)])
+    command.extend(["--obs-robot-points", str(args.obs_robot_points)])
+    command.extend(["--obs-terrain-points", str(args.obs_terrain_points)])
+    command.extend(["--cond-object-points", str(args.cond_object_points)])
+    command.extend(["--cond-terrain-points", str(args.cond_terrain_points)])
+    command.extend(["--object-condition-timestep-offset", str(args.object_condition_timestep_offset)])
+    command.extend(expert_overrides)
+    command.extend([
+        "--command.setup-terms.motion-command.params.motion-config.validate-trajectory",
+        str(bool(args.collection_trajectory_validation)),
+    ])
+    return command
+
+
+def make_isolated_collection_round(
+    *,
+    trainer: DAggerTrainer, args: argparse.Namespace,
+    dagger_cfg: DAggerConfig, expert_overrides: list[str],
+) -> Callable[[int, DAggerReplayBuffer], dict[str, object]]:
+    """Collect a fresh batch in isolated IsaacSim subprocesses."""
+
+    def collect(epoch: int, replay: DAggerReplayBuffer) -> dict[str, object]:
+        is_bootstrap = epoch < 0
+        target = int(
+            dagger_cfg.collect_steps_before_training
+            if is_bootstrap
+            else dagger_cfg.steps_per_epoch
+        )
+        worker_count = int(dagger_cfg.num_workers)
+        latest_checkpoint = Path(args.output_dir) / "checkpoints" / "latest.ckpt"
+        if not latest_checkpoint.is_file():
+            raise FileNotFoundError(
+                f"Collection workers require {latest_checkpoint}"
+            )
+        temp_context = tempfile.TemporaryDirectory(
+            # Worker exchange is short-lived IPC. Prefer RAM-backed tmpfs so
+            # hundreds of MB are never written into the run directory or the
+            # persistent root filesystem.
+            dir="/dev/shm" if Path("/dev/shm").is_dir() else None,
+            prefix=(
+                "ohm_dagger_bootstrap_"
+                if is_bootstrap
+                else f"ohm_dagger_epoch_{epoch:04d}_"
+            )
+        )
+        root = Path(temp_context.name)
+        # Vid2Dex semantics: num_envs is the vector size of every worker,
+        # not a global total split across workers.
+        env_counts = [int(args.num_envs)] * worker_count
+        step_counts = [target // worker_count] * worker_count
+        for index in range(target % worker_count):
+            step_counts[index] += 1
+        devices = list(dagger_cfg.worker_devices)
+        processes = []
+        for worker_id, (worker_envs, worker_steps) in enumerate(zip(env_counts, step_counts, strict=True)):
+            worker_dir = root / f"worker_{worker_id:02d}"
+            worker_dir.mkdir(parents=True, exist_ok=True)
+            device = devices[worker_id] if devices else args.device
+            command = _collection_worker_command(
+                args=args, worker_dir=worker_dir, worker_envs=max(1, worker_envs),
+                worker_steps=worker_steps,
+                worker_seed=(
+                    int(dagger_cfg.seed)
+                    + (max(epoch, 0) + (10_000 if is_bootstrap else 0)) * 1009
+                    + worker_id
+                ),
+                worker_device=device,
+                worker_collection_epoch=max(epoch, 0),
+                worker_record_video=(
+                    not is_bootstrap
+                    and int(dagger_cfg.video_interval_epochs) > 0
+                    and (epoch + 1) % int(dagger_cfg.video_interval_epochs) == 0
+                    and worker_id == 0
+                ),
+                worker_video_steps=int(dagger_cfg.video_steps),
+                latest_checkpoint_path=latest_checkpoint,
+                expert_overrides=expert_overrides,
+            )
+            log_handle = (worker_dir / "worker.log").open("wb")
+            worker_env = os.environ.copy()
+            # IsaacLab's URDF converter writes USD assets under a rank-specific
+            # directory. Isolate workers to prevent temporary USD write races.
+            worker_env["LOCAL_RANK"] = str(worker_id)
+            worker_env["RANK"] = str(worker_id)
+            worker_env["WORLD_SIZE"] = str(worker_count)
+            process = subprocess.Popen(
+                command,
+                cwd=str(PROJECT_ROOT),
+                env=worker_env,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+            )
+            processes.append((worker_id, process, log_handle))
+        failures = []
+        for worker_id, process, log_handle in processes:
+            code = process.wait()
+            log_handle.close()
+            if code != 0:
+                worker_log = root / f"worker_{worker_id:02d}" / "worker.log"
+                log_tail = (
+                    worker_log.read_text(errors="replace")[-8000:]
+                    if worker_log.is_file()
+                    else ""
+                )
+                failures.append(
+                    f"worker {worker_id} exited with code {code}\n{log_tail}"
+                )
+        if failures:
+            temp_context.cleanup()
+            raise RuntimeError("Isolated DAgGER collection failed: " + "; ".join(failures))
+
+        merged = {
+            "collected_steps": 0, "saved_episodes": 0, "discarded_episodes": 0,
+            "discarded_steps": 0,
+            "collection_rounds_completed": 0,
+            "collection_worker_rounds_completed": [],
+            "collection_round_summaries": [],
+            "collection_sim_steps": 0,
+            "collection_worker_sim_steps": [],
+            "expert_probability": dagger_cfg.expert_probability(max(epoch, 0)),
+            "expert_execution_fraction": 0.0, "collection_num_workers": worker_count,
+            "collection_simulator_recreated": 1.0,
+            "collection_phase": "bootstrap" if is_bootstrap else "epoch",
+            "collection_target_steps": target,
+            "collection_worker_target_steps": step_counts,
+            "collection_worker_num_envs": env_counts,
+            "collection_worker_devices": [
+                devices[worker_id] if devices else args.device
+                for worker_id in range(worker_count)
+            ],
+            "collection_trajectory_validation": float(dagger_cfg.collection_trajectory_validation),
+            "expert_rollout_envs": 0,
+            "student_rollout_envs": 0,
+            "collection_expert_rollout_steps": 0,
+            "collection_student_rollout_steps": 0,
+            "collection_expert_rollout_episodes": 0,
+            "collection_student_rollout_episodes": 0,
+            "replay_source": (
+                "fresh_current_round_expert_and_student_envs_only"
+                if dagger_cfg.rollout_mode == "half_half"
+                else "all_envs"
+            ),
+            "executed_actions": 0,
+            "video_path": None,
+        }
+        weighted_expert_fraction = 0.0
+        for worker_id in range(worker_count):
+            payload_path = root / f"worker_{worker_id:02d}" / "worker_payload.tmp"
+            with payload_path.open("rb") as handle:
+                payload = pickle.load(handle)
+            # Worker payloads are IPC only. Release their disk blocks as soon
+            # as the parent has deserialized them; the surrounding temporary
+            # directory also guarantees cleanup on failure/process exit.
+            payload_path.unlink(missing_ok=True)
+            worker_collection = payload.get("collection", {})
+            merged["collection_worker_rounds_completed"].append(
+                int(worker_collection.get("collection_rounds_completed", 0))
+            )
+            merged["collection_worker_sim_steps"].append(
+                int(worker_collection.get("collection_sim_steps", 0))
+            )
+            merged["collection_round_summaries"].append(
+                {
+                    "worker_id": worker_id,
+                    "rounds": worker_collection.get(
+                        "collection_round_summaries", []
+                    ),
+                }
+            )
+            for key in (
+                "collected_steps", "saved_episodes", "discarded_episodes",
+                "discarded_steps",
+                "expert_rollout_envs", "student_rollout_envs", "executed_actions",
+                "collection_expert_rollout_steps",
+                "collection_student_rollout_steps",
+                "collection_expert_rollout_episodes",
+                "collection_student_rollout_episodes",
+            ):
+                merged[key] += int(worker_collection.get(key, 0))
+            executed = int(worker_collection.get("executed_actions", 0))
+            weighted_expert_fraction += (
+                float(worker_collection.get("expert_execution_fraction", 0.0))
+                * executed
+            )
+            records = payload.get("episode_records")
+            if records is None:
+                # Backward compatibility for collection payloads written
+                # before rollout-controller metadata was introduced.
+                records = [
+                    (episode, "online", "mixed")
+                    for episode in payload.get("episodes", [])
+                ]
+            for episode, provenance, rollout_controller in records:
+                replay.add_episode(
+                    episode,
+                    provenance=provenance,
+                    rollout_controller=rollout_controller,
+                )
+            if not merged["video_path"]:
+                worker_video = worker_collection.get("video_path")
+                if isinstance(worker_video, str) and worker_video:
+                    source_video = Path(worker_video)
+                    if not source_video.is_absolute():
+                        source_video = PROJECT_ROOT / source_video
+                    video_dir = Path(args.output_dir) / "videos"
+                    video_dir.mkdir(parents=True, exist_ok=True)
+                    destination = video_dir / (
+                        f"collection_epoch_{epoch:04d}_{source_video.name}"
+                    )
+                    shutil.move(str(source_video), str(destination))
+                    merged["video_path"] = str(destination)
+        merged["collection_rounds_completed"] = max(
+            merged["collection_worker_rounds_completed"], default=0
+        )
+        merged["collection_sim_steps"] = sum(
+            merged["collection_worker_sim_steps"]
+        )
+        merged["expert_execution_fraction"] = weighted_expert_fraction / max(
+            int(merged["executed_actions"]), 1
+        )
+        if dagger_cfg.rollout_mode == "half_half":
+            partition_envs = int(merged["expert_rollout_envs"]) + int(
+                merged["student_rollout_envs"]
+            )
+            merged["expert_probability"] = int(
+                merged["expert_rollout_envs"]
+            ) / max(partition_envs, 1)
+        merged["trajectory_validation_stats"] = {"initial_valid": 0, "initial_invalid": 0, "replaced": 0, "final_valid": 0}
+        temp_context.cleanup()
+        return merged
+
+    return collect
+
+def main() -> None:
+    init_eval_logging()
+    args, expert_overrides = parse_args()
+    dagger_cfg = build_dagger_config(args)
+    pc_contract = build_pointcloud_contract(args)
+    validate_paths(args, pc_contract)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    plan = {
+        "expert_checkpoint": args.expert_checkpoint,
+        "student_checkpoint": (
+            str(args.student_checkpoint.resolve()) if args.student_checkpoint else None
+        ),
+        "output_dir": str(args.output_dir.resolve()),
+        # Vid2Dex semantics: this is num_envs per collection worker.
+        "num_envs_per_worker": args.num_envs,
+        "training_device": args.device,
+        "eval_only": bool(args.eval_only),
+        "collection_only": bool(args.collection_only),
+        "main_process_simulator": bool(args.eval_only or args.collection_only),
+        "dagger": dagger_cfg.to_dict(),
+        "pointcloud": pc_contract.__dict__,
+        "expert_config_overrides": expert_overrides,
+    }
+    (args.output_dir / "launch_plan.json").write_text(
+        json.dumps(plan, indent=2), encoding="utf-8"
+    )
+    print(json.dumps(plan, indent=2))
+    if args.dry_run:
+        print("[DAgger] dry-run complete; models and simulator were not loaded.")
+        return
+
+    if not args.expert_checkpoint and expert_overrides:
+        raise ValueError("Expert environment overrides require an expert checkpoint config")
+
+    # Worker/eval mode owns IsaacSim and the RL expert. The regular training
+    # process takes the simulator-free path below.
+    if args.collection_only or args.eval_only:
+        checkpoint_cfg = CheckpointConfig(checkpoint=args.expert_checkpoint)
+        saved_cfg, saved_wandb_path = load_saved_experiment_config(checkpoint_cfg)
+        config = tyro.cli(
+            ExperimentConfig,
+            default=saved_cfg,
+            args=expert_overrides,
+            description="Override the saved OHM expert/environment config for DAgger.",
+            config=TYRO_CONIFG,
+        )
+        config = replace(config, logger=build_simulation_logger(args, dagger_cfg))
+        object.__setattr__(config, "use_pc", True)
+        object.__setattr__(config.training, "num_envs", args.num_envs)
+        object.__setattr__(config.training, "headless", args.headless)
+        object.__setattr__(config.training, "seed", args.seed)
+        object.__setattr__(config.training, "export_onnx", False)
+        os.environ["HEADLESS"] = "1" if args.headless else "0"
+
+        env = None
+        simulation_app = None
+        try:
+            env, device, simulation_app = setup_simulation_environment(
+                config, device=args.device, allow_pc=True
+            )
+            expert_policy = None
+            expert_actor_obs_keys: list[str] = []
+            if args.collection_only:
+                algo_class = get_class(config.algo._target_)
+                expert = algo_class(
+                    device=device, env=env, config=config.algo.config,
+                    log_dir=None, multi_gpu_cfg=None,
+                )
+                expert.setup()
+                expert.attach_checkpoint_metadata(saved_cfg, saved_wandb_path)
+                expert.load(str(load_checkpoint(args.expert_checkpoint, str(args.output_dir))))
+                expert._eval_mode()
+                expert_policy = expert.get_inference_policy()
+                expert_actor_obs_keys = list(getattr(expert, "actor_obs_keys", []))
+
+            student, student_cfg, _ = load_student(
+                checkpoint=args.student_checkpoint,
+                device=device,
+                config_name=args.student_config_name,
+                config_overrides=args.student_override,
+            )
+            optimizer = make_optimizer(student, student_cfg, dagger_cfg.student_lr)
+            object_paths = pc_contract.object_pointcloud_paths or tuple(_object_mesh_paths(env))
+            runtime_contract = replace(
+                pc_contract, object_pointcloud_paths=tuple(str(path) for path in object_paths)
+            )
+            state_builder = PolicyStateBuilder(env, student_cfg, runtime_contract)
+            replay = DAggerReplayBuffer(dagger_cfg.buffer_capacity, dagger_cfg.seed)
+            worker_cfg = (
+                dagger_cfg
+                if args.collection_only
+                else replace(dagger_cfg, require_expert_labels=False)
+            )
+            trainer = DAggerTrainer(
+                env=env,
+                expert_policy=expert_policy,
+                expert_actor_obs_keys=expert_actor_obs_keys,
+                student_model=student,
+                student_cfg=student_cfg,
+                optimizer=optimizer,
+                replay=replay,
+                state_builder=state_builder,
+                cfg=worker_cfg,
+                output_dir=args.output_dir,
+                logger=None,
+            )
+            if args.collection_only:
+                if args.collection_output is None:
+                    raise ValueError("--collection-only requires --collection-output")
+                collection = trainer.collect_epoch(epoch=int(args.collection_epoch))
+                payload = {
+                    "episode_records": list(trainer.replay.episode_records),
+                    "collection": collection,
+                }
+                args.collection_output.parent.mkdir(parents=True, exist_ok=True)
+                with args.collection_output.open("wb") as handle:
+                    pickle.dump(payload, handle, protocol=pickle.HIGHEST_PROTOCOL)
+            else:
+                dagger_logger = DAggerLogger(
+                    backend=dagger_cfg.logging_backend,
+                    output_dir=args.output_dir,
+                    config=plan,
+                    wandb_project=dagger_cfg.wandb_project,
+                    wandb_name=dagger_cfg.wandb_name or args.output_dir.name,
+                    wandb_entity=dagger_cfg.wandb_entity,
+                    wandb_group=dagger_cfg.wandb_group,
+                    wandb_mode=dagger_cfg.wandb_mode,
+                )
+                evaluation = trainer.evaluate_student(epoch=0)
+                dagger_logger.log(evaluation, step=0)
+                eval_video_path = evaluation.get("eval/video_path")
+                if isinstance(eval_video_path, str):
+                    dagger_logger.log_video(eval_video_path, step=0, key="eval_video")
+                dagger_logger.close()
+        finally:
+            if env is not None:
+                close_simulation_app(simulation_app)
+        return
+
+    if int(dagger_cfg.eval_interval_epochs) > 0:
+        raise ValueError(
+            "Simulator-free DAgGER training currently requires "
+            "EVAL_INTERVAL_EPOCHS=0; use run_eval_distill_multi.sh separately"
+        )
+    if not dagger_cfg.recreate_simulator_each_collection:
+        raise ValueError(
+            "Simulator-free DAgGER training requires "
+            "recreate_simulator_each_collection=true"
+        )
+
+    # Main training process: student + optimizer + replay only. It never loads
+    # the expert config/model and never creates IsaacSim.
+    training_device = args.device or (
+        dagger_cfg.worker_devices[0]
+        if dagger_cfg.worker_devices
+        else ("cuda:0" if torch.cuda.is_available() else "cpu")
+    )
+    student, student_cfg, _ = load_student(
+        checkpoint=args.student_checkpoint,
+        device=training_device,
+        config_name=args.student_config_name,
+        config_overrides=args.student_override,
+    )
+    optimizer = make_optimizer(student, student_cfg, dagger_cfg.student_lr)
+    replay = DAggerReplayBuffer(dagger_cfg.buffer_capacity, dagger_cfg.seed)
+    dagger_logger = DAggerLogger(
+        backend=dagger_cfg.logging_backend,
+        output_dir=args.output_dir,
+        config=plan,
+        wandb_project=dagger_cfg.wandb_project,
+        wandb_name=dagger_cfg.wandb_name or args.output_dir.name,
+        wandb_entity=dagger_cfg.wandb_entity,
+        wandb_group=dagger_cfg.wandb_group,
+        wandb_mode=dagger_cfg.wandb_mode,
+    )
+    trainer = DAggerTrainer(
+        env=None,
+        expert_policy=None,
+        expert_actor_obs_keys=[],
+        student_model=student,
+        student_cfg=student_cfg,
+        optimizer=optimizer,
+        replay=replay,
+        state_builder=None,
+        cfg=dagger_cfg,
+        output_dir=args.output_dir,
+        logger=dagger_logger,
+        collection_round=None,
+    )
+    trainer.collection_round = make_isolated_collection_round(
+        trainer=trainer,
+        args=args,
+        dagger_cfg=dagger_cfg,
+        expert_overrides=expert_overrides,
+    )
+    trainer.train()
+
+
+if __name__ == "__main__":
+    main()

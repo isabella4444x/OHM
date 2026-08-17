@@ -43,6 +43,12 @@ from ohm.rl.config_types.termination import TerminationManagerCfg
 from ohm.rl.utils.eval_utils import init_eval_logging
 from ohm.rl.utils.sim_utils import close_simulation_app, setup_simulation_environment
 from ohm.rl.utils.tyro_utils import TYRO_CONIFG
+from ohm.distill.dp3.pointcloud_utils import (
+    TemplateLibrary,
+    build_condition_pointcloud,
+    heading_rotation_from_quat_xyzw,
+    quat_xyzw_to_matrix,
+)
 
 
 def _load_npy_bytes(data: bytes) -> np.ndarray:
@@ -120,6 +126,121 @@ def _require_replay_arrays(arrays: dict[str, np.ndarray]) -> np.ndarray:
     if not np.isfinite(actions).all():
         raise ValueError("actions.npy contains non-finite values")
     return actions
+
+
+def _body_index(names: list[str], requested: str = "pelvis") -> int:
+    exact = [i for i, name in enumerate(names) if name.lower() == requested]
+    if exact:
+        return exact[0]
+    matches = [i for i, name in enumerate(names) if requested in name.lower()]
+    if not matches:
+        raise KeyError(f"Could not find {requested!r} in body names {names}")
+    return matches[0]
+
+
+def _prepare_condition_pointcloud_comparison(
+    arrays: dict[str, np.ndarray],
+    sample_metadata: dict[str, Any],
+    dataset_metadata: dict[str, Any],
+) -> tuple[np.ndarray, np.ndarray, dict[str, float]]:
+    """Return actual hindsight and expected reference PCs in env-local space.
+
+    Row ``t`` is the transition/action row.  The actual branch is the stored
+    object(t+1) expressed in actual pelvis(t+1); the reference branch is the
+    expected object(t+1) expressed in reference pelvis(t+1).  Both are mapped
+    back to the same env-local frame only for visualization.
+    """
+    actual_condition_applied = sample_metadata.get(
+        "actual_object_condition_applied",
+        dataset_metadata.get(
+            "actual_object_condition_applied",
+            sample_metadata.get(
+                "actual_condition_applied",
+                dataset_metadata.get(
+                    "actual_condition_applied",
+                    sample_metadata.get(
+                        "use_actual_object_condition",
+                        dataset_metadata.get("use_actual_object_condition", False),
+                    ),
+                ),
+            ),
+        ),
+    )
+    if actual_condition_applied is None:
+        actual_condition_applied = sample_metadata.get(
+            "use_actual_object_condition",
+            dataset_metadata.get("use_actual_object_condition", False),
+        )
+    if not bool(actual_condition_applied):
+        raise ValueError(
+            "Condition-PC comparison requires processed data built with "
+            "use_actual_object_condition=True."
+        )
+    actual_pc = arrays.get("condition_object_pointcloud")
+    next_base_pos = arrays.get("next_robot_body_pos_w")
+    next_base_quat = arrays.get("next_robot_body_quat_w")
+    reference_obj_pos = arrays.get("next_reference_object_pos_w")
+    reference_obj_quat = arrays.get("next_reference_object_quat_w")
+    reference_body_pos = arrays.get("next_reference_body_pos_w")
+    reference_body_quat = arrays.get("next_reference_body_quat_w")
+    if any(value is None for value in (actual_pc, next_base_pos, next_base_quat, reference_obj_pos, reference_obj_quat, reference_body_pos, reference_body_quat)):
+        raise KeyError(
+            "Condition-PC comparison requires condition_object_pointcloud plus "
+            "next actual/reference object and pelvis pose arrays. Reprocess with the current processor."
+        )
+    actual_pc = np.asarray(actual_pc, dtype=np.float32)
+    next_base_pos = np.asarray(next_base_pos, dtype=np.float32)
+    next_base_quat = np.asarray(next_base_quat, dtype=np.float32)
+    reference_obj_pos = np.asarray(reference_obj_pos, dtype=np.float32)
+    reference_obj_quat = np.asarray(reference_obj_quat, dtype=np.float32)
+    reference_body_pos = np.asarray(reference_body_pos, dtype=np.float32)
+    reference_body_quat = np.asarray(reference_body_quat, dtype=np.float32)
+    length = min(
+        actual_pc.shape[0], next_base_pos.shape[0], next_base_quat.shape[0],
+        reference_obj_pos.shape[0], reference_obj_quat.shape[0],
+        reference_body_pos.shape[0], reference_body_quat.shape[0],
+    )
+    actual_pc = actual_pc[:length]
+    body_names = [str(v) for v in sample_metadata.get("body_names", dataset_metadata.get("body_names", []))]
+    tracked_names = [str(v) for v in sample_metadata.get("tracked_body_names", dataset_metadata.get("tracked_body_names", []))]
+    actual_base = _body_index(body_names)
+    reference_base = _body_index(tracked_names)
+    actual_pc = actual_pc[:, :int(sample_metadata.get("num_object_condition_points", dataset_metadata.get("num_object_condition_points", actual_pc.shape[1])))]
+    actual_heading = heading_rotation_from_quat_xyzw(next_base_quat[:, actual_base])
+    actual_world = np.einsum("tij,tnj->tni", actual_heading, actual_pc) + next_base_pos[:, actual_base, None, :]
+
+    ref_object_pos = reference_obj_pos.reshape(length, -1, 3)[:, :1]
+    ref_object_quat = reference_obj_quat.reshape(length, -1, 4)[:, :1]
+    ref_base_pos = reference_body_pos[:, reference_base]
+    ref_base_quat = reference_body_quat[:, reference_base]
+    ref_heading = heading_rotation_from_quat_xyzw(ref_base_quat)
+    object_mesh_paths = tuple(
+        sample_metadata.get("object_mesh_paths", dataset_metadata.get("object_mesh_paths", []))
+    )
+    if not object_mesh_paths:
+        raise KeyError("Condition-PC comparison needs object_mesh_paths in processed metadata")
+    ref_local_pos = np.einsum("tij,tnj->tni", np.swapaxes(ref_heading, -1, -2), ref_object_pos - ref_base_pos[:, None, :])
+    ref_local_quat = np.einsum(
+        "tij,tnjk->tnik", np.swapaxes(ref_heading, -1, -2), quat_xyzw_to_matrix(ref_object_quat)
+    )
+    from ohm.distill.dp3.pointcloud_utils import matrix_to_quat_xyzw
+    ref_local_quat = matrix_to_quat_xyzw(ref_local_quat)
+    reference_local_pc = build_condition_pointcloud(
+        np.concatenate([ref_local_pos, ref_local_quat], axis=-1),
+        object_mesh_paths,
+        TemplateLibrary(),
+        sample_count=actual_pc.shape[1],
+    )
+    expected_world = np.einsum("tij,tnj->tni", ref_heading, reference_local_pc) + ref_base_pos[:, None, :]
+    centroid_error = np.linalg.norm(actual_world.mean(axis=1) - expected_world.mean(axis=1), axis=-1)
+    point_error = np.linalg.norm(actual_world - expected_world, axis=-1)
+    metrics = {
+        "mean_centroid_error_m": float(centroid_error.mean()),
+        "max_centroid_error_m": float(centroid_error.max()),
+        "mean_corresponding_point_error_m": float(point_error.mean()),
+        "p95_corresponding_point_error_m": float(np.percentile(point_error, 95)),
+    }
+    return actual_world, expected_world, metrics
 
 
 def _resolve_delta_action_mode(
@@ -252,12 +373,17 @@ def _validate_base_pose_contract(
 
     metadata = {**dataset_metadata, **sample_metadata}
     relative_pose_to_base = bool(metadata.get("relative_pose_to_base", False))
+    include_vel = bool(metadata.get("include_vel", False))
+    include_prev = bool(metadata.get("include_prev", False))
     if relative_pose_to_base and not with_base:
         raise ValueError("relative_pose_to_base=True requires with_base=True")
 
+    expected_proprio_dim = (64 if with_base else 57) + (
+        35 if include_vel else 0
+    ) + (29 if include_prev else 0)
     expected_dims = {
-        "proprio": 64 if with_base else 57,
-        "proprioception": 64 if with_base else 57,
+        "proprio": expected_proprio_dim,
+        "proprioception": expected_proprio_dim,
         "motion_condition": 62 if with_base else 58,
     }
     mismatches = {
@@ -471,6 +597,13 @@ def parse_replay_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--video-camera-target-offset", default="0.0,0.0,0.3")
     parser.add_argument("--video-tracking-body", default="auto")
     parser.add_argument("--video-camera-smoothing", type=float, default=0.95)
+    parser.add_argument(
+        "--visualize-condition-pc",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Overlay actual hindsight object PC (red) and expected reference PC (cyan).",
+    )
+    parser.add_argument("--condition-pc-point-radius", type=float, default=0.006)
     return parser.parse_known_args(argv)
 
 
@@ -544,7 +677,14 @@ def _set_motion_timestep_from_processed(
     if env_ids is None:
         env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.long)
 
-    if "motion_timestep" in arrays:
+    replay_start = getattr(motion_command, "_processed_replay_start_step", None)
+    replay_end = getattr(motion_command, "_processed_replay_end_step", None)
+    replay_host = getattr(motion_command, "_processed_replay_host_index", None)
+    if replay_start is not None and replay_end is not None and replay_host is not None:
+        local_step = min(max(int(frame_idx), 0), int(replay_end) - int(replay_start) - 1)
+        timestep = int(replay_start) + local_step
+        motion_command.motion_ids[env_ids] = int(replay_host)
+    elif "motion_timestep" in arrays:
         motion_steps = np.asarray(arrays["motion_timestep"]).reshape(-1)
         timestep = int(motion_steps[min(max(frame_idx, 0), len(motion_steps) - 1)])
     else:
@@ -554,7 +694,7 @@ def _set_motion_timestep_from_processed(
 
     motion_start = getattr(motion_command.motion, "motion_start_idx", None)
     motion_end = getattr(motion_command.motion, "motion_end_idx", None)
-    if motion_start is not None and motion_end is not None:
+    if replay_start is None and motion_start is not None and motion_end is not None:
         motion_ids = ((motion_start <= timestep) & (timestep < motion_end)).nonzero(as_tuple=False).flatten()
         motion_id = int(motion_ids[0].item()) if motion_ids.numel() else 0
         motion_command.motion_ids[env_ids] = motion_id
@@ -577,7 +717,7 @@ def _install_processed_augmented_reference(
 ) -> dict[str, Any]:
     """Restore the exact validated MotionCommand buffers saved at collection."""
     if not randomize_trajectory:
-        return {"installed": False, "source": "source_motion_reference"}
+        return {"installed": False, "reference": "runtime_reference"}
 
     motion_command = getattr(
         getattr(env, "command_manager", None), "get_state", lambda _name: None
@@ -585,10 +725,11 @@ def _install_processed_augmented_reference(
     if motion_command is None:
         raise RuntimeError("Replay environment has no motion_command")
     required = (
-        "motion_timestep",
         "reference_joint_pos",
         "reference_body_pos_w",
         "reference_body_quat_w",
+        "reference_object_pos_w",
+        "reference_object_quat_w",
         "contact",
         "trajectory_global_rotation_quat",
         "trajectory_global_translation",
@@ -611,40 +752,6 @@ def _install_processed_augmented_reference(
 
     device = env.device
     num_envs = int(env.num_envs)
-    time_steps = torch.as_tensor(
-        np.asarray(arrays["motion_timestep"]).reshape(-1),
-        device=device,
-        dtype=torch.long,
-    )
-    if "motion_id" in arrays:
-        recorded_motion_ids = np.asarray(arrays["motion_id"]).reshape(-1)
-        if not np.all(recorded_motion_ids == recorded_motion_ids[0]):
-            raise ValueError("One processed trajectory contains multiple motion_id values")
-        motion_id = int(recorded_motion_ids[0])
-    else:
-        candidates = (
-            (motion_command.motion.motion_start_idx <= time_steps[0])
-            & (time_steps[0] < motion_command.motion.motion_end_idx)
-        ).nonzero(as_tuple=False).flatten()
-        motion_id = int(candidates[0].item()) if candidates.numel() else 0
-    motion_start = int(motion_command.motion.motion_start_idx[motion_id].item())
-    motion_end = int(motion_command.motion.motion_end_idx[motion_id].item())
-    offsets = time_steps - motion_start
-    if torch.any(offsets < 0) or torch.any(offsets >= motion_end - motion_start):
-        raise ValueError(
-            f"Recorded motion timesteps fall outside motion {motion_id}: "
-            f"[{int(time_steps.min())},{int(time_steps.max())}] vs "
-            f"[{motion_start},{motion_end})"
-        )
-    if len(offsets) > 1 and not torch.all(offsets[1:] == offsets[:-1] + 1):
-        raise ValueError("Processed augmented replay expects contiguous motion timesteps")
-
-    max_motion_frames = int(
-        (
-            motion_command.motion.motion_end_idx
-            - motion_command.motion.motion_start_idx
-        ).max().item()
-    )
     joint = torch.as_tensor(
         arrays["reference_joint_pos"], device=device, dtype=motion_command.motion.joint_pos.dtype
     )
@@ -655,6 +762,59 @@ def _install_processed_augmented_reference(
         arrays["reference_body_quat_w"], device=device, dtype=motion_command.motion.body_quat_w.dtype
     )
     contact = torch.as_tensor(arrays["contact"], device=device, dtype=torch.bool)
+    actual_condition_offset = int(
+        sample_metadata.get(
+            "actual_condition_timestep_offset",
+            dataset_metadata.get("actual_condition_timestep_offset", 1),
+        )
+    )
+    if actual_condition_offset < 0:
+        raise ValueError("actual_condition_timestep_offset must be non-negative")
+    has_next_reference = all(
+        name in arrays
+        for name in (
+            "next_reference_joint_pos",
+            "next_reference_body_pos_w",
+            "next_reference_body_quat_w",
+            "next_contact",
+        )
+    ) and actual_condition_offset > 0
+    motion_starts = motion_command.motion.motion_start_idx
+    motion_ends = motion_command.motion.motion_end_idx
+    motion_capacities = motion_ends - motion_starts
+    max_motion_frames = int(motion_capacities.max().item())
+
+    if "motion_timestep" in arrays:
+        time_steps = torch.as_tensor(
+            np.asarray(arrays["motion_timestep"]).reshape(-1),
+            device=device,
+            dtype=torch.long,
+        )
+        candidates = (
+            (motion_starts <= time_steps[0]) & (time_steps[0] < motion_ends)
+        ).nonzero(as_tuple=False).flatten()
+        host_index = int(candidates[0].item()) if candidates.numel() else 0
+        replay_start = int(motion_starts[host_index].item())
+        source_end = int(motion_ends[host_index].item())
+        offsets = time_steps - replay_start
+        if torch.any(offsets < 0) or torch.any(offsets >= source_end - replay_start):
+            raise ValueError("Recorded source timesteps fall outside the replay buffer")
+        if len(offsets) > 1 and not torch.all(offsets[1:] == offsets[:-1] + 1):
+            raise ValueError("Processed augmented replay expects contiguous timesteps")
+        replay_end = source_end
+    else:
+        required_frames = int(joint.shape[0]) + (actual_condition_offset if has_next_reference else 0)
+        if required_frames > max_motion_frames:
+            raise ValueError(
+                f"Trajectory needs {required_frames} replay frames, but the largest "
+                f"runtime reference buffer has {max_motion_frames}"
+            )
+        host_index = int(torch.argmax(motion_capacities).item())
+        replay_start = int(motion_starts[host_index].item())
+        offsets = torch.arange(joint.shape[0], device=device, dtype=torch.long)
+        time_steps = offsets + replay_start
+        replay_end = replay_start + required_frames
+
     motion_command.trajectory_joint_pos = torch.zeros(
         num_envs, max_motion_frames, joint.shape[-1], device=device, dtype=joint.dtype
     )
@@ -677,17 +837,12 @@ def _install_processed_augmented_reference(
         motion_command.trajectory_body_quat[env_id, offsets] = body_quat
         motion_command.trajectory_contact[env_id, offsets] = contact
         motion_command.trajectory_reference_filled[env_id, offsets] = True
-    # use_actual_object_condition shortens the processed sample by one frame.
-    # Preserve/install that next reference so the final controller transition
-    # still computes its post-step reward and observation against valid data.
-    next_offsets = offsets + 1
-    if (
-        "next_reference_joint_pos" in arrays
-        and "next_reference_body_pos_w" in arrays
-        and "next_reference_body_quat_w" in arrays
-        and "next_contact" in arrays
-        and torch.all(next_offsets < max_motion_frames)
-    ):
+    # use_actual_object_condition shortens the processed sample by the
+    # configured offset. Preserve/install that next reference so the final
+    # controller transition still computes its post-step reward and observation
+    # against valid data.
+    next_offsets = offsets + actual_condition_offset
+    if has_next_reference and torch.all(next_offsets < max_motion_frames):
         next_joint = torch.as_tensor(
             arrays["next_reference_joint_pos"], device=device, dtype=joint.dtype
         )
@@ -705,6 +860,56 @@ def _install_processed_augmented_reference(
             motion_command.trajectory_contact[env_id, next_offsets] = next_contact
             motion_command.trajectory_reference_filled[env_id, next_offsets] = True
 
+    object_pos = torch.as_tensor(
+        arrays["reference_object_pos_w"], device=device, dtype=body_pos.dtype
+    ).reshape(len(offsets), -1, 3)[:, 0]
+    object_quat = torch.as_tensor(
+        arrays["reference_object_quat_w"], device=device, dtype=body_quat.dtype
+    ).reshape(len(offsets), -1, 4)[:, 0]
+    object_pos_buffer = torch.zeros(
+        num_envs, max_motion_frames, 3, device=device, dtype=object_pos.dtype
+    )
+    object_quat_buffer = torch.zeros(
+        num_envs, max_motion_frames, 4, device=device, dtype=object_quat.dtype
+    )
+    object_quat_buffer[..., 3] = 1.0
+    for env_id in range(num_envs):
+        object_pos_buffer[env_id, offsets] = object_pos
+        object_quat_buffer[env_id, offsets] = object_quat
+    if (
+        has_next_reference
+        and "next_reference_object_pos_w" in arrays
+        and "next_reference_object_quat_w" in arrays
+        and torch.all(next_offsets < max_motion_frames)
+    ):
+        next_object_pos = torch.as_tensor(
+            arrays["next_reference_object_pos_w"], device=device, dtype=object_pos.dtype
+        ).reshape(len(offsets), -1, 3)[:, 0]
+        next_object_quat = torch.as_tensor(
+            arrays["next_reference_object_quat_w"], device=device, dtype=object_quat.dtype
+        ).reshape(len(offsets), -1, 4)[:, 0]
+        for env_id in range(num_envs):
+            object_pos_buffer[env_id, next_offsets] = next_object_pos
+            object_quat_buffer[env_id, next_offsets] = next_object_quat
+    object_lin_vel_buffer = torch.zeros_like(object_pos_buffer)
+    if replay_end - replay_start > 1:
+        first = replay_start - int(motion_starts[host_index].item())
+        last = first + (replay_end - replay_start)
+        values = object_pos_buffer[:, first:last]
+        fps_value = motion_command.motion.fps
+        fps = (
+            float(fps_value.reshape(-1)[0].item())
+            if isinstance(fps_value, torch.Tensor)
+            else float(np.asarray(fps_value).reshape(-1)[0])
+        )
+        object_lin_vel_buffer[:, first + 1:last] = (
+            values[:, 1:] - values[:, :-1]
+        ) * fps
+        object_lin_vel_buffer[:, first] = object_lin_vel_buffer[:, first + 1]
+    motion_command._processed_replay_object_pos = object_pos_buffer
+    motion_command._processed_replay_object_quat = object_quat_buffer
+    motion_command._processed_replay_object_lin_vel = object_lin_vel_buffer
+
     transform_fields = [name for name in required if name.startswith("trajectory_")]
     for name in transform_fields:
         value = torch.as_tensor(
@@ -713,9 +918,14 @@ def _install_processed_augmented_reference(
             dtype=getattr(motion_command, name).dtype,
         )
         getattr(motion_command, name)[:] = value
-    motion_command.motion_ids[:] = motion_id
-    motion_command.trajectory_end_steps[:] = motion_end
+    motion_command.motion_ids[:] = host_index
+    motion_command.trajectory_end_steps[:] = replay_end
     motion_command.trajectory_randomization_initialized[:] = True
+    if hasattr(motion_command, "trajectory_original_reference_mask"):
+        motion_command.trajectory_original_reference_mask.zero_()
+    motion_command._processed_replay_start_step = replay_start
+    motion_command._processed_replay_end_step = replay_end
+    motion_command._processed_replay_host_index = host_index
     motion_command._trajectory_validation_completed = True
     motion_command.trajectory_validation_stats = dict(
         sample_metadata.get(
@@ -725,13 +935,10 @@ def _install_processed_augmented_reference(
     )
     return {
         "installed": True,
-        "source": "processed_final_validated_reference",
-        "motion_id": motion_id,
-        "motion_start": motion_start,
-        "motion_end": motion_end,
-        "recorded_start": int(time_steps[0].item()),
-        "recorded_end": int(time_steps[-1].item()),
-        "recorded_frames": int(len(time_steps)),
+        "reference": "stored_trajectory",
+        "identity": "traj_id",
+        "trajectory_frames": int(len(time_steps)),
+        "replay_frames_with_terminal_reference": int(replay_end - replay_start),
     }
 
 
@@ -844,8 +1051,17 @@ def _align_initial_state_from_processed(
 
     timestep = _set_motion_timestep_from_processed(env, arrays, frame_idx, env_ids)
     if timestep is not None:
-        info["motion_timestep"] = timestep
-        info["motion_timestep_source"] = "motion_timestep" if "motion_timestep" in arrays else "legacy_default_zero"
+        if getattr(
+            env.command_manager.get_state("motion_command"),
+            "_processed_replay_start_step",
+            None,
+        ) is not None:
+            info["traj_timestep"] = int(frame_idx)
+        else:
+            info["motion_timestep"] = timestep
+            info["motion_timestep_source"] = (
+                "motion_timestep" if "motion_timestep" in arrays else "legacy_default_zero"
+            )
 
     try:
         sim.scene.write_data_to_sim()
@@ -892,6 +1108,11 @@ def _align_initial_state_from_processed(
 
 def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
     key, arrays, sample_metadata, dataset_metadata = load_processed_trajectory(args.data, args.traj_idx)
+    traj_id = int(sample_metadata.get("traj_id", args.traj_idx))
+    if traj_id != args.traj_idx:
+        raise ValueError(
+            f"Selected trajectory index {args.traj_idx} contains traj_id={traj_id}"
+        )
     actions_np = _require_replay_arrays(arrays)
     use_delta_action, action_type = _resolve_delta_action_mode(
         args.use_delta_action, sample_metadata, dataset_metadata
@@ -907,7 +1128,7 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
             f"state_reanchor_interval must be non-negative, got {args.state_reanchor_interval}"
         )
 
-    cprint(f"[INFO] Loaded {key} from {args.data}", "green")
+    cprint(f"[INFO] Loaded traj_id={traj_id} from {args.data}", "green")
     cprint(
         f"[INFO] action_field={sample_metadata.get('action_field')} "
         f"action_type={action_type} shape={list(actions_np.shape)}",
@@ -936,6 +1157,10 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
         changed = _disable_randomization(config)
         cprint(f"[INFO] Disabled randomization flags: {len(changed)}", "yellow")
     _set_replay_trajectory_mode(config, randomize_trajectory)
+    if args.visualize_condition_pc:
+        motion_cfg = config.command.setup_terms["motion_command"].params["motion_config"]
+        object.__setattr__(motion_cfg, "use_vis_condition_pc", True)
+        object.__setattr__(motion_cfg, "vis_condition_pc_point_radius", args.condition_pc_point_radius)
     if args.disable_termination:
         object.__setattr__(config, "termination", TerminationManagerCfg(terms={}))
         cprint("[INFO] Disabled termination for replay", "yellow")
@@ -967,6 +1192,24 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
             f"[INFO] Trajectory reference: {trajectory_reference_info}",
             "cyan",
         )
+        condition_pc_actual = condition_pc_expected = condition_pc_metrics = None
+        if args.visualize_condition_pc:
+            if not args.use_pc:
+                raise ValueError("--visualize-condition-pc requires --use-pc")
+            condition_pc_actual, condition_pc_expected, condition_pc_metrics = (
+                _prepare_condition_pointcloud_comparison(
+                    arrays, sample_metadata, dataset_metadata
+                )
+            )
+            motion_state = env.command_manager.get_state("motion_command")
+            install = getattr(motion_state, "install_condition_pointcloud_comparison", None)
+            if not callable(install):
+                raise RuntimeError(
+                    "Condition-PC visualization is available only with "
+                    "WholeBodyTrackingPointCloudManager"
+                )
+            install(condition_pc_actual, condition_pc_expected, env_id=0)
+            cprint(f"[INFO] Condition-PC comparison metrics: {condition_pc_metrics}", "cyan")
         alignment_info = _align_initial_state_from_processed(env, arrays, sample_metadata, dataset_metadata)
         cprint(f"[INFO] Initial state alignment: {alignment_info}", "cyan")
         video_recorder = getattr(env.simulator, "video_recorder", None)
@@ -984,6 +1227,10 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
                 last_alignment = _align_initial_state_from_processed(
                     env, arrays, sample_metadata, dataset_metadata, step_idx
                 )
+                if condition_pc_actual is not None:
+                    env.command_manager.get_state(
+                        "motion_command"
+                    ).update_condition_pointcloud_comparison(step_idx, env_id=0)
                 try:
                     env.simulator.sim.render()
                 except Exception:
@@ -996,7 +1243,7 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
                     break
             metrics = {
                 "data": str(args.data),
-                "trajectory_key": key,
+                "traj_id": traj_id,
                 "replay_mode": args.replay_mode,
                 "use_delta_action": use_delta_action,
                 "action_type": action_type,
@@ -1017,6 +1264,8 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
                 "live_mean_length": float(num_steps),
                 "alignment": last_alignment,
             }
+            if condition_pc_metrics is not None:
+                metrics["condition_pc_comparison"] = condition_pc_metrics
             if args.metrics_json:
                 metrics_path = Path(args.metrics_json)
                 metrics_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1124,7 +1373,31 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
                     correction = action - recorded_action
                     delta_correction_squared_sum += float(torch.sum(correction.square()).item())
                     delta_correction_count += int(correction.numel())
-            _, rewards, dones, _ = env.step({"actions": action})
+            recording_for_condition_overlay = bool(
+                condition_pc_actual is not None
+                and video_recorder is not None
+                and getattr(video_recorder, "is_recording", False)
+            )
+            if recording_for_condition_overlay:
+                # IsaacSim normally captures inside env.step.  Hold that frame
+                # so the overlay is updated for the post-step t+1 state before
+                # exactly one frame is appended below.
+                video_recorder._is_recording = False
+            try:
+                _, rewards, dones, _ = env.step({"actions": action})
+            finally:
+                if recording_for_condition_overlay:
+                    video_recorder._is_recording = True
+            if condition_pc_actual is not None:
+                motion_state = env.command_manager.get_state("motion_command")
+                motion_state.update_condition_pointcloud_comparison(step_idx + 1, env_id=0)
+                if video_recorder is not None and getattr(video_recorder, "is_recording", False):
+                    try:
+                        env.simulator.sim.render()
+                    except Exception:
+                        pass
+                    video_recorder._capture_frame_impl()
+                    video_recorder._stop_at_video_length()
             if expected_target is not None and joint_control_term is not None:
                 actual_target = getattr(joint_control_term, "joint_position_targets", None)
                 if isinstance(actual_target, torch.Tensor):
@@ -1166,7 +1439,7 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
 
         metrics = {
             "data": str(args.data),
-            "trajectory_key": key,
+            "traj_id": traj_id,
             "replay_mode": args.replay_mode,
             "use_delta_action": use_delta_action,
             "action_type": action_type,
@@ -1209,6 +1482,8 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
             "alignment": alignment_info,
             "last_state_reanchor": last_state_reanchor,
         }
+        if condition_pc_metrics is not None:
+            metrics["condition_pc_comparison"] = condition_pc_metrics
         if args.metrics_json:
             metrics_path = Path(args.metrics_json)
             metrics_path.parent.mkdir(parents=True, exist_ok=True)

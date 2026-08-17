@@ -327,11 +327,15 @@ class BaseTask:
     def _setup_robot_body_indices(self):
         """Hook for subclasses to prepare body index caches (default no-op)."""
 
-    def set_is_evaluating(self) -> None:
+    def set_is_evaluating(self, value: bool = True) -> None:
+        """Set whether subsequent resets/steps are evaluation resets.
+
+        The original API was a one-way set_is_evaluating() call used by the
+        PPO evaluator. Online DAgGER switches the same environment back to
+        training rollouts after an evaluation pass, so retain the no-argument
+        behavior while accepting an explicit value.
         """
-        Called by agent during pre_evaluate_policy
-        """
-        self.is_evaluating = True
+        self.is_evaluating = bool(value)
 
     # ------------------------------------------------------------------
     # Hooks for subclasses

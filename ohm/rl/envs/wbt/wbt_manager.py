@@ -170,7 +170,8 @@ class WholeBodyTrackingManager(BaseTask):
 
         # set root_states_from_motion_command
         root_pos = motion_command.root_pos_w.clone()
-        root_ori = motion_command.root_quat_w.clone()  # wxyz
+        # WBT command/simulator tensors use the OHM-wide xyzw convention.
+        root_ori = motion_command.root_quat_w.clone()
         root_lin_vel = motion_command.body_lin_vel_w[:, 0].clone()
         root_ang_vel = motion_command.body_ang_vel_w[:, 0].clone()
 

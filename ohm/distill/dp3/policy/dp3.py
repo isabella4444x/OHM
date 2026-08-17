@@ -444,9 +444,15 @@ class DP3(BasePolicy):
         loss = loss * loss_mask
         loss_sum = reduce(loss, 'b ... -> b', 'sum')
         loss_denom = reduce(loss_mask, 'b ... -> b', 'sum').clamp_min(1.0)
-        loss = (loss_sum / loss_denom).mean()
+        loss_per_sample = loss_sum / loss_denom
+        loss = loss_per_sample.mean()
 
-        return loss, {'bc_loss': loss.item()}
+        loss_info = {'bc_loss': loss.item()}
+        if getattr(self, '_return_bc_loss_per_sample', False):
+            # Detached diagnostics let DAgger report expert/student rollout
+            # losses from this exact diffusion draw without extra forwards.
+            loss_info['bc_loss_per_sample'] = loss_per_sample.detach()
+        return loss, loss_info
 
     # ========= augmentation (train only) ============
     def _encode_future_cond(

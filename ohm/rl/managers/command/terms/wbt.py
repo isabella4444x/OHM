@@ -17,12 +17,12 @@ from ohm.rl.utils.file_cache import cached_open
 from ohm.rl.utils.path import resolve_data_file_path
 from ohm.rl.utils.rotations import (
     get_euler_xyz,
-    quat_apply,
-    quat_error_magnitude,
+    quat_apply_xyzw,
+    quat_axis_angle_xyzw,
+    quat_compose_xyzw,
+    quat_error_magnitude_xyzw,
     quat_from_euler_xyz,
-    quat_inverse,
-    quat_mul,
-    quat_to_angle_axis,
+    quat_inverse_xyzw,
     slerp,
     yaw_quat,
 )
@@ -277,10 +277,11 @@ class MotionLoader:
 
 
 class MultiMotionLoader:
-    """Loads multiple NPZ motion files from a directory and concatenates them at runtime.
+    """Loads and concatenates multiple NPZ motion files at runtime.
 
     Tracks per-motion boundaries so environments can sample within individual clips.
-    Compatible with the same interface as MotionLoader.
+    Files may come from a directory (legacy behavior) or from an explicit ordered
+    list. Compatible with the same interface as MotionLoader.
     """
 
     def __init__(
@@ -289,29 +290,73 @@ class MultiMotionLoader:
         robot_body_names: list[str],
         robot_joint_names: list[str],
         device: str = "cpu",
+        *,
+        motion_files: list[str] | None = None,
+        contact_files: list[str] | None = None,
     ):
-        # Support comma-separated directories for combining multiple datasets
-        dirs = [d.strip() for d in motion_dir.split(",")]
-        motion_files = []
-        for d in dirs:
-            expanded = os.path.expanduser(d)
-            files = sorted(str(p) for p in Path(expanded).glob("*.npz"))
-            logger.info(f"MultiMotionLoader: found {len(files)} .npz files in {expanded}")
-            motion_files.extend(files)
-        assert len(motion_files) > 0, f"No .npz files found in {motion_dir}"
-        logger.info(f"MultiMotionLoader: loading {len(motion_files)} total motion files")
+        explicit_file_list = bool(motion_files)
+        requested_motion_files: list[str]
+        requested_contact_files: list[str | None]
+        if explicit_file_list:
+            requested_motion_files = [str(path).strip() for path in motion_files or []]
+            if any(not path for path in requested_motion_files):
+                raise ValueError("motion_files cannot contain empty paths")
+            if contact_files:
+                if len(contact_files) != len(requested_motion_files):
+                    raise ValueError(
+                        "contact_files must have the same length as motion_files: "
+                        f"{len(contact_files)} != {len(requested_motion_files)}"
+                    )
+                requested_contact_files = [str(path).strip() for path in contact_files]
+                if any(not path for path in requested_contact_files):
+                    raise ValueError("contact_files cannot contain empty paths")
+            else:
+                requested_contact_files = [None] * len(requested_motion_files)
+        else:
+            if contact_files:
+                raise ValueError("contact_files requires an explicit motion_files list")
+            # Support comma-separated directories for combining multiple datasets.
+            dirs = [d.strip() for d in motion_dir.split(",") if d.strip()]
+            requested_motion_files = []
+            for directory in dirs:
+                expanded = os.path.expanduser(directory)
+                files = sorted(str(path) for path in Path(expanded).glob("*.npz"))
+                logger.info(f"MultiMotionLoader: found {len(files)} .npz files in {expanded}")
+                requested_motion_files.extend(files)
+            requested_contact_files = [None] * len(requested_motion_files)
+
+        if not requested_motion_files:
+            source = "motion_files" if explicit_file_list else motion_dir
+            raise ValueError(f"No motion files found in {source}")
+        logger.info(
+            "MultiMotionLoader: loading {} motion files from {}",
+            len(requested_motion_files),
+            "explicit list" if explicit_file_list else "directories",
+        )
 
         loaders = []
+        loaded_motion_files = []
         skipped = 0
-        for mf in motion_files:
+        for motion_file, contact_file in zip(requested_motion_files, requested_contact_files):
             try:
-                loader = MotionLoader(mf, robot_body_names, robot_joint_names, device=device)
+                loader = MotionLoader(
+                    motion_file,
+                    robot_body_names,
+                    robot_joint_names,
+                    contact_file=contact_file,
+                    device=device,
+                )
                 loaders.append(loader)
+                loaded_motion_files.append(motion_file)
             except (KeyError, AssertionError, ValueError) as e:  # noqa: PERF203
+                if explicit_file_list:
+                    raise ValueError(
+                        f"Failed to load requested motion file '{motion_file}': {e}"
+                    ) from e
                 # Skip files with incompatible format (e.g., missing body_names, wrong body count)
                 skipped += 1
                 if skipped <= 3:
-                    logger.warning(f"MultiMotionLoader: skipping {mf}: {e}")
+                    logger.warning(f"MultiMotionLoader: skipping {motion_file}: {e}")
         if skipped > 3:
             logger.warning(f"MultiMotionLoader: skipped {skipped} files total due to format issues")
         assert len(loaders) > 0, f"No compatible motion files found (skipped {skipped})"
@@ -319,25 +364,42 @@ class MultiMotionLoader:
         # Track per-motion boundaries
         lengths = [loader.time_step_total for loader in loaders]
         cumulative = torch.tensor(lengths, dtype=torch.long, device=device).cumsum(dim=0)
-        self._motion_start_idx = torch.cat([torch.tensor([0], dtype=torch.long, device=device), cumulative[:-1]])
+        self._motion_start_idx = torch.cat(
+            [torch.tensor([0], dtype=torch.long, device=device), cumulative[:-1]]
+        )
         self._motion_end_idx = cumulative
         self._num_motions = len(loaders)
 
-        # Concatenate all motion data
-        self._joint_pos = torch.cat([ld._joint_pos for ld in loaders], dim=0)
-        self._joint_vel = torch.cat([ld._joint_vel for ld in loaders], dim=0)
-        self._body_pos_w = torch.cat([ld._body_pos_w for ld in loaders], dim=0)
-        self._body_quat_w = torch.cat([ld._body_quat_w for ld in loaders], dim=0)
-        self._body_lin_vel_w = torch.cat([ld._body_lin_vel_w for ld in loaders], dim=0)
-        self._body_ang_vel_w = torch.cat([ld._body_ang_vel_w for ld in loaders], dim=0)
+        if explicit_file_list and any(
+            not np.isclose(loader.fps, loaders[0].fps) for loader in loaders[1:]
+        ):
+            raise ValueError(
+                "All explicitly listed motions must use the same FPS: "
+                f"{[loader.fps for loader in loaders]}"
+            )
 
-        # Use indexes from first loader (all loaders share the same robot)
-        self._joint_indexes = loaders[0]._joint_indexes
-        self._body_indexes = loaders[0]._body_indexes
+        # Concatenate data after every loader has reindexed it to simulator order.
+        # This keeps explicit lists correct even when NPZ name ordering differs.
+        self._joint_pos = torch.cat([loader.joint_pos for loader in loaders], dim=0)
+        self._joint_vel = torch.cat([loader.joint_vel for loader in loaders], dim=0)
+        self._body_pos_w = torch.cat([loader.body_pos_w for loader in loaders], dim=0)
+        self._body_quat_w = torch.cat([loader.body_quat_w for loader in loaders], dim=0)
+        self._body_lin_vel_w = torch.cat([loader.body_lin_vel_w for loader in loaders], dim=0)
+        self._body_ang_vel_w = torch.cat([loader.body_ang_vel_w for loader in loaders], dim=0)
+
+        self._joint_indexes = torch.arange(len(robot_joint_names), dtype=torch.long, device=device)
+        self._body_indexes = torch.arange(len(robot_body_names), dtype=torch.long, device=device)
         self.fps = loaders[0].fps
         self.time_step_total = self._joint_pos.shape[0]
+        self.motion_files = tuple(loaded_motion_files)
 
         # Object support: only if ALL motions have objects
+        if explicit_file_list and any(
+            loader.has_object != loaders[0].has_object for loader in loaders[1:]
+        ):
+            raise ValueError(
+                "All explicitly listed motions must agree on whether an object is present"
+            )
         self.has_object = all(ld.has_object for ld in loaders)
         if self.has_object:
             self._object_pos_w = torch.cat([ld._object_pos_w for ld in loaders], dim=0)
@@ -355,6 +417,10 @@ class MultiMotionLoader:
             and ld.contact_point_names == loaders[0].contact_point_names
             for ld in loaders
         )
+        if explicit_file_list and contact_files and not compatible_contacts:
+            raise ValueError(
+                "Explicit contact files must use identical part/target/keypoint metadata"
+            )
         self.has_contact = compatible_contacts
         if compatible_contacts:
             self._contact = torch.cat([ld._contact for ld in loaders], dim=0)
@@ -367,7 +433,10 @@ class MultiMotionLoader:
             self.contact_target_names = []
             self.contact_point_names = []
 
-        logger.info(f"MultiMotionLoader: {self._num_motions} motions, {self.time_step_total} total frames")
+        logger.info(
+            f"MultiMotionLoader: {self._num_motions} motions, "
+            f"{self.time_step_total} total frames"
+        )
 
     @property
     def num_motions(self) -> int:
@@ -608,13 +677,33 @@ class MotionCommand(CommandTermBase):
         robot_joint_names = self._env.simulator.dof_names  # type: ignore[attr-defined]
 
         # 1. load motion data
-        assert self.motion_cfg.motion_file or self.motion_cfg.motion_dir, (
-            "Either motion_file or motion_dir must be set in MotionConfig"
-        )
+        if not (
+            self.motion_cfg.motion_file
+            or self.motion_cfg.motion_dir
+            or self.motion_cfg.motion_files
+        ):
+            raise ValueError(
+                "One of motion_file, motion_dir, or motion_files must be set in MotionConfig"
+            )
         self.motion: MotionLoader | MultiMotionLoader
-        if self.motion_cfg.motion_dir:
+        if self.motion_cfg.motion_files:
+            if self.motion_cfg.contact_file and not self.motion_cfg.contact_files:
+                raise ValueError(
+                    "contact_file is ambiguous with motion_files; provide an aligned contact_files list"
+                )
+            self.motion = MultiMotionLoader(
+                "",
+                robot_body_names_alias,
+                robot_joint_names,
+                device=self.device,
+                motion_files=self.motion_cfg.motion_files,
+                contact_files=self.motion_cfg.contact_files or None,
+            )
+        elif self.motion_cfg.motion_dir:
             if self.motion_cfg.contact_file:
                 raise ValueError("contact_file is only supported with a single motion_file")
+            if self.motion_cfg.contact_files:
+                raise ValueError("contact_files is only supported with motion_files")
             self.motion = MultiMotionLoader(
                 self.motion_cfg.motion_dir,
                 robot_body_names_alias,
@@ -622,6 +711,8 @@ class MotionCommand(CommandTermBase):
                 device=self.device,
             )
         else:
+            if self.motion_cfg.contact_files:
+                raise ValueError("contact_files is only supported with motion_files")
             self.motion = MotionLoader(
                 self.motion_cfg.motion_file,
                 robot_body_names_alias,
@@ -747,8 +838,10 @@ class MotionCommand(CommandTermBase):
             return
         validating = getattr(self, "_trajectory_validation_in_progress", False)
 
-        # 0. Sample the time steps
-        if validating:
+        # 0. Sample the time steps. Evaluation resets are deterministic and
+        # must not consume the training trajectory sampler.
+        evaluating = bool(getattr(self._env, "is_evaluating", False))
+        if validating or evaluating:
             phase = torch.zeros(env_ids.numel(), device=self.device)
         elif self.motion_cfg.use_adaptive_timesteps_sampler:
             # Match BeyondMimic behavior: update failed bins from environments
@@ -761,14 +854,13 @@ class MotionCommand(CommandTermBase):
         else:
             phase = torch.rand(env_ids.numel(), device=self.device)
 
-        if self._env.is_evaluating or validating:
+        if evaluating or validating:
             phase = torch.zeros_like(phase)
 
-        # For multi-motion: randomly assign each env to a motion, sample within that motion's range
-        n = env_ids.numel()
-        num_motions = self.motion.num_motions
-        if not validating and not getattr(self, "_trajectory_validation_completed", False):
-            self.motion_ids[env_ids] = torch.randint(0, num_motions, (n,), device=self.device)
+        # Assign each environment to a source motion. The default implementation
+        # samples on reset; the multi-sequence manager overrides this with a
+        # balanced fixed assignment.
+        self._assign_motion_ids(env_ids, validating=validating)
         start_idx = self.motion.motion_start_idx[self.motion_ids[env_ids]]
         source_end_idx = self.motion.motion_end_idx[self.motion_ids[env_ids]]
         if not getattr(self, "_trajectory_validation_completed", False):
@@ -797,9 +889,13 @@ class MotionCommand(CommandTermBase):
         already_last_timestep_mask = self.time_steps[env_ids] >= end_idx - 1
         self.time_steps[env_ids] = torch.where(already_last_timestep_mask, end_idx - 2, self.time_steps[env_ids])
 
-        # Sample one hierarchy for the complete reference trajectory:
-        # T_global for the scene, T_interaction for object+wrists, then micro-residuals.
-        self._sample_trajectory_randomization(env_ids)
+        # Sample one hierarchy for the complete reference trajectory during
+        # collection. Evaluation uses the exact source reference: no
+        # augmentation, validation candidate, replacement, or random transform.
+        if evaluating:
+            self._set_identity_trajectory_randomization(env_ids)
+        else:
+            self._sample_trajectory_randomization(env_ids)
 
         # 1. Get the root/body poses from the motion data
         root_pos = self.root_pos_w[env_ids].clone()
@@ -812,6 +908,9 @@ class MotionCommand(CommandTermBase):
 
         # 2. Adding noise
         # 2.1 prepare the noise scale
+        # Initial-state noise is intentionally retained during student eval;
+        # evaluation disables trajectory augmentation and simulator runtime
+        # randomizers, but should still match the configured reset-state noise.
         initial_noise_scale = 0.0 if validating else self.init_pose_cfg.overall_noise_scale
         dof_pos_noise = self.init_pose_cfg.dof_pos * initial_noise_scale  # float
         root_pos_noise = (
@@ -864,7 +963,7 @@ class MotionCommand(CommandTermBase):
         orientations_delta = quat_from_euler_xyz(
             rand_sample_rpy[:, 0], rand_sample_rpy[:, 1], rand_sample_rpy[:, 2]
         )  # (num_envs, 4), xyzw
-        target_root_rot = quat_mul(orientations_delta, root_rot, w_last=True)  # (num_envs, 4), xyzw
+        target_root_rot = quat_compose_xyzw(orientations_delta, root_rot)  # (num_envs, 4), xyzw
 
         # 1.2.5 root_lin_vel
         target_root_lin_vel = root_lin_vel + (
@@ -909,7 +1008,7 @@ class MotionCommand(CommandTermBase):
                 yaw_delta.clamp_(-yaw_limit, yaw_limit)
             zero = torch.zeros_like(yaw_delta)
             orientations_delta = quat_from_euler_xyz(zero, zero, yaw_delta)
-            target_root_rot = quat_mul(orientations_delta, root_rot, w_last=True)
+            target_root_rot = quat_compose_xyzw(orientations_delta, root_rot)
             if not getattr(self, "_logged_robot_initial_pose_randomization", False):
                 logger.info(
                     "Robot initial-pose augmentation: position_delta_min={} "
@@ -954,7 +1053,7 @@ class MotionCommand(CommandTermBase):
                 obj_orientations_delta = quat_from_euler_xyz(
                     rand_obj_rpy[:, 0], rand_obj_rpy[:, 1], rand_obj_rpy[:, 2]
                 )  # (num_envs, 4), xyzw
-                target_obj_ori = quat_mul(obj_orientations_delta, obj_ori, w_last=True)  # (num_envs, 4), xyzw
+                target_obj_ori = quat_compose_xyzw(obj_orientations_delta, obj_ori)  # (num_envs, 4), xyzw
             else:
                 # Preserve the pre-object-rotation-noise RNG sequence for old checkpoints.
                 target_obj_ori = obj_ori
@@ -965,13 +1064,31 @@ class MotionCommand(CommandTermBase):
             # 4.3 set the object states in simulator
             self._env.simulator.set_actor_states([self.object_name], env_ids, object_states)
 
+    def _assign_motion_ids(self, env_ids: torch.Tensor, *, validating: bool) -> None:
+        """Assign source motions during reset.
+
+        This preserves the historical single-manager behavior. Specialized
+        managers may override it without duplicating the full reset routine.
+        """
+        if not validating and not getattr(self, "_trajectory_validation_completed", False):
+            self.motion_ids[env_ids] = torch.randint(
+                0,
+                self.motion.num_motions,
+                (env_ids.numel(),),
+                device=self.device,
+            )
+
     def step(self) -> None:
         """called in _update_tasks_callback of the environment. (after compute_reward, before compute_observations)"""
         # 0. update time steps, all motion joint/body poses are updated automatically with the time steps.
         advance_mask = torch.ones_like(self.time_steps, dtype=torch.bool)
 
         # Handle freeze_at_timestep_zero_prob: for envs at their motion's start, randomly decide whether to advance
-        freeze_prob = self.motion_cfg.freeze_at_timestep_zero_prob
+        freeze_prob = (
+            0.0
+            if getattr(self._env, "is_evaluating", False)
+            else self.motion_cfg.freeze_at_timestep_zero_prob
+        )
         if freeze_prob > 0.0:
             zero_mask = self.time_steps == self.motion.motion_start_idx[self.motion_ids]
             if zero_mask.any():
@@ -1046,17 +1163,17 @@ class MotionCommand(CommandTermBase):
 
         ## 1.2 compute the relative body poses
         delta_quat_w = yaw_quat(
-            quat_mul(robot_ref_quat_w_repeat, quat_inverse(ref_quat_w_repeat, w_last=True), w_last=True), w_last=True
+            quat_compose_xyzw(robot_ref_quat_w_repeat, quat_inverse_xyzw(ref_quat_w_repeat)), w_last=True
         )
         ### 1.2.1 body_quat_relative_w
-        self.body_quat_relative_w = quat_mul(delta_quat_w, self.body_quat_w, w_last=True)
+        self.body_quat_relative_w = quat_compose_xyzw(delta_quat_w, self.body_quat_w)
         ### 1.2.2 body_pos_relative_w
         delta_pos_w_height = ref_pos_w_repeat - robot_ref_pos_w_repeat
         delta_pos_w_height[..., :2] = 0.0  # adjusting for height differences
         self.body_pos_relative_w = (
             robot_ref_pos_w_repeat
             + delta_pos_w_height
-            + quat_apply(delta_quat_w, self.body_pos_w - ref_pos_w_repeat, w_last=True)
+            + quat_apply_xyzw(delta_quat_w, self.body_pos_w - ref_pos_w_repeat)
         )
 
         ### 1.3 update the adaptive timesteps sampler
@@ -1121,12 +1238,8 @@ class MotionCommand(CommandTermBase):
         next_offsets = torch.minimum(offsets + 1, lengths - 1)
         prev_quat = self._gather_validated_reference(quaternions, prev_offsets)
         next_quat = self._gather_validated_reference(quaternions, next_offsets)
-        delta_quat = quat_mul(
-            next_quat,
-            quat_inverse(prev_quat, w_last=True),
-            w_last=True,
-        )
-        axis_angle = quat_to_angle_axis(delta_quat)[1]
+        delta_quat = quat_compose_xyzw(next_quat, quat_inverse_xyzw(prev_quat))
+        axis_angle = quat_axis_angle_xyzw(delta_quat)
         span = (next_offsets - prev_offsets).clamp_min(1).to(quaternions.dtype)
         span_shape = (self.num_envs,) + (1,) * (quaternions.ndim - 2)
         return axis_angle * float(self.motion.fps) / span.view(span_shape)
@@ -1327,8 +1440,19 @@ class MotionCommand(CommandTermBase):
     #########################################################################################
     ## Object from motion data
     #########################################################################################
+    def _gather_processed_replay_object(self, values: torch.Tensor) -> torch.Tensor:
+        start = int(getattr(self, "_processed_replay_start_step", 0))
+        offsets = torch.clamp(self.time_steps - start, min=0, max=values.shape[1] - 1)
+        env_ids = torch.arange(self.num_envs, device=self.device)
+        return values[env_ids, offsets]
+
     @property
     def object_pos_w(self) -> torch.Tensor:
+        replay_values = getattr(self, "_processed_replay_object_pos", None)
+        if isinstance(replay_values, torch.Tensor):
+            return self._gather_processed_replay_object(
+                replay_values
+            ) + self._env.simulator.scene.env_origins
         # Applies env origins, but ideally we should rely on the simulator
         return self._transform_trajectory_positions(
             self.motion.object_pos_w[self.time_steps]
@@ -1336,10 +1460,16 @@ class MotionCommand(CommandTermBase):
 
     @property
     def object_quat_w(self) -> torch.Tensor:
+        replay_values = getattr(self, "_processed_replay_object_quat", None)
+        if isinstance(replay_values, torch.Tensor):
+            return self._gather_processed_replay_object(replay_values)
         return self._transform_trajectory_quaternions(self.motion.object_quat_w[self.time_steps])
 
     @property
     def object_lin_vel_w(self) -> torch.Tensor:
+        replay_values = getattr(self, "_processed_replay_object_lin_vel", None)
+        if isinstance(replay_values, torch.Tensor):
+            return self._gather_processed_replay_object(replay_values)
         return self._rotate_trajectory_vectors(self.motion.object_lin_vel_w[self.time_steps])
 
     #########################################################################################
@@ -1457,7 +1587,8 @@ class MotionCommand(CommandTermBase):
         self.body_quat_relative_w = torch.zeros(
             self.num_envs, len(self.motion_cfg.body_names_to_track), 4, device=self.device
         )  # type: ignore[arg-type]
-        self.body_quat_relative_w[:, :, 0] = 1.0
+        # OHM uses xyzw throughout the WBT command path; identity is q_w=1.
+        self.body_quat_relative_w[:, :, 3] = 1.0
 
         if self.motion_cfg.use_adaptive_timesteps_sampler:
             self.adaptive_timesteps_sampler.init_buffers()
@@ -1695,7 +1826,7 @@ class MotionCommand(CommandTermBase):
         translation_expanded = self._expand_trajectory_vector(positions, translation)
         rotation = self._expand_trajectory_quat(positions, rotation_quat)
         return (
-            quat_apply(rotation, positions - center, w_last=True)
+            quat_apply_xyzw(rotation, positions - center)
             + center
             + translation_expanded
         )
@@ -1705,10 +1836,9 @@ class MotionCommand(CommandTermBase):
         quaternions: torch.Tensor,
         rotation_quat: torch.Tensor,
     ) -> torch.Tensor:
-        return quat_mul(
+        return quat_compose_xyzw(
             self._expand_trajectory_quat(quaternions, rotation_quat),
             quaternions,
-            w_last=True,
         )
 
     def _rotate_vectors(
@@ -1716,10 +1846,9 @@ class MotionCommand(CommandTermBase):
         vectors: torch.Tensor,
         rotation_quat: torch.Tensor,
     ) -> torch.Tensor:
-        return quat_apply(
+        return quat_apply_xyzw(
             self._expand_trajectory_quat(vectors, rotation_quat),
             vectors,
-            w_last=True,
         )
 
     def _transform_trajectory_positions(self, positions: torch.Tensor) -> torch.Tensor:
@@ -1843,7 +1972,11 @@ class MotionCommand(CommandTermBase):
 
     @property
     def should_validate_trajectories(self) -> bool:
-        return self.motion_cfg.validate_trajectory and not self._trajectory_validation_completed
+        return (
+            self.motion_cfg.validate_trajectory
+            and not self._trajectory_validation_completed
+            and not getattr(self._env, "is_evaluating", False)
+        )
 
     @torch.no_grad()
     def validate_trajectories(self) -> None:
@@ -2177,13 +2310,9 @@ class MotionCommand(CommandTermBase):
                 target_pos - initial_actual_pos, dim=-1
             )
             initial_orientation_error = torch.linalg.vector_norm(
-                quat_to_angle_axis(
-                    quat_mul(
-                        target_quat,
-                        quat_inverse(initial_actual_quat, w_last=True),
-                        w_last=True,
-                    )
-                )[1],
+                quat_axis_angle_xyzw(
+                    quat_compose_xyzw(target_quat, quat_inverse_xyzw(initial_actual_quat))
+                ),
                 dim=-1,
             )
             repair_mask = torch.any(
@@ -2203,13 +2332,9 @@ class MotionCommand(CommandTermBase):
                     :, validation_body_indices
                 ]
                 position_error = target_pos - actual_pos
-                orientation_error = quat_to_angle_axis(
-                    quat_mul(
-                        target_quat,
-                        quat_inverse(actual_quat, w_last=True),
-                        w_last=True,
-                    )
-                )[1]
+                orientation_error = quat_axis_angle_xyzw(
+                    quat_compose_xyzw(target_quat, quat_inverse_xyzw(actual_quat))
+                )
                 converged = torch.all(
                     (
                         torch.linalg.vector_norm(position_error, dim=-1)
@@ -2309,13 +2434,9 @@ class MotionCommand(CommandTermBase):
                 :, validation_body_indices
             ]
             endpoint_orientation_error = torch.linalg.vector_norm(
-                quat_to_angle_axis(
-                    quat_mul(
-                        target_quat,
-                        quat_inverse(actual_quat, w_last=True),
-                        w_last=True,
-                    )
-                )[1],
+                quat_axis_angle_xyzw(
+                    quat_compose_xyzw(target_quat, quat_inverse_xyzw(actual_quat))
+                ),
                 dim=-1,
             )
             frame_orientation_error = endpoint_orientation_error.amax(dim=-1)
@@ -2510,7 +2631,9 @@ class MotionCommand(CommandTermBase):
     def update_metrics(self):
         """Update the metrics. After action, before step() is called."""
         self.metrics["motion/error_ref_pos"] = torch.norm(self.ref_pos_w - self.robot_ref_pos_w, dim=-1)
-        self.metrics["motion/error_ref_rot"] = quat_error_magnitude(self.ref_quat_w, self.robot_ref_quat_w)
+        self.metrics["motion/error_ref_rot"] = quat_error_magnitude_xyzw(
+            self.ref_quat_w, self.robot_ref_quat_w
+        )
         self.metrics["motion/error_ref_lin_vel"] = torch.norm(self.ref_lin_vel_w - self.robot_ref_lin_vel_w, dim=-1)
         self.metrics["motion/error_ref_ang_vel"] = torch.norm(self.ref_ang_vel_w - self.robot_ref_ang_vel_w, dim=-1)
 
@@ -2518,7 +2641,7 @@ class MotionCommand(CommandTermBase):
             self.body_pos_relative_w - self.robot_body_pos_w, dim=-1
         ).mean(dim=-1)
 
-        self.metrics["motion/error_body_rot"] = quat_error_magnitude(
+        self.metrics["motion/error_body_rot"] = quat_error_magnitude_xyzw(
             self.body_quat_relative_w, self.robot_body_quat_w
         ).mean(dim=-1)
 

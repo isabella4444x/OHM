@@ -14,7 +14,9 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
 
-CHECKPOINT="${CHECKPOINT:-logs/dp3/2026.07.27/20.39.49_train_ohm_dp3_obs4_ohm_processed/checkpoints/latest.ckpt}"
+# CHECKPOINT="${CHECKPOINT:-logs/dp3/2026.08.04/15.19.48_train_ohm_dp3_ohm_processed/checkpoints/latest.ckpt}"
+CHECKPOINT="${CHECKPOINT:-logs/dagger/2026.08.10/23.50.54_largebox_dp3_multi_dagger/checkpoints/latest.ckpt}"
+
 NUM_ENVS="${NUM_ENVS:-4}"
 NUM_EVAL_STEPS="${NUM_EVAL_STEPS:-500}"
 EXECUTION_ACTION_STEPS="${EXECUTION_ACTION_STEPS:-}"
@@ -31,6 +33,11 @@ if [[ -z "${VALIDATE_TRAJECTORY+x}" ]]; then
   VALIDATE_TRAJECTORY="$RANDOMIZE_TRAJECTORY"
 fi
 USE_VIS_TRAJ="${USE_VIS_TRAJ:-False}"
+# Keep reset-state noise separate from simulator startup randomization. The
+# default eval preset disables startup DR, while the motion command retains its
+# configured initial pose noise.
+INITIAL_NOISE_SCALE="${INITIAL_NOISE_SCALE:-1.0}"
+RANDOMIZE_ROBOT_INITIAL_POSE="${RANDOMIZE_ROBOT_INITIAL_POSE:-True}"
 
 TRAJECTORY_GLOBAL_ROTATION_RANGE="${TRAJECTORY_GLOBAL_ROTATION_RANGE:-0.05}"
 TRAJECTORY_GLOBAL_TRANSLATION_RANGE="${TRAJECTORY_GLOBAL_TRANSLATION_RANGE:-[0.02,0.02,0.0]}"
@@ -52,7 +59,7 @@ TRAJECTORY_VALIDATION_POSTURE_GAIN="${TRAJECTORY_VALIDATION_POSTURE_GAIN:-0.1}"
 TRAJECTORY_ORIGINAL_REFERENCE_FRACTION="${TRAJECTORY_ORIGINAL_REFERENCE_FRACTION:-0.05}"
 # MOTION_FILE="${MOTION_FILE:-data/retargeting/converted_res/object_interaction/sub3_woodchair_002_mj_w_obj.npz}"
 # OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/objects/woodchair/woodchair.urdf}"
-MOTION_FILE="${MOTION_FILE:-data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz}"
+MOTION_FILE="${MOTION_FILE:-data/retargeting/converted_res/object_interaction/sub3_largebox_004_mj_w_obj.npz}"
 OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/objects/largebox/largebox.urdf}"
 CONTACT_ENABLED="${CONTACT_ENABLED:-True}"
 CONTACT_FILE="${CONTACT_FILE:-}"
@@ -82,8 +89,8 @@ ROBOT_POINTCLOUD_PATH="${ROBOT_POINTCLOUD_PATH:-assets/robots/g1/pointclouds/mai
 ROBOT_POINTCLOUD_MODE="${ROBOT_POINTCLOUD_MODE:-}"
 USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
 case "${USE_DELTA_ACTION,,}" in
-  true|1|yes|y) DEFAULT_DATASET_NAME=sub3_largebox_003_w_hands_contact_traj_dr_delta ;;
-  false|0|no|n) DEFAULT_DATASET_NAME=sub3_largebox_003_w_hands_contact_traj_dr ;;
+  true|1|yes|y) DEFAULT_DATASET_NAME=sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr_delta ;;
+  false|0|no|n) DEFAULT_DATASET_NAME=sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr ;;
   *) echo "USE_DELTA_ACTION must be true/false or 1/0" >&2; exit 2 ;;
 esac
 DATASET_NAME="${DATASET_NAME:-$DEFAULT_DATASET_NAME}"
@@ -171,12 +178,10 @@ case "${RANDOMIZATION_MODE,,}" in
   none)
     RANDOMIZATION_MODE=none
     RANDOMIZATION_PRESET="randomization:g1-29dof-wbt-minimal"
-    RANDOMIZE_ROBOT_INITIAL_POSE=False
     ;;
   object|both)
     RANDOMIZATION_MODE="${RANDOMIZATION_MODE,,}"
     RANDOMIZATION_PRESET="randomization:g1-29dof-wbt-simple-w-object"
-    [[ "$RANDOMIZATION_MODE" == both ]] && RANDOMIZE_ROBOT_INITIAL_POSE=True || RANDOMIZE_ROBOT_INITIAL_POSE=False
     RANDOMIZATION_ARGS+=(
       --randomization.setup-terms.scale-object-rigid-body-mass-startup.params.object-mass-scale-range "$OBJECT_MASS_SCALE_RANGE"
       --randomization.setup-terms.scale-object-rigid-body-friction-startup.params.object-friction-scale-range "$OBJECT_FRICTION_SCALE_RANGE"
@@ -190,13 +195,12 @@ case "${RANDOMIZATION_MODE,,}" in
   robot_init)
     RANDOMIZATION_MODE=robot_init
     RANDOMIZATION_PRESET="randomization:g1-29dof-wbt-minimal"
-    RANDOMIZE_ROBOT_INITIAL_POSE=True
     ;;
   *) echo "RANDOMIZATION_MODE must be none, object, robot_init, or both" >&2; exit 2 ;;
 esac
 
 RANDOMIZATION_ARGS+=(
-  --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.overall-noise-scale 0.0
+  --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.overall-noise-scale "$INITIAL_NOISE_SCALE"
   --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.randomize-robot-initial-pose "$RANDOMIZE_ROBOT_INITIAL_POSE"
   --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.robot-position-noise "$ROBOT_POSITION_NOISE"
   --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.robot-position-noise-limit "$ROBOT_POSITION_NOISE_LIMIT"

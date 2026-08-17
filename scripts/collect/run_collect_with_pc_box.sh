@@ -81,6 +81,7 @@ ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-}"
 COLLECT_CAMERA_TIMESERIES="${COLLECT_CAMERA_TIMESERIES:-False}"
 COLLECT_OBSERVATION_POINTCLOUD="${COLLECT_OBSERVATION_POINTCLOUD:-True}"
 COLLECT_DEBUG_CHANNELS="${COLLECT_DEBUG_CHANNELS:-False}"
+ANONYMIZE_SOURCE_ROUTING="${ANONYMIZE_SOURCE_ROUTING:-False}"
 USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
 SAVE_EGO_CAMERA_SAMPLED_FRAMES="${SAVE_EGO_CAMERA_SAMPLED_FRAMES:-False}"
 EGO_CAMERA_SAMPLE_INTERVAL="${EGO_CAMERA_SAMPLE_INTERVAL:-10}"
@@ -191,6 +192,7 @@ COLLECT_FLAGS=()
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$COLLECT_CAMERA_TIMESERIES" "--collect.collect-ego-camera-timeseries" "--collect.no-collect-ego-camera-timeseries")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$COLLECT_OBSERVATION_POINTCLOUD" "--collect.collect-observation-pointcloud" "--collect.no-collect-observation-pointcloud")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$COLLECT_DEBUG_CHANNELS" "--collect.collect-debug-channels" "--collect.no-collect-debug-channels")
+while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$ANONYMIZE_SOURCE_ROUTING" "--collect.anonymize-source-routing" "--collect.no-anonymize-source-routing")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$USE_DELTA_ACTION" "--collect.use-delta-action" "--collect.no-use-delta-action")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$SAVE_EGO_CAMERA_SAMPLED_FRAMES" "--collect.save-ego-camera-sampled-frames" "--collect.no-save-ego-camera-sampled-frames")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$VIDEO_ENABLED" "--collect.record-video" "--collect.no-record-video")
@@ -294,6 +296,7 @@ echo "Headless: $HEADLESS_TYRO"
 echo "Camera timeseries: $COLLECT_CAMERA_TIMESERIES"
 echo "Observation pointcloud: $COLLECT_OBSERVATION_POINTCLOUD"
 echo "Debug channels: $COLLECT_DEBUG_CHANNELS"
+echo "Trajectory identity: $([[ "${ANONYMIZE_SOURCE_ROUTING,,}" =~ ^(true|1|yes|y)$ ]] && echo traj_id-only || echo source-routing-preserved)"
 echo "Use delta action: $USE_DELTA_ACTION"
 echo "Sampled depth frames: enabled=$SAVE_EGO_CAMERA_SAMPLED_FRAMES trajectory=$EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX interval=$EGO_CAMERA_SAMPLE_INTERVAL"
 echo "Include terrain: $INCLUDE_TERRAIN"

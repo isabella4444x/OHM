@@ -87,7 +87,7 @@ def save_student_checkpoint(
     dagger_cfg: dict[str, object],
     epoch: int,
     global_step: int,
-    replay_summary: dict[str, int],
+    replay_summary: dict[str, int | float],
 ) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

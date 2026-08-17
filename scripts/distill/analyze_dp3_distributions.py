@@ -510,7 +510,8 @@ def _offline_student_samples(
         "training_future_condition_pointcloud": [],
     }
     count = 0
-    action_index = int(cfg.n_obs_steps) - 1
+    temporal_stride = int(getattr(cfg.policy, "temporal_stride", 1))
+    action_index = (int(cfg.n_obs_steps) - 1) * temporal_stride
     with torch.inference_mode():
         for batch in loader:
             remaining = max_samples - count
@@ -846,7 +847,8 @@ def main() -> None:
 
     n_obs_steps = int(cfg.n_obs_steps)
     horizon = int(cfg.horizon)
-    condition_start_steps = online_steps - n_obs_steps + 1
+    temporal_stride = int(getattr(cfg.policy, "temporal_stride", 1))
+    condition_start_steps = online_steps - (n_obs_steps - 1) * temporal_stride
     horizon_steps = condition_start_steps[:, None] + np.arange(horizon)[None, :]
     min_step = int(raw["matched_motion_timestep"].min())
     max_step = int(raw["matched_motion_timestep"].max())

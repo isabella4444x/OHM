@@ -1,0 +1,21 @@
+defaults:
+  - train_ohm_dp3
+  - override /task: ohm_processed_stride
+  - _self_
+
+name: train_ohm_dp3_stride
+
+# Multi-rate temporal layout:
+# - observations are sampled at [t-5, t]
+# - actions and local conditions remain dense at the 50 Hz control rate
+# - action_pred[:, 5:10] is executed before replanning
+temporal_stride: 5
+horizon: 40
+n_obs_steps: 2
+n_action_steps: 5
+future_cond_offsets: [50, 100]
+cover_valid_action_chunks: true
+
+policy:
+  temporal_stride: ${temporal_stride}
+  apply_action_loss_mask: true

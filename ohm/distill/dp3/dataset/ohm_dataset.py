@@ -64,6 +64,10 @@ class OHMDP3Dataset(BaseDataset):
         expected_use_delta_action: bool | None = None,
         expected_with_base: bool | None = None,
         expected_relative_pose_to_base: bool | None = None,
+        expected_include_vel: bool | None = None,
+        expected_include_prev: bool | None = None,
+        expected_actual_condition_timestep_offset: int | None = None,
+        expected_object_condition_frame_timestep_offset: int | None = None,
     ) -> None:
         self.horizon = int(horizon)
         self.pad_before = int(pad_before)
@@ -120,6 +124,12 @@ class OHMDP3Dataset(BaseDataset):
             if expected_relative_pose_to_base is None
             else bool(expected_relative_pose_to_base)
         )
+        self.include_vel = (
+            None if expected_include_vel is None else bool(expected_include_vel)
+        )
+        self.include_prev = (
+            None if expected_include_prev is None else bool(expected_include_prev)
+        )
         if self.relative_pose_to_base and not self.with_base:
             raise ValueError("expected_relative_pose_to_base=True requires expected_with_base=True")
 
@@ -129,6 +139,10 @@ class OHMDP3Dataset(BaseDataset):
             self.use_delta_action,
             self.with_base,
             self.relative_pose_to_base,
+            self.include_vel,
+            self.include_prev,
+            expected_actual_condition_timestep_offset,
+            expected_object_condition_frame_timestep_offset,
         )
         cache_base = Path(cache_dir).expanduser() if cache_dir else shards[0].parent / ".ohm_dp3_cache"
         signature = json.dumps(
@@ -149,7 +163,11 @@ class OHMDP3Dataset(BaseDataset):
         if not self.episodes:
             raise RuntimeError("No episodes found in processed OHM data")
         self.contract = self._validate_contract()
-        expected_proprio_shape = (64 if self.with_base else 57,)
+        expected_proprio_shape = (
+            (64 if self.with_base else 57)
+            + (35 if self.include_vel else 0)
+            + (29 if self.include_prev else 0),
+        )
         expected_motion_shape = (62 if self.with_base else 58,)
         if self.with_base is not None and self.contract["proprio"] != expected_proprio_shape:
             raise ValueError(
@@ -188,11 +206,19 @@ class OHMDP3Dataset(BaseDataset):
         expected_use_delta_action: bool | None,
         expected_with_base: bool | None,
         expected_relative_pose_to_base: bool | None,
+        expected_include_vel: bool | None,
+        expected_include_prev: bool | None,
+        expected_actual_condition_timestep_offset: int | None,
+        expected_object_condition_frame_timestep_offset: int | None,
     ) -> None:
         if (
             expected_use_delta_action is None
             and expected_with_base is None
             and expected_relative_pose_to_base is None
+            and expected_include_vel is None
+            and expected_include_prev is None
+            and expected_actual_condition_timestep_offset is None
+            and expected_object_condition_frame_timestep_offset is None
         ):
             return
         for shard in shards:
@@ -245,6 +271,8 @@ class OHMDP3Dataset(BaseDataset):
                     )
             actual_with_base = bool(metadata.get("with_base", False))
             actual_relative = bool(metadata.get("relative_pose_to_base", False))
+            actual_include_vel = bool(metadata.get("include_vel", False))
+            actual_include_prev = bool(metadata.get("include_prev", False))
             actual_condition_pc_frame = metadata.get(
                 "condition_pointcloud_coordinate_frame",
                 "ego_camera",
@@ -253,6 +281,33 @@ class OHMDP3Dataset(BaseDataset):
                 "motion_condition_remaining_coordinate_frame",
                 "ego_camera",
             )
+            actual_condition_offset = int(
+                metadata.get("actual_condition_timestep_offset", 0)
+            )
+            actual_condition_frame_offset = int(
+                metadata.get("object_condition_frame_timestep_offset", 0)
+            )
+            if (
+                expected_actual_condition_timestep_offset is not None
+                and actual_condition_offset
+                != int(expected_actual_condition_timestep_offset)
+            ):
+                raise ValueError(
+                    "Training object-condition timestep mismatch: "
+                    f"config expects t+{expected_actual_condition_timestep_offset}, "
+                    f"but {shard} declares t+{actual_condition_offset}. Reprocess the data."
+                )
+            if (
+                expected_object_condition_frame_timestep_offset is not None
+                and actual_condition_frame_offset
+                != int(expected_object_condition_frame_timestep_offset)
+            ):
+                raise ValueError(
+                    "Training object-condition frame mismatch: "
+                    f"config expects frame(t+{expected_object_condition_frame_timestep_offset}), "
+                    f"but {shard} declares frame(t+{actual_condition_frame_offset}). "
+                    "Reprocess the data."
+                )
             if (
                 expected_with_base is not None
                 and actual_with_base != expected_with_base
@@ -270,6 +325,18 @@ class OHMDP3Dataset(BaseDataset):
                     "Training relative-pose contract mismatch: "
                     f"config relative_pose_to_base={expected_relative_pose_to_base}, "
                     f"but {shard} declares relative_pose_to_base={actual_relative}."
+                )
+            if expected_include_vel is not None and actual_include_vel != expected_include_vel:
+                raise ValueError(
+                    "Training proprio dynamics mismatch: "
+                    f"config include_vel={expected_include_vel}, but {shard} declares "
+                    f"include_vel={actual_include_vel}. Reprocess the data."
+                )
+            if expected_include_prev is not None and actual_include_prev != expected_include_prev:
+                raise ValueError(
+                    "Training previous-action mismatch: "
+                    f"config include_prev={expected_include_prev}, but {shard} declares "
+                    f"include_prev={actual_include_prev}. Reprocess the data."
                 )
             if expected_relative_pose_to_base:
                 if actual_condition_pc_frame != "pelvis_heading":

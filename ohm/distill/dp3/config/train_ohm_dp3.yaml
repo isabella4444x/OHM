@@ -15,7 +15,11 @@ message: "" # optional suffix to distinguish runs in wandb
 use_delta_action: false  # persisted in checkpoints; must match processed dataset/controller
 with_base: ${task.with_base}
 relative_pose_to_base: ${task.relative_pose_to_base}
+include_vel: ${task.include_vel}
+include_prev: ${task.include_prev}
 condition_pointcloud_coordinate_frame: ${task.condition_pointcloud_coordinate_frame}
+actual_condition_timestep_offset: ${task.actual_condition_timestep_offset}
+object_condition_frame_timestep_offset: ${task.object_condition_frame_timestep_offset}
 motion_condition_remaining_coordinate_frame: ${task.motion_condition_remaining_coordinate_frame}
 
 policy:

@@ -90,8 +90,9 @@ class ProcessedDistillEpisode:
 class RolloutTarWriter:
     """Atomically write multiple rollout episodes into one uncompressed data.tar."""
 
-    def __init__(self, output_dir: str | Path):
+    def __init__(self, output_dir: str | Path, *, traj_id_only: bool = False):
         self.output_dir = Path(output_dir)
+        self.traj_id_only = bool(traj_id_only)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.tar_path = self.output_dir / "data.tar"
         self.incomplete_tar_path = self.output_dir / "data.tar.incomplete"
@@ -118,7 +119,12 @@ class RolloutTarWriter:
                 name,
                 {"shape": ["T", *array.shape[1:]], "dtype": str(array.dtype)},
             )
-        episode_metadata = {**episode.metadata, "trajectory_id": episode_index, "length": length}
+        episode_metadata = {**episode.metadata, "length": length}
+        if self.traj_id_only:
+            episode_metadata.pop("trajectory_id", None)
+            episode_metadata["traj_id"] = episode_index
+        else:
+            episode_metadata["trajectory_id"] = episode_index
         self._add_bytes(
             f"{key}/metadata.json",
             json.dumps(episode_metadata, indent=2).encode("utf-8"),

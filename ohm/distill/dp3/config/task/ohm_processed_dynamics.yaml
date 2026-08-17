@@ -1,0 +1,57 @@
+name: ohm_processed_dynamics
+task_name: ohm_processed_dynamics
+use_synthetic_robot_pointcloud: true
+with_base: true
+relative_pose_to_base: true
+include_vel: true
+include_prev: true
+condition_pointcloud_coordinate_frame: pelvis_heading
+actual_condition_timestep_offset: 1
+object_condition_frame_timestep_offset: 1
+motion_condition_remaining_coordinate_frame: pelvis_heading
+
+shape_meta:
+  obs:
+    proprio:
+      shape: [128]
+      type: low_dim
+    observation_pointcloud:
+      shape: [2048, 3]
+      type: point_cloud
+    synthetic_robot_pointcloud:
+      shape: [1024, 3]
+      type: point_cloud
+  cond:
+    motion_condition:
+      shape: [62]
+      type: low_dim
+    condition_pointcloud:
+      shape: [1024, 3]
+      type: point_cloud
+  action:
+    shape: [29]
+
+env_runner: null
+
+dataset:
+  _target_: ohm.distill.dp3.dataset.ohm_dataset.OHMDP3Dataset
+  shard_pattern:
+    - ${oc.env:OHM_DP3_DATA,data/collect/processed/woodchair_002_w_hands/data.tar}
+  cache_dir: ${oc.env:OHM_DP3_CACHE,/home/salty/OHM/data/collect/processed/.ohm_dp3_cache}
+  horizon: ${horizon}
+  n_obs_steps: ${n_obs_steps}
+  pad_before: ${eval:'${n_obs_steps}-1'}
+  pad_after: ${eval:'${n_action_steps}-1'}
+  future_cond_offsets: ${future_cond_offsets}
+  seed: ${training.seed}
+  val_ratio: 0.1
+  max_episodes: null
+  action_clip: [-10.0, 10.0]
+  use_synthetic_robot_pointcloud: ${task.use_synthetic_robot_pointcloud}
+  expected_use_delta_action: ${use_delta_action}
+  expected_with_base: ${task.with_base}
+  expected_relative_pose_to_base: ${task.relative_pose_to_base}
+  expected_include_vel: ${task.include_vel}
+  expected_include_prev: ${task.include_prev}
+  expected_actual_condition_timestep_offset: ${task.actual_condition_timestep_offset}
+  expected_object_condition_frame_timestep_offset: ${task.object_condition_frame_timestep_offset}

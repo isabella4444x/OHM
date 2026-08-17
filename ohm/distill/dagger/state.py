@@ -12,11 +12,19 @@ from ohm.collect.play_collect_data_with_pc import (
     _build_observation_pointcloud,
     _motion_command,
 )
-from ohm.collect.process import _as_object_pose, _build_motion_condition, _build_proprio
+from ohm.collect.process import (
+    _as_object_pose,
+    _build_motion_condition,
+    _build_proprio,
+    _find_body_index,
+)
 from ohm.distill.dp3.pointcloud_utils import (
     TemplateLibrary,
     build_condition_pointcloud,
     build_robot_pointcloud,
+    matrix_to_quat_xyzw,
+    quat_xyzw_to_matrix,
+    transform_poses_to_base_heading,
     transform_poses_to_camera,
 )
 
@@ -67,13 +75,138 @@ def _local_position(value: torch.Tensor, origins: torch.Tensor | None) -> torch.
     return value - origin
 
 
+def _actual_object_pose_env_local(env: Any, origins: torch.Tensor | None) -> tuple[np.ndarray, np.ndarray]:
+    """Read the simulated object pose for the current rollout state.
+
+    This is deliberately separate from motion.object_pos_w. The latter is
+    the ideal/reference object trajectory and is appropriate for evaluation,
+    but it must not leak into an online DAgGER training transition. IsaacSim's
+    actor-state API returns world positions with environment origins applied;
+    remove that origin exactly once so the result shares the env-local frame
+    used by robot_body_pos_w and the offline processor.
+    """
+    simulator = env.simulator
+    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.long)
+    try:
+        states = simulator.get_actor_states(["object"], env_ids)
+    except Exception as error:  # pragma: no cover - simulator-specific failure
+        raise RuntimeError(
+            "DAgGER actual-object condition requires an actor named 'object' "
+            "in the simulator"
+        ) from error
+    if not isinstance(states, torch.Tensor) or states.ndim != 2 or states.shape[0] != env.num_envs:
+        raise RuntimeError(
+            "Simulator object actor state must have shape [num_envs, >=7], "
+            f"got {getattr(states, 'shape', None)}"
+        )
+    if states.shape[1] < 7:
+        raise RuntimeError(
+            f"Simulator object actor state has only {states.shape[1]} values; expected >=7"
+        )
+    object_pos = _local_position(states[:, :3], origins)
+    object_quat = states[:, 3:7]
+    return _numpy(object_pos), _numpy(object_quat)
+
+
 def _camera_pose_env_local(env: Any, camera_pose: torch.Tensor) -> torch.Tensor:
-    origins = _env_origins(env)
-    if origins is None:
-        return camera_pose
-    result = camera_pose.clone()
-    result[:, :3] -= origins
-    return result
+    """Return the camera pose in the collected env-local frame.
+
+    ``IsaacSimPointcloud.get_ego_camera_pose`` already subtracts
+    ``scene.env_origins``.  Subtracting the origins here again makes every
+    non-zero-grid environment use an invalid camera pose and was the source of
+    a silent multi-env DAgGER data mismatch.
+    """
+    del env
+    return camera_pose
+
+
+def _reference_camera_pose_from_rigid_mount(
+    current_parent_pos: np.ndarray,
+    current_parent_quat: np.ndarray,
+    current_camera_pose: np.ndarray,
+    reference_parent_pos: np.ndarray,
+    reference_parent_quat: np.ndarray,
+) -> np.ndarray:
+    """Move the live rigid camera mount onto a reference body pose.
+
+    All positions are env-local and all quaternions are XYZW.  This preserves
+    the configured link-to-camera extrinsic while building past/future
+    reference conditions for a moving ego camera.
+    """
+    current_parent_pos = np.asarray(current_parent_pos, dtype=np.float32)
+    current_parent_quat = np.asarray(current_parent_quat, dtype=np.float32)
+    current_camera_pose = np.asarray(current_camera_pose, dtype=np.float32)
+    reference_parent_pos = np.asarray(reference_parent_pos, dtype=np.float32)
+    reference_parent_quat = np.asarray(reference_parent_quat, dtype=np.float32)
+    batch_size = current_camera_pose.shape[0]
+    expected_shapes = {
+        "current_parent_pos": (batch_size, 3),
+        "current_parent_quat": (batch_size, 4),
+        "current_camera_pose": (batch_size, 7),
+        "reference_parent_pos": (batch_size, 3),
+        "reference_parent_quat": (batch_size, 4),
+    }
+    actual_shapes = {
+        "current_parent_pos": current_parent_pos.shape,
+        "current_parent_quat": current_parent_quat.shape,
+        "current_camera_pose": current_camera_pose.shape,
+        "reference_parent_pos": reference_parent_pos.shape,
+        "reference_parent_quat": reference_parent_quat.shape,
+    }
+    for name, expected in expected_shapes.items():
+        if actual_shapes[name] != expected:
+            raise ValueError(f"{name} must have shape {expected}, got {actual_shapes[name]}")
+
+    current_parent_rot = quat_xyzw_to_matrix(current_parent_quat)
+    current_camera_rot = quat_xyzw_to_matrix(current_camera_pose[:, 3:7])
+    parent_rot_inv = np.swapaxes(current_parent_rot, -1, -2)
+    parent_to_camera_pos = np.einsum(
+        "bij,bj->bi", parent_rot_inv, current_camera_pose[:, :3] - current_parent_pos
+    )
+    parent_to_camera_rot = parent_rot_inv @ current_camera_rot
+
+    reference_parent_rot = quat_xyzw_to_matrix(reference_parent_quat)
+    reference_camera_pos = reference_parent_pos + np.einsum(
+        "bij,bj->bi", reference_parent_rot, parent_to_camera_pos
+    )
+    reference_camera_rot = reference_parent_rot @ parent_to_camera_rot
+    reference_camera_quat = matrix_to_quat_xyzw(reference_camera_rot)
+    return np.concatenate([reference_camera_pos, reference_camera_quat], axis=-1).astype(np.float32)
+
+
+def align_online_actual_object_condition(
+    episode: dict[str, np.ndarray],
+    *,
+    timestep_offset: int,
+) -> dict[str, np.ndarray]:
+    """Pair post-state actual-object conditions with transition rows.
+
+    The online collector records the model-ready state at t before stepping
+    IsaacSim.  Each recorded actual condition is expressed in the pelvis (or
+    camera) frame belonging to that same recorded state.  Shifting only that
+    field therefore gives transition t the Vid2Dex hindsight contract:
+    object(t+offset) expressed in frame(t+offset).  The final offset rows have
+    no post-state condition and are dropped.
+    """
+    offset = int(timestep_offset)
+    if offset < 0:
+        raise ValueError("timestep_offset must be non-negative")
+    if offset == 0:
+        return {key: np.asarray(value) for key, value in episode.items()}
+    lengths = {int(np.asarray(value).shape[0]) for value in episode.values()}
+    if len(lengths) != 1:
+        raise ValueError(f"Online episode fields have inconsistent lengths: {sorted(lengths)}")
+    length = lengths.pop()
+    if length <= offset:
+        return {key: np.asarray(value)[:0] for key, value in episode.items()}
+    aligned: dict[str, np.ndarray] = {}
+    for key, value in episode.items():
+        array = np.asarray(value)
+        # condition_pointcloud was built from the actual simulator object at
+        # each collected state; shift it forward. All other fields, including
+        # the expert label/action, remain at the original t row.
+        aligned[key] = array[offset:] if key == "condition_pointcloud" else array[:-offset]
+    return aligned
 
 
 def _metadata(env: Any, motion: Any) -> dict[str, object]:
@@ -112,9 +245,41 @@ class PolicyStateBuilder:
         self.relative_pose_to_base = bool(
             getattr(student_cfg, "relative_pose_to_base", False)
         )
+        task_cfg = getattr(student_cfg, "task", None)
+        self.include_vel = bool(
+            getattr(student_cfg, "include_vel", getattr(task_cfg, "include_vel", False))
+        )
+        self.include_prev = bool(
+            getattr(student_cfg, "include_prev", getattr(task_cfg, "include_prev", False))
+        )
         if self.relative_pose_to_base and not self.with_base:
             raise ValueError("Student relative_pose_to_base=True requires with_base=True")
-        expected_proprio_dim = 64 if self.with_base else 57
+        configured_object_offset = getattr(
+            student_cfg, "actual_condition_timestep_offset", None
+        )
+        configured_frame_offset = getattr(
+            student_cfg, "object_condition_frame_timestep_offset", None
+        )
+        if configured_object_offset is None or configured_frame_offset is None:
+            raise ValueError(
+                "Student checkpoint/config predates the explicit object(t+1) @ "
+                "pelvis(t+1) contract. Reprocess and retrain before DAgGER."
+            )
+        if int(configured_object_offset) != int(contract.object_condition_timestep_offset):
+            raise ValueError(
+                "Student/DAgGER object-condition timestep mismatch: "
+                f"student={configured_object_offset}, "
+                f"collector={contract.object_condition_timestep_offset}"
+            )
+        if int(configured_frame_offset) != int(contract.object_condition_timestep_offset):
+            raise ValueError(
+                "Student/DAgGER object-condition frame mismatch: "
+                f"student frame(t+{configured_frame_offset}), collector "
+                f"frame(t+{contract.object_condition_timestep_offset})"
+            )
+        expected_proprio_dim = (64 if self.with_base else 57) + (
+            35 if self.include_vel else 0
+        ) + (29 if self.include_prev else 0)
         actual_proprio_dim = int(student_cfg.policy.shape_meta.obs.proprio.shape[0])
         expected_motion_dim = 62 if self.with_base else 58
         actual_motion_dim = int(
@@ -123,7 +288,8 @@ class PolicyStateBuilder:
         if actual_proprio_dim != expected_proprio_dim:
             raise ValueError(
                 "Student proprio shape does not match base-pose contract: "
-                f"configured={actual_proprio_dim}, expected={expected_proprio_dim}"
+                f"configured={actual_proprio_dim}, expected={expected_proprio_dim} "
+                f"(include_vel={self.include_vel}, include_prev={self.include_prev})"
             )
         if actual_motion_dim != expected_motion_dim:
             raise ValueError(
@@ -171,6 +337,7 @@ class PolicyStateBuilder:
         *,
         episode_start_steps: torch.Tensor | None = None,
         build_conditions: bool = True,
+        use_actual_object_condition: bool = False,
     ) -> tuple[
         dict[str, torch.Tensor],
         dict[str, torch.Tensor],
@@ -200,10 +367,18 @@ class PolicyStateBuilder:
             raise RuntimeError("Failed to build observation_pointcloud from the ego camera")
 
         origins = _env_origins(env)
+        previous_action = getattr(getattr(env, "action_manager", None), "action", None)
+        if not isinstance(previous_action, torch.Tensor):
+            previous_action = torch.zeros(
+                env.num_envs, int(simulator.dof_pos.shape[-1]), device=device
+            )
         channels = {
             "robot_body_pos_w": _numpy(_local_position(simulator._rigid_body_pos, origins)),
             "robot_body_quat_w": _numpy(simulator._rigid_body_rot),
             "robot_joint_pos": _numpy(simulator.dof_pos),
+            "robot_joint_vel": _numpy(simulator.dof_vel),
+            "robot_root_state": _numpy(simulator.robot_root_states),
+            "previous_action": _numpy(previous_action),
             "reference_body_pos_w": _numpy(_local_position(motion.body_pos_w, origins)),
             "reference_body_quat_w": _numpy(motion.body_quat_w),
         }
@@ -215,6 +390,8 @@ class PolicyStateBuilder:
             camera_pose_np,
             with_base=self.with_base,
             relative_pose_to_base=self.relative_pose_to_base,
+            include_vel=self.include_vel,
+            include_prev=self.include_prev,
         )
 
         robot_pos_cam, robot_quat_cam = transform_poses_to_camera(
@@ -241,6 +418,33 @@ class PolicyStateBuilder:
         if not build_conditions:
             return policy_obs, {}, None
 
+        # The offline processor and eval_distill express every reference
+        # condition in the camera attached to the corresponding reference
+        # robot pose.  Recover that fixed mount transform from the live sensor
+        # instead of reusing the current camera pose for the whole window.
+        camera_attachment_body_name = getattr(
+            simulator, "_ego_pointcloud_body_name", None
+        )
+        if not isinstance(camera_attachment_body_name, str):
+            raise RuntimeError("Ego camera attachment body is unavailable in the simulator")
+        body_names = [str(name) for name in metadata["body_names"]]
+        tracked_body_names = [str(name) for name in metadata["tracked_body_names"]]
+        reference_base_index = _find_body_index(tracked_body_names)
+        try:
+            current_camera_parent_index = body_names.index(camera_attachment_body_name)
+            reference_camera_parent_index = tracked_body_names.index(camera_attachment_body_name)
+        except ValueError as error:
+            raise RuntimeError(
+                f"Ego camera attachment body {camera_attachment_body_name!r} must be "
+                "present in both simulator and tracked reference body names"
+            ) from error
+        current_camera_parent_pos = channels["robot_body_pos_w"][:, current_camera_parent_index]
+        current_camera_parent_quat = channels["robot_body_quat_w"][:, current_camera_parent_index]
+        actual_base_index = _find_body_index(body_names)
+        actual_object_pos, actual_object_quat = (None, None)
+        if use_actual_object_condition and self.contract.object_pointcloud_paths:
+            actual_object_pos, actual_object_quat = _actual_object_pose_env_local(env, origins)
+
         def condition_for_steps(step_values: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
             saved_steps = motion.time_steps.clone()
             try:
@@ -251,46 +455,113 @@ class PolicyStateBuilder:
                     ),
                     "reference_body_quat_w": _numpy(motion.body_quat_w),
                 }
+                reference_base_pos = step_channels["reference_body_pos_w"][:, reference_base_index]
+                reference_base_quat = step_channels["reference_body_quat_w"][:, reference_base_index]
+                step_camera_pose_np = _reference_camera_pose_from_rigid_mount(
+                    current_camera_parent_pos,
+                    current_camera_parent_quat,
+                    camera_pose_np,
+                    step_channels["reference_body_pos_w"][:, reference_camera_parent_index],
+                    step_channels["reference_body_quat_w"][:, reference_camera_parent_index],
+                )
                 motion_condition, _ = _build_motion_condition(
                     step_channels,
                     metadata,
-                    camera_pose_np,
+                    step_camera_pose_np,
                     with_base=self.with_base,
                     relative_pose_to_base=self.relative_pose_to_base,
                 )
 
-                object_steps = torch.minimum(
-                    step_values + self.contract.object_condition_timestep_offset,
-                    motion.motion.motion_end_idx[motion.motion_ids] - 1,
-                )
-                motion.time_steps[:] = object_steps
-                ref_object_pos = getattr(motion, "object_pos_w", None)
-                ref_object_quat = getattr(motion, "object_quat_w", None)
-                if (
-                    ref_object_pos is None
-                    or ref_object_quat is None
-                    or not self.contract.object_pointcloud_paths
-                ):
-                    object_pc = np.zeros(
-                        (env.num_envs, self.contract.cond_object_points, 3),
-                        dtype=np.float32,
-                    )
-                else:
-                    object_pos = _numpy(_local_position(ref_object_pos, origins))
-                    object_quat = _numpy(ref_object_quat)
-                    if object_pos.ndim == 2:
-                        object_pos = object_pos[:, None, :]
-                    if object_quat.ndim == 2:
-                        object_quat = object_quat[:, None, :]
-                    object_pos_cam, object_quat_cam = transform_poses_to_camera(
-                        object_pos, object_quat, camera_pose_np
-                    )
+                if use_actual_object_condition:
+                    # Diagnostic-only path. DAgGER policy inference uses the
+                    # reference branch below; the collector obtains the
+                    # hindsight actual PC separately and shifts it after the
+                    # rollout.  Here the actual object and actual pelvis are
+                    # deliberately from the same current simulator state.
+                    if actual_object_pos is None or actual_object_quat is None:
+                        raise RuntimeError("Actual object condition was requested but no simulator object is available")
+                    object_pos = actual_object_pos[:, None, :]
+                    object_quat = actual_object_quat[:, None, :]
+                    object_base_pos = channels["robot_body_pos_w"][:, actual_base_index]
+                    object_base_quat = channels["robot_body_quat_w"][:, actual_base_index]
+                    if self.relative_pose_to_base:
+                        object_pos_condition, object_quat_condition = transform_poses_to_base_heading(
+                            object_pos,
+                            object_quat,
+                            object_base_pos,
+                            object_base_quat,
+                        )
+                    else:
+                        object_pos_condition, object_quat_condition = transform_poses_to_camera(
+                            object_pos,
+                            object_quat,
+                            camera_pose_np,
+                        )
                     object_pc = build_condition_pointcloud(
-                        _as_object_pose(object_pos_cam, object_quat_cam),
+                        _as_object_pose(object_pos_condition, object_quat_condition),
                         list(self.contract.object_pointcloud_paths),
                         self.templates,
                         sample_count=self.contract.cond_object_points,
                     )
+                else:
+                    # Rollout and evaluation use an ideal reference object.
+                    # The object and its expressing pelvis/camera must both
+                    # come from t+offset. Motion condition remains at t.
+                    object_steps = torch.minimum(
+                        step_values + self.contract.object_condition_timestep_offset,
+                        motion.motion.motion_end_idx[motion.motion_ids] - 1,
+                    )
+                    motion.time_steps[:] = object_steps
+                    ref_object_pos = getattr(motion, "object_pos_w", None)
+                    ref_object_quat = getattr(motion, "object_quat_w", None)
+                    if (
+                        ref_object_pos is None
+                        or ref_object_quat is None
+                        or not self.contract.object_pointcloud_paths
+                    ):
+                        object_pc = np.zeros(
+                            (env.num_envs, self.contract.cond_object_points, 3),
+                            dtype=np.float32,
+                        )
+                    else:
+                        object_pos = _numpy(_local_position(ref_object_pos, origins))
+                        object_quat = _numpy(ref_object_quat)
+                        object_body_pos = _numpy(
+                            _local_position(motion.body_pos_w, origins)
+                        )
+                        object_body_quat = _numpy(motion.body_quat_w)
+                        object_base_pos = object_body_pos[:, reference_base_index]
+                        object_base_quat = object_body_quat[:, reference_base_index]
+                        if object_pos.ndim == 2:
+                            object_pos = object_pos[:, None, :]
+                        if object_quat.ndim == 2:
+                            object_quat = object_quat[:, None, :]
+                        if self.relative_pose_to_base:
+                            object_pos_condition, object_quat_condition = transform_poses_to_base_heading(
+                                object_pos,
+                                object_quat,
+                                object_base_pos,
+                                object_base_quat,
+                            )
+                        else:
+                            object_camera_pose_np = _reference_camera_pose_from_rigid_mount(
+                                current_camera_parent_pos,
+                                current_camera_parent_quat,
+                                camera_pose_np,
+                                object_body_pos[:, reference_camera_parent_index],
+                                object_body_quat[:, reference_camera_parent_index],
+                            )
+                            object_pos_condition, object_quat_condition = transform_poses_to_camera(
+                                object_pos,
+                                object_quat,
+                                object_camera_pose_np,
+                            )
+                        object_pc = build_condition_pointcloud(
+                            _as_object_pose(object_pos_condition, object_quat_condition),
+                            list(self.contract.object_pointcloud_paths),
+                            self.templates,
+                            sample_count=self.contract.cond_object_points,
+                        )
                 terrain_pc = np.zeros(
                     (env.num_envs, self.contract.cond_terrain_points, 3),
                     dtype=np.float32,
@@ -333,3 +604,63 @@ class PolicyStateBuilder:
         )
         future_cond = build_window(future_offsets) if future_offsets else None
         return policy_obs, policy_cond, future_cond
+
+    def build_actual_object_condition_pointcloud(self) -> torch.Tensor:
+        """Build current actual object PC in the current actual body frame.
+
+        The collector calls this once per pre-step state, stores it beside the
+        transition, and later shifts the PC by ``object_condition_timestep_offset``.
+        Consequently row t receives object(t+1) in pelvis/camera(t+1), while
+        policy inference itself continues to consume reference conditions.
+        """
+        env = self.env
+        simulator = env.simulator
+        origins = _env_origins(env)
+        body_names = [
+            str(name)
+            for name in getattr(
+                simulator, "body_names", getattr(simulator, "_body_list", [])
+            )
+        ]
+        base_index = _find_body_index(body_names)
+        body_pos = _numpy(_local_position(simulator._rigid_body_pos, origins))
+        body_quat = _numpy(simulator._rigid_body_rot)
+        object_pos, object_quat = _actual_object_pose_env_local(env, origins)
+        object_pos = object_pos[:, None, :]
+        object_quat = object_quat[:, None, :]
+
+        if self.relative_pose_to_base:
+            object_pos_condition, object_quat_condition = transform_poses_to_base_heading(
+                object_pos,
+                object_quat,
+                body_pos[:, base_index],
+                body_quat[:, base_index],
+            )
+        else:
+            camera_obs = env.get_camera_observations()
+            if not isinstance(camera_obs, dict) or "camera_pose" not in camera_obs:
+                raise RuntimeError("Actual object condition requires ego camera_pose")
+            camera_pose = _numpy(
+                _camera_pose_env_local(env, camera_obs["camera_pose"])
+            )
+            object_pos_condition, object_quat_condition = transform_poses_to_camera(
+                object_pos,
+                object_quat,
+                camera_pose,
+            )
+
+        object_pc = build_condition_pointcloud(
+            _as_object_pose(object_pos_condition, object_quat_condition),
+            list(self.contract.object_pointcloud_paths),
+            self.templates,
+            sample_count=self.contract.cond_object_points,
+        )
+        terrain_pc = np.zeros(
+            (env.num_envs, self.contract.cond_terrain_points, 3),
+            dtype=np.float32,
+        )
+        return torch.as_tensor(
+            np.concatenate([object_pc, terrain_pc], axis=1),
+            device=env.device,
+            dtype=torch.float32,
+        )

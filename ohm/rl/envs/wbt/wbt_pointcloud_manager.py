@@ -103,6 +103,107 @@ class WholeBodyTrackingPointCloudManager(WholeBodyTrackingManager):
             ),
         )
         super().__init__(tyro_config, device=device)
+        motion_term = getattr(getattr(tyro_config, "command", None), "setup_terms", {}).get(
+            "motion_command"
+        )
+        motion_cfg = getattr(motion_term, "params", {}).get("motion_config") if motion_term else None
+        self._condition_pc_visualization_enabled = bool(
+            getattr(motion_cfg, "use_vis_condition_pc", False)
+        )
+        self._condition_pc_point_radius = float(
+            getattr(motion_cfg, "vis_condition_pc_point_radius", 0.006)
+        )
+        self._condition_pc_visualizer = None
+        self._condition_pc_actual = None
+        self._condition_pc_expected = None
+        if self._condition_pc_visualization_enabled:
+            self._setup_condition_pointcloud_visualizer()
+
+    def _setup_condition_pointcloud_visualizer(self) -> None:
+        """Create a red(actual)/cyan(reference) object-PC overlay."""
+        import isaaclab.sim as sim_utils
+        from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
+
+        cfg = VisualizationMarkersCfg(
+            prim_path="/Visuals/ConditionPointCloudComparison",
+            markers={
+                "actual_hindsight": sim_utils.SphereCfg(
+                    radius=self._condition_pc_point_radius,
+                    visual_material=sim_utils.PreviewSurfaceCfg(
+                        diffuse_color=(1.0, 0.05, 0.05)
+                    ),
+                ),
+                "expected_reference": sim_utils.SphereCfg(
+                    radius=self._condition_pc_point_radius,
+                    visual_material=sim_utils.PreviewSurfaceCfg(
+                        diffuse_color=(0.05, 1.0, 1.0)
+                    ),
+                ),
+            },
+        )
+        self._condition_pc_visualizer = VisualizationMarkers(cfg)
+
+    def install_condition_pointcloud_comparison(
+        self,
+        actual_hindsight_points_env: torch.Tensor,
+        expected_reference_points_env: torch.Tensor,
+        env_id: int | None = 0,
+    ) -> None:
+        """Install replay point-cloud sequences for the optional overlay.
+
+        Inputs are env-local XYZ arrays with shape ``[T,N,3]`` or ``[N,3]``;
+        a batch ``[B,T,N,3]`` may be supplied when ``env_id`` is ``None``.
+        They are intentionally not fed to the policy and do not alter reward.
+        """
+        if self._condition_pc_visualizer is None:
+            return
+        actual = torch.as_tensor(actual_hindsight_points_env, device=self.device, dtype=torch.float32)
+        expected = torch.as_tensor(expected_reference_points_env, device=self.device, dtype=torch.float32)
+        if actual.ndim not in (3, 4) or expected.ndim not in (3, 4):
+            raise ValueError("Condition-PC overlay expects [T,N,3] or [B,T,N,3] arrays")
+        if env_id is not None and actual.ndim == 4:
+            actual = actual[int(env_id)]
+        if env_id is not None and expected.ndim == 4:
+            expected = expected[int(env_id)]
+        self._condition_pc_actual = actual
+        self._condition_pc_expected = expected
+        self.update_condition_pointcloud_comparison(0, env_id=env_id)
+
+    def update_condition_pointcloud_comparison(
+        self, frame_idx: int, *, env_id: int | None = 0
+    ) -> None:
+        if self._condition_pc_visualizer is None:
+            return
+        actual = self._condition_pc_actual
+        expected = self._condition_pc_expected
+        if actual is None or expected is None:
+            return
+        if actual.ndim == 3:
+            actual = actual[min(max(int(frame_idx), 0), actual.shape[0] - 1)]
+        if expected.ndim == 3:
+            expected = expected[min(max(int(frame_idx), 0), expected.shape[0] - 1)]
+        if actual.ndim == 4:
+            actual = actual[:, min(max(int(frame_idx), 0), actual.shape[1] - 1)]
+        if expected.ndim == 4:
+            expected = expected[:, min(max(int(frame_idx), 0), expected.shape[1] - 1)]
+        points = torch.cat((actual.reshape(-1, 3), expected.reshape(-1, 3)), dim=0)
+        marker_indices = torch.cat(
+            (
+                torch.zeros(actual.reshape(-1, 3).shape[0], device=self.device, dtype=torch.long),
+                torch.ones(expected.reshape(-1, 3).shape[0], device=self.device, dtype=torch.long),
+            )
+        )
+        origins = getattr(getattr(self.simulator, "scene", None), "env_origins", None)
+        if origins is not None:
+            if env_id is None and actual.ndim == 2:
+                points = points + origins[0]
+            elif env_id is not None:
+                points = points + origins[int(env_id)]
+        self._condition_pc_visualizer.visualize(points, marker_indices=marker_indices)
+
+    def hide_condition_pointcloud_comparison(self) -> None:
+        if self._condition_pc_visualizer is not None:
+            self._condition_pc_visualizer.set_visibility(False)
 
     def get_ego_pointcloud_world(self):
         return getattr(self.simulator, 'get_ego_pointcloud_world', lambda: None)()

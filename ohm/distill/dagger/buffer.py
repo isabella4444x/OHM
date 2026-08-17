@@ -13,6 +13,8 @@ import numpy as np
 OBS_FIELDS = ("proprio", "observation_pointcloud", "synthetic_robot_pointcloud")
 COND_FIELDS = ("motion_condition", "condition_pointcloud")
 REQUIRED_FIELDS = (*OBS_FIELDS, *COND_FIELDS, "expert_action", "action_loss_mask")
+PROVENANCE_FIELDS = ("offline", "online")
+ROLLOUT_CONTROLLERS = ("offline", "expert", "student", "mixed")
 
 
 class DAggerReplayBuffer:
@@ -28,11 +30,20 @@ class DAggerReplayBuffer:
             raise ValueError("capacity must be positive")
         self.capacity = int(capacity)
         self._episodes: deque[dict[str, np.ndarray]] = deque()
+        self._episode_provenance: deque[str] = deque()
+        self._episode_rollout_controllers: deque[str] = deque()
         self._num_steps = 0
         self._rng = random.Random(seed)
 
     def __len__(self) -> int:
         return self._num_steps
+
+    def clear(self) -> None:
+        """Discard every retained episode and its bookkeeping metadata."""
+        self._episodes.clear()
+        self._episode_provenance.clear()
+        self._episode_rollout_controllers.clear()
+        self._num_steps = 0
 
     @property
     def num_episodes(self) -> int:
@@ -42,7 +53,38 @@ class DAggerReplayBuffer:
     def episodes(self) -> tuple[Mapping[str, np.ndarray], ...]:
         return tuple(self._episodes)
 
-    def add_episode(self, episode: Mapping[str, np.ndarray]) -> int:
+    @property
+    def episode_records(
+        self,
+    ) -> tuple[tuple[Mapping[str, np.ndarray], str, str], ...]:
+        """Return episodes with source/controller metadata for worker transfer."""
+        return tuple(
+            zip(
+                self._episodes,
+                self._episode_provenance,
+                self._episode_rollout_controllers,
+                strict=True,
+            )
+        )
+
+    def add_episode(
+        self,
+        episode: Mapping[str, np.ndarray],
+        *,
+        provenance: str = "online",
+        rollout_controller: str | None = None,
+    ) -> int:
+        if provenance not in PROVENANCE_FIELDS:
+            raise ValueError(
+                f"provenance must be one of {PROVENANCE_FIELDS}, got {provenance!r}"
+            )
+        if rollout_controller is None:
+            rollout_controller = "offline" if provenance == "offline" else "mixed"
+        if rollout_controller not in ROLLOUT_CONTROLLERS:
+            raise ValueError(
+                f"rollout_controller must be one of {ROLLOUT_CONTROLLERS}, "
+                f"got {rollout_controller!r}"
+            )
         missing = [field for field in REQUIRED_FIELDS if field not in episode]
         if missing:
             raise KeyError(f"DAgger episode is missing fields: {missing}")
@@ -64,8 +106,12 @@ class DAggerReplayBuffer:
 
         while self._episodes and self._num_steps + length > self.capacity:
             removed = self._episodes.popleft()
+            self._episode_provenance.popleft()
+            self._episode_rollout_controllers.popleft()
             self._num_steps -= int(removed["expert_action"].shape[0])
         self._episodes.append(arrays)
+        self._episode_provenance.append(provenance)
+        self._episode_rollout_controllers.append(rollout_controller)
         self._num_steps += length
         return length
 
@@ -79,6 +125,9 @@ class DAggerReplayBuffer:
         future_cond_offsets: Sequence[int] = (),
         action_clip: Sequence[float] | None = None,
         device: str | Any = "cpu",
+        return_provenance: bool = False,
+        return_rollout_controller: bool = False,
+        windows: Sequence[tuple[int, int]] | None = None,
     ) -> dict[str, Any]:
         """Sample with the same temporal alignment as ``OHMDP3Dataset``."""
         import torch
@@ -95,26 +144,41 @@ class DAggerReplayBuffer:
         pad_before = n_obs_steps - 1
         pad_after = n_action_steps - 1
 
-        candidates: list[tuple[int, int]] = []
-        for episode_id, episode in enumerate(self._episodes):
-            length = int(episode["expert_action"].shape[0])
-            min_start = -pad_before
-            max_start = length - sample_horizon + pad_after
-            if max_start < min_start:
-                max_start = min_start
-            candidates.extend((episode_id, start) for start in range(min_start, max_start + 1))
+        candidates = self.window_candidates(
+            horizon=horizon,
+            n_obs_steps=n_obs_steps,
+            n_action_steps=n_action_steps,
+            future_cond_offsets=offsets,
+        )
         if not candidates:
             raise RuntimeError("DAgger replay contains no sampleable windows")
+
+        selected_windows = (
+            [self._rng.choice(candidates) for _ in range(batch_size)]
+            if windows is None
+            else list(windows)
+        )
+        if not selected_windows:
+            raise ValueError("windows must not be empty when explicitly supplied")
+        if windows is not None and len(selected_windows) != batch_size:
+            raise ValueError(
+                f"batch_size={batch_size} does not match {len(selected_windows)} windows"
+            )
 
         obs_batch = {field: [] for field in OBS_FIELDS}
         cond_batch = {field: [] for field in COND_FIELDS}
         future_batch = {field: [] for field in COND_FIELDS} if offsets else None
         action_batch: list[np.ndarray] = []
         mask_batch: list[np.ndarray] = []
+        provenance_batch: list[str] = []
+        rollout_controller_batch: list[str] = []
 
-        for _ in range(batch_size):
-            episode_id, start = self._rng.choice(candidates)
+        for episode_id, start in selected_windows:
             episode = self._episodes[episode_id]
+            provenance_batch.append(self._episode_provenance[episode_id])
+            rollout_controller_batch.append(
+                self._episode_rollout_controllers[episode_id]
+            )
             length = int(episode["expert_action"].shape[0])
             seq_idx = np.clip(start + np.arange(horizon), 0, length - 1)
             obs_idx = seq_idx[:n_obs_steps]
@@ -145,11 +209,78 @@ class DAggerReplayBuffer:
             batch["future_cond"] = {
                 field: tensor(values) for field, values in future_batch.items()
             }
+        if return_provenance:
+            # This is trainer bookkeeping only; it is removed before the batch
+            # reaches the DP3 model.
+            batch["_provenance"] = provenance_batch
+        if return_rollout_controller:
+            # Trainer-only metadata; remove it before calling the DP3 model.
+            batch["_rollout_controller"] = rollout_controller_batch
         return batch
+
+    def window_candidates(
+        self,
+        *,
+        horizon: int,
+        n_obs_steps: int,
+        n_action_steps: int,
+        future_cond_offsets: Sequence[int] = (),
+    ) -> list[tuple[int, int]]:
+        """Enumerate all valid padded temporal windows without sampling."""
+        offsets = tuple(sorted({int(value) for value in future_cond_offsets}))
+        if any(value < 0 for value in offsets):
+            raise ValueError("future_cond_offsets must be non-negative")
+        sample_horizon = max(horizon, max(offsets, default=-1) + 1)
+        pad_before = n_obs_steps - 1
+        pad_after = n_action_steps - 1
+        candidates: list[tuple[int, int]] = []
+        for episode_id, episode in enumerate(self._episodes):
+            length = int(episode["expert_action"].shape[0])
+            min_start = -pad_before
+            max_start = length - sample_horizon + pad_after
+            if max_start < min_start:
+                max_start = min_start
+            candidates.extend(
+                (episode_id, start)
+                for start in range(min_start, max_start + 1)
+            )
+        return candidates
+
+    def provenance_summary(self) -> dict[str, int | float]:
+        """Return exact source composition of the currently retained replay."""
+        step_counts = {source: 0 for source in PROVENANCE_FIELDS}
+        episode_counts = {source: 0 for source in PROVENANCE_FIELDS}
+        controller_step_counts = {source: 0 for source in ROLLOUT_CONTROLLERS}
+        controller_episode_counts = {source: 0 for source in ROLLOUT_CONTROLLERS}
+        for episode, source, controller in zip(
+            self._episodes,
+            self._episode_provenance,
+            self._episode_rollout_controllers,
+            strict=True,
+        ):
+            step_counts[source] += int(episode["expert_action"].shape[0])
+            episode_counts[source] += 1
+            controller_step_counts[controller] += int(episode["expert_action"].shape[0])
+            controller_episode_counts[controller] += 1
+        total = max(int(self._num_steps), 1)
+        result: dict[str, int | float] = {}
+        for source in PROVENANCE_FIELDS:
+            if step_counts[source] <= 0:
+                continue
+            result[f"{source}_steps"] = step_counts[source]
+            result[f"{source}_episodes"] = episode_counts[source]
+            result[f"{source}_fraction"] = step_counts[source] / total
+        for controller in ROLLOUT_CONTROLLERS:
+            if controller_step_counts[controller] <= 0:
+                continue
+            result[f"{controller}_rollout_steps"] = controller_step_counts[controller]
+            result[f"{controller}_rollout_episodes"] = controller_episode_counts[controller]
+        return result
 
     def summary(self) -> dict[str, int]:
         return {
             "capacity": self.capacity,
             "num_steps": self._num_steps,
             "num_episodes": len(self._episodes),
+            **self.provenance_summary(),
         }

@@ -115,6 +115,17 @@ class MotionConfig:
     body_names_to_track: list[str]
     """Key body names to track, used for reward/termination computation."""
 
+    motion_files: list[str] = field(default_factory=list)
+    """Ordered motion-file list for multi-sequence training.
+
+    When non-empty, this takes precedence over ``motion_dir`` and ``motion_file``.
+    Use it with ``WholeBodyTrackingManagerMulti`` to keep an even, fixed
+    environment-to-motion assignment.
+    """
+
+    contact_files: list[str] = field(default_factory=list)
+    """Optional contact-file list aligned one-to-one with ``motion_files``."""
+
     motion_dir: str = ""
     """Directory (or comma-separated directories) of .npz motion files.
     When non-empty, takes precedence over motion_file."""
@@ -124,6 +135,12 @@ class MotionConfig:
 
     use_vis_traj: bool = True
     """Whether to visualize the reference hand and ankle trajectories."""
+
+    use_vis_condition_pc: bool = False
+    """Overlay actual hindsight and expected reference object PCs in pointcloud replay."""
+
+    vis_condition_pc_point_radius: float = 0.006
+    """Sphere radius used by the condition-PC comparison overlay."""
 
     randomize_trajectory: bool = False
     """Apply hierarchical planar transforms to the reference trajectory."""

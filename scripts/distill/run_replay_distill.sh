@@ -61,6 +61,8 @@ VIDEO_CAMERA_OFFSET="${VIDEO_CAMERA_OFFSET:-2.0,2.0,1.0}"
 VIDEO_CAMERA_TARGET_OFFSET="${VIDEO_CAMERA_TARGET_OFFSET:-0.0,0.0,0.3}"
 VIDEO_TRACKING_BODY="${VIDEO_TRACKING_BODY:-auto}"
 VIDEO_CAMERA_SMOOTHING="${VIDEO_CAMERA_SMOOTHING:-0.95}"
+VISUALIZE_CONDITION_PC="${VISUALIZE_CONDITION_PC:-False}"
+CONDITION_PC_POINT_RADIUS="${CONDITION_PC_POINT_RADIUS:-0.006}"
 
 EXP_PRESET="${EXP_PRESET:-exp:g1-29dof-wbt-w-object}"
 LOGGER_PRESET="${LOGGER_PRESET:-logger:disabled}"
@@ -69,6 +71,7 @@ RANDOMIZATION_MODE="${RANDOMIZATION_MODE:-none}"
 CONTACT_ENABLED="${CONTACT_ENABLED:-True}"
 MOTION_FILE="${MOTION_FILE:-data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz}"
 CONTACT_FILE="${CONTACT_FILE:-}"
+HIDE_SOURCE_TEMPLATE_INFO="${HIDE_SOURCE_TEMPLATE_INFO:-False}"
 OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/objects/largebox/largebox.urdf}"
 NUM_ENVS="${NUM_ENVS:-1}"
 HEADLESS="${HEADLESS:-True}"
@@ -165,6 +168,13 @@ fi
 if [[ "${VIDEO_ENABLED,,}" == "true" || "$VIDEO_ENABLED" == "1" ]]; then
   REPLAY_FLAGS+=(--video --video-dir "$VIDEO_DIR")
 fi
+case "${VISUALIZE_CONDITION_PC,,}" in
+  true|1|yes|y)
+    REPLAY_FLAGS+=(--visualize-condition-pc --condition-pc-point-radius "$CONDITION_PC_POINT_RADIUS")
+    ;;
+  false|0|no|n) ;;
+  *) echo "VISUALIZE_CONDITION_PC must be true/false or 1/0" >&2; exit 2 ;;
+esac
 [[ -n "$DEVICE" ]] && REPLAY_FLAGS+=(--device "$DEVICE")
 [[ -n "$METRICS_JSON" ]] && REPLAY_FLAGS+=(--metrics-json "$METRICS_JSON")
 
@@ -262,12 +272,24 @@ echo "Dataset name: $DATASET_NAME"
 echo "Data: $DATA"
 echo "Action mode: $([[ "$USE_DELTA_ACTION" == True ]] && echo joint_position_delta_action || echo absolute_action)"
 echo "Trajectory: $TRAJ_IDX; steps: ${NUM_STEPS:-all recorded frames}; envs: $NUM_ENVS; headless: $HEADLESS_TYRO"
-echo "Motion file: $MOTION_FILE"
+case "${HIDE_SOURCE_TEMPLATE_INFO,,}" in
+  true|1|yes|y) HIDE_SOURCE_TEMPLATE_INFO_ENABLED=true ;;
+  false|0|no|n) HIDE_SOURCE_TEMPLATE_INFO_ENABLED=false ;;
+  *) echo "HIDE_SOURCE_TEMPLATE_INFO must be true/false or 1/0" >&2; exit 2 ;;
+esac
+if [[ "$HIDE_SOURCE_TEMPLATE_INFO_ENABLED" != true ]]; then
+  echo "Motion file: $MOTION_FILE"
+fi
 echo "Object URDF: $OBJECT_URDF_FILE"
-echo "Contact enabled: $CONTACT_ENABLED${CONTACT_FILE:+; contact file: $CONTACT_FILE}"
+if [[ "$HIDE_SOURCE_TEMPLATE_INFO_ENABLED" == true ]]; then
+  echo "Contact enabled: $CONTACT_ENABLED"
+else
+  echo "Contact enabled: $CONTACT_ENABLED${CONTACT_FILE:+; contact file: $CONTACT_FILE}"
+fi
 echo "Randomization mode: $RANDOMIZATION_MODE"
 echo "Processed trajectory randomization: inferred from processed dataset metadata"
 echo "Use PC env: $USE_PC; replay mode: $REPLAY_MODE"
+echo "Condition-PC comparison: $VISUALIZE_CONDITION_PC (radius=$CONDITION_PC_POINT_RADIUS)"
 if [[ "$REPLAY_MODE" == "action" && "$STATE_REANCHOR_INTERVAL" -gt 0 ]]; then
   echo "Action replay: recorded-state re-anchor every $STATE_REANCHOR_INTERVAL frame(s)"
 elif [[ "$REPLAY_MODE" == "action" ]]; then

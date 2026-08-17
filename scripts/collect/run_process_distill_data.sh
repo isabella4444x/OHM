@@ -45,6 +45,9 @@ ROBOT_POINTCLOUD_MODE="${ROBOT_POINTCLOUD_MODE:-hands}"
 ROBOT_POINTCLOUD_PATH="${ROBOT_POINTCLOUD_PATH:-assets/robots/g1/pointclouds/main_mesh_collision_halfspherehand_links_pc.npz}"
 ACTION_FIELD="${ACTION_FIELD:-action}"
 MIN_EPI_LEN="${MIN_EPI_LEN:-15}"
+ANONYMIZE_SOURCE_ROUTING="${ANONYMIZE_SOURCE_ROUTING:-False}"
+INCLUDE_VEL="${INCLUDE_VEL:-False}"
+INCLUDE_PREV="${INCLUDE_PREV:-False}"
 
 normalize_bool() {
   case "${1,,}" in
@@ -56,6 +59,9 @@ normalize_bool() {
 
 WITH_BASE_ENABLED="$(normalize_bool "$WITH_BASE")"
 RELATIVE_POSE_TO_BASE_ENABLED="$(normalize_bool "$RELATIVE_POSE_TO_BASE")"
+ANONYMIZE_SOURCE_ROUTING_ENABLED="$(normalize_bool "$ANONYMIZE_SOURCE_ROUTING")"
+INCLUDE_VEL_ENABLED="$(normalize_bool "$INCLUDE_VEL")"
+INCLUDE_PREV_ENABLED="$(normalize_bool "$INCLUDE_PREV")"
 if [[ "$RELATIVE_POSE_TO_BASE_ENABLED" == true && "$WITH_BASE_ENABLED" != true ]]; then
   echo "RELATIVE_POSE_TO_BASE=True requires WITH_BASE=True" >&2
   exit 2
@@ -115,6 +121,15 @@ fi
 if [[ "$DELTA_ACTION_ENABLED" == "true" ]]; then
   extra_args+=(--use-delta-action)
 fi
+if [[ "$ANONYMIZE_SOURCE_ROUTING_ENABLED" == "true" ]]; then
+  extra_args+=(--anonymize-source-routing)
+fi
+if [[ "$INCLUDE_VEL_ENABLED" == "true" ]]; then
+  extra_args+=(--include-vel)
+fi
+if [[ "$INCLUDE_PREV_ENABLED" == "true" ]]; then
+  extra_args+=(--include-prev)
+fi
 
 echo "Processing distillation data..."
 echo "Dataset name: $DATASET_NAME"
@@ -122,10 +137,25 @@ echo "Input: $INPUT_DIR"
 echo "Output tar: $OUTPUT"
 echo "Trajectory randomization: inferred from raw metadata and recorded reference channels"
 if [[ "$WITH_BASE_ENABLED" == true ]]; then
-  echo "Proprio: actual pelvis env-local pose + wrist/ankle poses + robot joint positions (64D)"
+  base_proprio_dim=64
   echo "Motion condition: recorded final reference pelvis + wrists/ankles + remaining tracked bodies (62D)"
 else
-  echo "Proprio: actual wrist/ankle camera-frame poses + robot joint positions (57D)"
+  base_proprio_dim=57
+fi
+proprio_dim=$base_proprio_dim
+proprio_suffix=""
+if [[ "$INCLUDE_VEL_ENABLED" == true ]]; then
+  proprio_dim=$((proprio_dim + 35))
+  proprio_suffix+=" + pelvis angular velocity + joint velocity + projected gravity"
+fi
+if [[ "$INCLUDE_PREV_ENABLED" == true ]]; then
+  proprio_dim=$((proprio_dim + 29))
+  proprio_suffix+=" + previous action"
+fi
+echo "Proprio: base/end-effector poses + joint positions${proprio_suffix} (${proprio_dim}D)"
+if [[ "$WITH_BASE_ENABLED" == true ]]; then
+  echo "Motion condition: recorded final reference pelvis + wrists/ankles + remaining tracked bodies (62D)"
+else
   echo "Motion condition: recorded final reference wrists/ankles + remaining tracked bodies (58D)"
 fi
 echo "With base / relative endpoint poses: $WITH_BASE_ENABLED / $RELATIVE_POSE_TO_BASE_ENABLED"
@@ -138,6 +168,8 @@ echo "Synthetic robot PC: $USE_SYNTHETIC_ROBOT_POINTCLOUD ($NUM_ROBOT_POINTS poi
 echo "Action field: $ACTION_FIELD"
 echo "Use delta action: $USE_DELTA_ACTION"
 echo "Minimum processed episode length: $MIN_EPI_LEN"
+echo "Trajectory identity: $([[ "$ANONYMIZE_SOURCE_ROUTING_ENABLED" == true ]] && echo traj_id-only || echo source-routing-preserved)"
+echo "Include dynamics / previous action: $INCLUDE_VEL_ENABLED / $INCLUDE_PREV_ENABLED"
 
 python -m ohm.collect.process \
   --input "$INPUT_DIR" \

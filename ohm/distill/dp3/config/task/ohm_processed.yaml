@@ -3,7 +3,11 @@ task_name: ohm_processed
 use_synthetic_robot_pointcloud: true
 with_base: true
 relative_pose_to_base: true
+include_vel: false
+include_prev: false
 condition_pointcloud_coordinate_frame: pelvis_heading
+actual_condition_timestep_offset: 1
+object_condition_frame_timestep_offset: 1
 motion_condition_remaining_coordinate_frame: pelvis_heading
 
 shape_meta:
@@ -47,3 +51,7 @@ dataset:
   expected_use_delta_action: ${use_delta_action}
   expected_with_base: ${task.with_base}
   expected_relative_pose_to_base: ${task.relative_pose_to_base}
+  expected_include_vel: ${task.include_vel}
+  expected_include_prev: ${task.include_prev}
+  expected_actual_condition_timestep_offset: ${task.actual_condition_timestep_offset}
+  expected_object_condition_frame_timestep_offset: ${task.object_condition_frame_timestep_offset}
