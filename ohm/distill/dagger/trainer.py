@@ -30,10 +30,15 @@ from ohm.rl.utils.rotations import quat_error_magnitude
 
 
 class DAggerTrainer:
-    """Collect mixture-policy states and supervise every state with the expert.
+    """Collect mixture-policy states and train a goal-conditioned student.
 
     The default path is synchronous; the launcher can replace collection with
     isolated subprocesses when fresh simulator randomization is required.
+
+    With hindsight actual-object conditions, the saved action target is the
+    action that actually produced that next object state. With reference
+    conditions, the saved target remains the expert action queried at the
+    current state (standard DAgger relabeling).
     """
 
     def __init__(
@@ -250,8 +255,11 @@ class DAggerTrainer:
 
         Every environment contributes at most one completed rollout per round.
         If the transition quota is still short, the complete vector receives a
-        newly sampled trajectory batch and starts another round. DAgger only
-        changes action selection and stores the RL expert action as the label.
+        newly sampled trajectory batch and starts another round.  Rollout
+        inference always uses the randomized reference condition.  Saved
+        supervision follows the configured condition contract: hindsight
+        actual conditions use the action that was actually executed, whereas
+        reference conditions use the RL expert action queried at that state.
         """
         self.student_model.eval()
         env = self.env
@@ -261,7 +269,13 @@ class DAggerTrainer:
             env.num_envs, device=self.device, dtype=torch.bool
         )
         if self.cfg.rollout_mode == "half_half":
-            half_half_expert_mask[: env.num_envs // 2] = True
+            assignment = self.cfg.half_half_controller_assignment
+            if assignment == "expert_only":
+                half_half_expert_mask[:] = True
+            elif assignment == "student_only":
+                half_half_expert_mask[:] = False
+            else:
+                half_half_expert_mask[: env.num_envs // 2] = True
         half_half_student_count = int((~half_half_expert_mask).sum().item())
         expert_env_count = int(half_half_expert_mask.sum().item())
 
@@ -397,12 +411,20 @@ class DAggerTrainer:
                     )
                 if expert_action is None:
                     executed_action = student_action
-                    label_action = student_action
                 else:
                     executed_action = torch.where(
                         use_expert.unsqueeze(-1), expert_action, student_action
                     )
-                    label_action = expert_action
+                # Hindsight goal-conditioned BC contract:
+                # actual object(t+1) was caused by executed_action(t), so that
+                # executed action is its only causally consistent target. If
+                # reference conditions are saved instead, retain standard
+                # DAgger supervision from the expert queried at state t.
+                label_action = (
+                    executed_action
+                    if self.cfg.use_actual_object_condition or expert_action is None
+                    else expert_action
+                )
 
                 active_before_step = ~round_finished
                 condition_index = self.n_obs_steps - 1
@@ -642,6 +664,16 @@ class DAggerTrainer:
             "trajectory_validation_stats": trajectory_validation_stats,
             **validation_scalars,
             "expert_probability": expert_probability,
+            "training_action_target": (
+                "executed_action_for_hindsight_actual_condition"
+                if self.cfg.use_actual_object_condition
+                else "expert_action_for_reference_condition"
+            ),
+            "half_half_controller_assignment": (
+                self.cfg.half_half_controller_assignment
+                if self.cfg.rollout_mode == "half_half"
+                else None
+            ),
             "expert_execution_fraction": (
                 expert_exec_count / executed_count if executed_count else 0.0
             ),

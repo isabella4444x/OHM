@@ -14,7 +14,7 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
 fi
 
 # CHECKPOINT="${CHECKPOINT:-logs/dp3/2026.08.04/15.19.48_train_ohm_dp3_ohm_processed/checkpoints/latest.ckpt}"
-CHECKPOINT="${CHECKPOINT:-/root/OHM/logs/dagger/2026.08.12/16.42.12_largebox_dp3_multi_dagger/checkpoints/latest.ckpt}"
+CHECKPOINT="${CHECKPOINT:-logs/dagger/2026.08.18/19.47.54_largebox_dp3_multi_dagger/checkpoints/latest.ckpt}"
 MOTION_FILES="${MOTION_FILES:-data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz,data/retargeting/converted_res/object_interaction/sub3_largebox_004_mj_w_obj.npz,data/retargeting/converted_res/object_interaction/sub3_largebox_005_mj_w_obj.npz}"
 CONTACT_FILES="${CONTACT_FILES:-}"
 OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/objects/largebox/largebox.urdf}"
@@ -31,11 +31,11 @@ OUTPUT_DIR="${OUTPUT_DIR:-}"
 RANDOMIZATION_MODE="${RANDOMIZATION_MODE:-none}"
 RANDOMIZE_TRAJECTORY="${RANDOMIZE_TRAJECTORY:-False}"
 VALIDATE_TRAJECTORY="${VALIDATE_TRAJECTORY:-$RANDOMIZE_TRAJECTORY}"
-USE_VIS_TRAJ="${USE_VIS_TRAJ:-False}"
+USE_VIS_TRAJ="${USE_VIS_TRAJ:-True}"
 # ``RANDOMIZATION_MODE`` controls simulator startup/runtime randomization. It
 # is intentionally independent from reset-state noise: eval keeps the motion
 # command's configured initial pose noise unless explicitly overridden.
-INITIAL_NOISE_SCALE="${INITIAL_NOISE_SCALE:-1.0}"
+INITIAL_NOISE_SCALE="${INITIAL_NOISE_SCALE:-0.5}"
 RANDOMIZE_ROBOT_INITIAL_POSE="${RANDOMIZE_ROBOT_INITIAL_POSE:-True}"
 ROBOT_POSITION_NOISE="${ROBOT_POSITION_NOISE:-[0.01,0.01,0.01]}"
 ROBOT_POSITION_NOISE_LIMIT="${ROBOT_POSITION_NOISE_LIMIT:-[0.03,0.03,0.03]}"
@@ -43,7 +43,7 @@ ROBOT_ROTATION_NOISE="${ROBOT_ROTATION_NOISE:-0.03}"
 ROBOT_ROTATION_NOISE_LIMIT="${ROBOT_ROTATION_NOISE_LIMIT:-0.1}"
 CONTACT_ENABLED="${CONTACT_ENABLED:-True}"
 START_AT_TIMESTEP_ZERO_PROB="${START_AT_TIMESTEP_ZERO_PROB:-1.0}"
-DATASET_NAME="${DATASET_NAME:-sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr}"
+DATASET_NAME="${DATASET_NAME:-sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr_dynamics}"
 export OHM_DP3_DATA="${OHM_DP3_DATA:-$PROJECT_ROOT/data/collect/processed/$DATASET_NAME/data.tar}"
 USE_DELTA_ACTION="${USE_DELTA_ACTION:-}"
 WITH_BASE="${WITH_BASE:-}"

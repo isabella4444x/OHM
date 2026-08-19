@@ -497,6 +497,8 @@ def _build_policy_state(
     object_condition_timestep_offset: int,
     with_base: bool,
     relative_pose_to_base: bool,
+    include_vel: bool,
+    include_prev: bool,
     episode_start_steps: torch.Tensor | None = None,
     build_conditions: bool = True,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor] | None]:
@@ -532,28 +534,15 @@ def _build_policy_state(
         "robot_body_quat_w": _tensor_to_numpy(sim._rigid_body_rot),
         "robot_joint_pos": _tensor_to_numpy(sim.dof_pos),
         "robot_joint_vel": _tensor_to_numpy(sim.dof_vel),
-        "robot_root_state": _tensor_to_numpy(sim.robot_root_states),
+        "robot_root_state": _tensor_to_numpy(
+            getattr(sim.robot_root_states, "tensor_xyzw", sim.robot_root_states)
+        ),
         "previous_action": _tensor_to_numpy(previous_action),
         "reference_body_pos_w": _tensor_to_numpy(_localized_position(motion.body_pos_w, origins)),
         "reference_body_quat_w": _tensor_to_numpy(motion.body_quat_w),
     }
     camera_pose_np = _tensor_to_numpy(camera_pose)
     metadata = _metadata(env, motion)
-    task_cfg = getattr(cfg, "task", None)
-    include_vel = bool(
-        getattr(cfg, "include_vel", getattr(task_cfg, "include_vel", False))
-    )
-    include_prev = bool(
-        getattr(cfg, "include_prev", getattr(task_cfg, "include_prev", False))
-    )
-    dataset_include_vel = bool(student_metadata.get("include_vel", False))
-    dataset_include_prev = bool(student_metadata.get("include_prev", False))
-    if dataset_include_vel != include_vel or dataset_include_prev != include_prev:
-        raise ValueError(
-            "Processed dataset/student dynamics contract mismatch: "
-            f"dataset include_vel/include_prev={dataset_include_vel}/{dataset_include_prev}, "
-            f"student config={include_vel}/{include_prev}. Reprocess or select the matching config."
-        )
     proprio, _ = _build_proprio(
         channels,
         metadata,
@@ -1177,6 +1166,15 @@ def main() -> None:
     include_prev = bool(
         getattr(cfg, "include_prev", getattr(task_cfg, "include_prev", False))
     )
+    dataset_include_vel = bool(student_metadata.get("include_vel", False))
+    dataset_include_prev = bool(student_metadata.get("include_prev", False))
+    if (dataset_include_vel, dataset_include_prev) != (include_vel, include_prev):
+        raise ValueError(
+            "Processed dataset/student dynamics contract mismatch: "
+            f"dataset include_vel/include_prev="
+            f"{dataset_include_vel}/{dataset_include_prev}, checkpoint="
+            f"{include_vel}/{include_prev}."
+        )
     expected_proprio_dim = (64 if with_base else 57) + (
         35 if include_vel else 0
     ) + (29 if include_prev else 0)
@@ -1589,6 +1587,8 @@ def main() -> None:
             object_condition_timestep_offset,
             with_base,
             relative_pose_to_base,
+            include_vel,
+            include_prev,
             episode_start_steps=episode_start_steps,
             build_conditions=False,
         )
@@ -1654,6 +1654,8 @@ def main() -> None:
                 object_condition_timestep_offset,
                 with_base,
                 relative_pose_to_base,
+                include_vel,
+                include_prev,
                 episode_start_steps=episode_start_steps,
                 build_conditions=needs_policy,
             )
@@ -1926,6 +1928,8 @@ def main() -> None:
                     object_condition_timestep_offset,
                     with_base,
                     relative_pose_to_base,
+                    include_vel,
+                    include_prev,
                     episode_start_steps=episode_start_steps,
                     build_conditions=False,
                 )
@@ -1966,6 +1970,9 @@ def main() -> None:
             "student_data_tar": str(student_data_tar) if student_data_tar is not None else None,
             "use_delta_action": use_delta_action,
             "action_type": expected_action_type,
+            "include_vel": include_vel,
+            "include_prev": include_prev,
+            "proprio_dim": configured_proprio_dim,
             "with_base": with_base,
             "relative_pose_to_base": relative_pose_to_base,
             "condition_pointcloud_frame": condition_pointcloud_frame,

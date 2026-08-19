@@ -27,17 +27,33 @@ class DAggerConfig:
     collection_trajectory_validation: bool = False
     # Vid2Dex-style hindsight relabeling for saved online transitions.  This
     # never changes the condition used by the rollout/eval student, which is
-    # always the reference object trajectory.
-    use_actual_object_condition: bool = True
+    # always the reference object trajectory.  When enabled, the saved actual
+    # object(t+1) condition is paired with the action actually executed at t.
+    # When disabled, the reference condition is paired with the expert action.
+    # Stage 1 defaults to standard DAgger: the condition saved for training is
+    # exactly the same reference-motion condition consumed during rollout and
+    # evaluation, and every visited state is supervised by the RL expert.
+    # Stage 2 is enabled manually after loading a trained student checkpoint;
+    # it stores actual/hindsight object conditions with executed-action labels.
+    use_actual_object_condition: bool = False
 
-    # ``pure_student`` is canonical DAgger: the student visits the states and
-    # the expert only relabels them. ``teacher_mix`` visits per-step
-    # mixture-policy states. ``half_half`` follows GR00T's vectorized rollout:
+    # ``pure_student`` visits student-policy states; it becomes canonical
+    # DAgger when reference conditions/expert targets are selected, and
+    # hindsight BC when actual conditions/executed targets are selected.
+    # ``teacher_mix`` visits per-step mixture-policy states. ``half_half``
+    # follows GR00T's vectorized rollout:
     # a fixed first half of the environments executes the expert for the whole
     # episode, while the remaining environments execute the student for the
-    # whole episode. Both halves enter replay and are supervised with expert
-    # labels: clean expert demonstrations plus student-state corrections.
+    # whole episode. Both halves enter replay.  Their target is the executed
+    # action in hindsight-actual-condition mode, or the expert action in
+    # reference-condition (standard DAgger) mode.
     rollout_mode: str = "pure_student"
+    # Internal half-half partition used by isolated collection workers.  A
+    # single worker uses env_split.  With exactly two workers, the parent
+    # assigns one complete vector to expert_only and the other to
+    # student_only, preserving a global 50/50 split without wasting either
+    # worker's collection.
+    half_half_controller_assignment: str = "env_split"
     expert_prob_start: float = 0.0
     expert_prob_end: float = 0.0
     expert_prob_decay: float = 1.0
@@ -113,6 +129,15 @@ class DAggerConfig:
             raise ValueError(
                 "rollout_mode must be pure_student, teacher_mix, or half_half, "
                 f"got {self.rollout_mode!r}"
+            )
+        if self.half_half_controller_assignment not in {
+            "env_split",
+            "expert_only",
+            "student_only",
+        }:
+            raise ValueError(
+                "half_half_controller_assignment must be env_split, "
+                "expert_only, or student_only"
             )
         if self.num_epochs <= 0:
             raise ValueError("num_epochs must be positive")

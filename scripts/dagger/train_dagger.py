@@ -93,10 +93,13 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
     parser.add_argument(
         "--use-actual-object-condition",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help=(
-            "Replace saved online condition PCs with post-step actual object "
-            "conditions. Rollout/eval inference still uses reference conditions."
+            "Stage-2 hindsight mode: replace saved online condition PCs with "
+            "post-step actual object conditions and supervise them with the "
+            "executed action. Disabled by default for Stage-1 standard DAgger, "
+            "which saves reference conditions with RL-expert labels. Rollout "
+            "and evaluation inference always use reference conditions."
         ),
     )
     parser.add_argument("--collection-only", action="store_true", help=argparse.SUPPRESS)
@@ -113,6 +116,12 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
             "half of envs execute expert and the remaining envs execute student, "
             "with both fresh partitions trained and then discarded."
         ),
+    )
+    parser.add_argument(
+        "--half-half-controller-assignment",
+        choices=("env_split", "expert_only", "student_only"),
+        default="env_split",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument("--expert-prob-start", type=float, default=1.0)
     parser.add_argument("--expert-prob-end", type=float, default=0.1)
@@ -231,6 +240,7 @@ def build_dagger_config(args: argparse.Namespace) -> DAggerConfig:
         collection_trajectory_validation=args.collection_trajectory_validation,
         use_actual_object_condition=args.use_actual_object_condition,
         rollout_mode=args.rollout_mode,
+        half_half_controller_assignment=args.half_half_controller_assignment,
         expert_prob_start=args.expert_prob_start,
         expert_prob_end=args.expert_prob_end,
         expert_prob_decay=args.expert_prob_decay,
@@ -344,6 +354,7 @@ def build_simulation_logger(args: argparse.Namespace, dagger_cfg: DAggerConfig):
         record_env_id=(
             int(args.num_envs) // 2
             if dagger_cfg.rollout_mode == "half_half"
+            and dagger_cfg.half_half_controller_assignment == "env_split"
             else 0
         ),
     )
@@ -356,6 +367,7 @@ def _collection_worker_command(
     worker_steps: int, worker_seed: int, worker_device: str | None,
     worker_collection_epoch: int,
     worker_record_video: bool, worker_video_steps: int,
+    worker_controller_assignment: str,
     latest_checkpoint_path: Path, expert_overrides: list[str],
 ) -> list[str]:
     command = [
@@ -379,6 +391,7 @@ def _collection_worker_command(
         "--video-height", str(args.video_height),
         "--video-camera-mode", str(args.video_camera_mode),
         "--rollout-mode", str(args.rollout_mode),
+        "--half-half-controller-assignment", worker_controller_assignment,
         # Preserve the complete schedule in every worker config. The explicit
         # global collection epoch selects this worker's scheduled probability.
         "--expert-prob-start", str(args.expert_prob_start),
@@ -484,6 +497,22 @@ def make_isolated_collection_round(
         step_counts = [target // worker_count] * worker_count
         for index in range(target % worker_count):
             step_counts[index] += 1
+        if dagger_cfg.rollout_mode == "half_half" and worker_count == 2:
+            controller_assignments = ["expert_only", "student_only"]
+        else:
+            controller_assignments = ["env_split"] * worker_count
+        # Collection videos are closed-loop diagnostics, so record the
+        # student-only worker when half-half uses two isolated workers.  A
+        # single/mixed worker remains the fallback because it contains the
+        # only available student rollouts.
+        video_worker_id = next(
+            (
+                worker_id
+                for worker_id, assignment in enumerate(controller_assignments)
+                if assignment == "student_only"
+            ),
+            0,
+        )
         devices = list(dagger_cfg.worker_devices)
         processes = []
         for worker_id, (worker_envs, worker_steps) in enumerate(zip(env_counts, step_counts, strict=True)):
@@ -504,9 +533,10 @@ def make_isolated_collection_round(
                     not is_bootstrap
                     and int(dagger_cfg.video_interval_epochs) > 0
                     and (epoch + 1) % int(dagger_cfg.video_interval_epochs) == 0
-                    and worker_id == 0
+                    and worker_id == video_worker_id
                 ),
                 worker_video_steps=int(dagger_cfg.video_steps),
+                worker_controller_assignment=controller_assignments[worker_id],
                 latest_checkpoint_path=latest_checkpoint,
                 expert_overrides=expert_overrides,
             )
@@ -562,7 +592,13 @@ def make_isolated_collection_round(
                 devices[worker_id] if devices else args.device
                 for worker_id in range(worker_count)
             ],
+            "collection_worker_controller_assignments": controller_assignments,
             "collection_trajectory_validation": float(dagger_cfg.collection_trajectory_validation),
+            "training_action_target": (
+                "executed_action_for_hindsight_actual_condition"
+                if dagger_cfg.use_actual_object_condition
+                else "expert_action_for_reference_condition"
+            ),
             "expert_rollout_envs": 0,
             "student_rollout_envs": 0,
             "collection_expert_rollout_steps": 0,
@@ -580,6 +616,18 @@ def make_isolated_collection_round(
         weighted_expert_fraction = 0.0
         for worker_id in range(worker_count):
             payload_path = root / f"worker_{worker_id:02d}" / "worker_payload.tmp"
+            if not payload_path.is_file():
+                worker_log = root / f"worker_{worker_id:02d}" / "worker.log"
+                log_tail = (
+                    worker_log.read_text(errors="replace")[-12000:]
+                    if worker_log.is_file()
+                    else "<worker log missing>"
+                )
+                temp_context.cleanup()
+                raise RuntimeError(
+                    f"collection worker {worker_id} exited successfully but did "
+                    f"not write {payload_path.name}; worker log tail:\n{log_tail}"
+                )
             with payload_path.open("rb") as handle:
                 payload = pickle.load(handle)
             # Worker payloads are IPC only. Release their disk blocks as soon
@@ -685,6 +733,11 @@ def main() -> None:
         "eval_only": bool(args.eval_only),
         "collection_only": bool(args.collection_only),
         "main_process_simulator": bool(args.eval_only or args.collection_only),
+        "collection_worker_controller_assignments": (
+            ["expert_only", "student_only"]
+            if dagger_cfg.rollout_mode == "half_half" and dagger_cfg.num_workers == 2
+            else ["env_split"] * int(dagger_cfg.num_workers)
+        ),
         "dagger": dagger_cfg.to_dict(),
         "pointcloud": pc_contract.__dict__,
         "expert_config_overrides": expert_overrides,
@@ -775,7 +828,21 @@ def main() -> None:
             if args.collection_only:
                 if args.collection_output is None:
                     raise ValueError("--collection-only requires --collection-output")
-                collection = trainer.collect_epoch(epoch=int(args.collection_epoch))
+                print(
+                    "[DAgger worker] starting collection: "
+                    f"assignment={dagger_cfg.half_half_controller_assignment}, "
+                    f"envs={args.num_envs}, target_steps={dagger_cfg.steps_per_epoch}",
+                    flush=True,
+                )
+                try:
+                    collection = trainer.collect_epoch(epoch=int(args.collection_epoch))
+                except BaseException as exc:
+                    print(
+                        "[DAgger worker] collection aborted: "
+                        f"{type(exc).__name__}: {exc!r}",
+                        flush=True,
+                    )
+                    raise
                 payload = {
                     "episode_records": list(trainer.replay.episode_records),
                     "collection": collection,
@@ -783,6 +850,13 @@ def main() -> None:
                 args.collection_output.parent.mkdir(parents=True, exist_ok=True)
                 with args.collection_output.open("wb") as handle:
                     pickle.dump(payload, handle, protocol=pickle.HIGHEST_PROTOCOL)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                print(
+                    "[DAgger worker] wrote payload: "
+                    f"{args.collection_output} ({args.collection_output.stat().st_size} bytes)",
+                    flush=True,
+                )
             else:
                 dagger_logger = DAggerLogger(
                     backend=dagger_cfg.logging_backend,

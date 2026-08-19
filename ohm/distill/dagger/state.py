@@ -377,7 +377,13 @@ class PolicyStateBuilder:
             "robot_body_quat_w": _numpy(simulator._rigid_body_rot),
             "robot_joint_pos": _numpy(simulator.dof_pos),
             "robot_joint_vel": _numpy(simulator.dof_vel),
-            "robot_root_state": _numpy(simulator.robot_root_states),
+            "robot_root_state": _numpy(
+                getattr(
+                    simulator.robot_root_states,
+                    "tensor_xyzw",
+                    simulator.robot_root_states,
+                )
+            ),
             "previous_action": _numpy(previous_action),
             "reference_body_pos_w": _numpy(_local_position(motion.body_pos_w, origins)),
             "reference_body_quat_w": _numpy(motion.body_quat_w),

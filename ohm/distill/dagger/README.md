@@ -1,24 +1,52 @@
 # OHM synchronous DAgger (initial implementation)
 
 This package adapts the Vid2Dex online DAgger route to the OHM DP3 state and
-action contracts. One process alternates between simulator collection and DP3
-updates, making it suitable for a first validation while another GPU job is
-running. It does not yet implement Vid2Dex's multi-process rollout workers.
+action contracts. Isolated rollout workers collect simulator data, then the
+parent process performs DP3 updates without creating another simulator.
 
 At every visited state the collector computes both the RL expert and DP3
-student actions. The selected rollout mode decides only which action is
-executed. The replay label is always the expert action (standard DAgger):
+student actions. The selected rollout mode decides which action is executed.
+Inference always gives the student the reference motion condition (randomized
+and augmented during collection when configured, deterministic during eval).
+Saved training supervision has two explicit contracts:
 
-- `pure_student`: the student executes every step and the RL expert only
-  relabels the visited state. This is canonical pure-student DAgGER collection.
+- With `use_actual_object_condition: true`, the saved condition is the actual
+  object state at `t+1` relative to the actual pelvis at `t+1`, and the target
+  is the action actually executed at `t`. Thus an expert-controlled sample is
+  paired with its expert action and a student-controlled sample is paired with
+  its student action. This is Vid2Dex-style hindsight goal-conditioned BC.
+- With `use_actual_object_condition: false`, the saved condition remains the
+  reference condition and every target is the expert action queried at that
+  state. This retains the standard DAgger expert-correction path and is the
+  default Stage-1 contract.
+
+The two stages are selected manually with the same launcher; there is no
+automatic epoch-based switch. Stage 1 may initialize a new student or load a
+BC student. Stage 2 must explicitly load the desired Stage-1 checkpoint:
+
+```bash
+# Stage 1: reference/motion condition -> RL expert action label
+STUDENT_CHECKPOINT="" USE_ACTUAL_OBJECT_CONDITION=False \
+  bash scripts/dagger/run_dagger_multi.sh
+
+# Stage 2: actual/hindsight condition -> causally executed action label
+STUDENT_CHECKPOINT=/path/to/stage1/checkpoints/latest.ckpt \
+  USE_ACTUAL_OBJECT_CONDITION=True \
+  bash scripts/dagger/run_dagger_multi.sh
+```
+
+The rollout modes are:
+
+- `pure_student`: the student executes every step. It produces student-action
+  hindsight pairs in actual-condition mode, or canonical expert corrections
+  in reference-condition mode.
 - `teacher_mix`: the executed action is sampled from a teacher/student mixture
-  using the scheduled expert probability. This is a safer behavior-policy
-  variant, but it still keeps expert labels for every state.
+  using the scheduled expert probability.
 - `half_half`: GR00T-style fixed vector split. The first `floor(num_envs/2)`
   environments execute the expert for complete episodes and the remaining
   environments execute the student for complete episodes. Both halves are
-  written to replay and use expert-action targets. The expert half provides
-  clean demonstrations; the student half provides closed-loop corrections.
+  written to replay. In hindsight mode each sample uses its own executed
+  action, so the actual achieved condition and its causal action stay aligned.
   The combined batch supplies the optimized BC loss, while BC loss/action MSE
   are additionally logged separately for expert- and student-rollout samples.
   In this mode, "replay" exists only long enough to preserve episode boundaries

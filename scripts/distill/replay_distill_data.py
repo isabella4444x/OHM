@@ -1201,8 +1201,7 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
                     arrays, sample_metadata, dataset_metadata
                 )
             )
-            motion_state = env.command_manager.get_state("motion_command")
-            install = getattr(motion_state, "install_condition_pointcloud_comparison", None)
+            install = getattr(env, "install_condition_pointcloud_comparison", None)
             if not callable(install):
                 raise RuntimeError(
                     "Condition-PC visualization is available only with "
@@ -1228,9 +1227,7 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
                     env, arrays, sample_metadata, dataset_metadata, step_idx
                 )
                 if condition_pc_actual is not None:
-                    env.command_manager.get_state(
-                        "motion_command"
-                    ).update_condition_pointcloud_comparison(step_idx, env_id=0)
+                    env.update_condition_pointcloud_comparison(step_idx, env_id=0)
                 try:
                     env.simulator.sim.render()
                 except Exception:
@@ -1389,8 +1386,7 @@ def replay(args: argparse.Namespace, tyro_args: list[str]) -> dict[str, Any]:
                 if recording_for_condition_overlay:
                     video_recorder._is_recording = True
             if condition_pc_actual is not None:
-                motion_state = env.command_manager.get_state("motion_command")
-                motion_state.update_condition_pointcloud_comparison(step_idx + 1, env_id=0)
+                env.update_condition_pointcloud_comparison(step_idx + 1, env_id=0)
                 if video_recorder is not None and getattr(video_recorder, "is_recording", False):
                     try:
                         env.simulator.sim.render()

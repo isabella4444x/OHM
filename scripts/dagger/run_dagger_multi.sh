@@ -23,20 +23,20 @@ STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-}"
 [[ "${STUDENT_CHECKPOINT,,}" == "null" ]] && STUDENT_CHECKPOINT=""
 # Hydra student architecture/config.  The default is the legacy 64-D
 # proprio model; set STUDENT_CONFIG_NAME=train_ohm_dp3_with_dynamics for the
-# finalized 128-D (vel/gravity/previous-action) input contract.
-STUDENT_CONFIG_NAME="${STUDENT_CONFIG_NAME:-train_ohm_dp3}"
+# finalized 128-D (vel/gravity/previous-action) input contract.train_ohm_dp3
+STUDENT_CONFIG_NAME="${STUDENT_CONFIG_NAME:-train_ohm_dp3_with_dynamics}"
 DEFAULT_MOTION_FILES="data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz"
 DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_004_mj_w_obj.npz"
 DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_005_mj_w_obj.npz"
 MOTION_FILES="${MOTION_FILES:-$DEFAULT_MOTION_FILES}"
 CONTACT_FILES="${CONTACT_FILES:-}"
-
-DATASET_NAME="${DATASET_NAME:-sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr}"
+# sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr
+DATASET_NAME="${DATASET_NAME:-sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr_dynamics}"
 export OHM_DP3_DATA="${OHM_DP3_DATA:-$PROJECT_ROOT/data/collect/processed/$DATASET_NAME/data.tar}"
 export OHM_DP3_CACHE="${OHM_DP3_CACHE:-$PROJECT_ROOT/data/collect/processed/.ohm_dp3_cache_$DATASET_NAME}"
 
 NUM_ENVS="${NUM_ENVS:-32}"
-NUM_WORKERS="${NUM_WORKERS:-1}"
+NUM_WORKERS="${NUM_WORKERS:-2}"
 if [[ -z "${WORKER_DEVICES+x}" ]]; then
   if (( NUM_WORKERS == 1 )); then
     WORKER_DEVICES="cuda:0"
@@ -115,7 +115,11 @@ OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/objects/largebox/largebox.urdf}"
 OBJECT_POINTCLOUD_PATH="${OBJECT_POINTCLOUD_PATH:-assets/objects/largebox/largebox_pc.npz}"
 ROBOT_POINTCLOUD_PATH="${ROBOT_POINTCLOUD_PATH:-assets/robots/g1/pointclouds/main_mesh_collision_halfspherehand_links_pc.npz}"
 OBJECT_CONDITION_TIMESTEP_OFFSET="${OBJECT_CONDITION_TIMESTEP_OFFSET:-1}"
-USE_ACTUAL_OBJECT_CONDITION="${USE_ACTUAL_OBJECT_CONDITION:-True}"
+# False (default): Stage-1 standard DAgger. Both controller partitions save
+# reference-motion conditions and RL-expert action labels.
+# True: Stage-2 hindsight BC. Load the Stage-1 STUDENT_CHECKPOINT manually;
+# actual object(t+offset) conditions use the causally executed action as label.
+USE_ACTUAL_OBJECT_CONDITION="${USE_ACTUAL_OBJECT_CONDITION:-False}"
 ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-2.5}"
 VIEWER_ENABLE_TRACKING="${VIEWER_ENABLE_TRACKING:-True}"
 OUTPUT_DIR="${OUTPUT_DIR:-logs/dagger/$(date +%Y.%m.%d/%H.%M.%S)_largebox_dp3_multi_dagger}"
@@ -288,6 +292,11 @@ echo "Rollout mode: $ROLLOUT_MODE (expert_prob_start=$EXPERT_PROB_START expert_p
 echo "BC prefill: $BC_PREFILL_STEPS transitions; dataset: $OHM_DP3_DATA"
 echo "Online bootstrap before epoch 0: ${COLLECT_STEPS_BEFORE_TRAINING:-<disabled>} transitions"
 echo "Saved condition: $([[ ${USE_ACTUAL_OBJECT_CONDITION,,} =~ ^(true|1|yes|y)$ ]] && echo actual || echo reference) object(t+$OBJECT_CONDITION_TIMESTEP_OFFSET) @ matching pelvis(t+$OBJECT_CONDITION_TIMESTEP_OFFSET)"
+if [[ ${USE_ACTUAL_OBJECT_CONDITION,,} =~ ^(true|1|yes|y)$ ]]; then
+  echo "Training contract: Stage 2 hindsight condition -> executed action"
+else
+  echo "Training contract: Stage 1 reference/motion condition -> RL expert action"
+fi
 echo "Fresh collection per epoch: $STEPS_PER_EPOCH transitions; train passes: $TRAIN_PASSES_PER_COLLECTION"
 worker_base_steps=$((STEPS_PER_EPOCH / NUM_WORKERS))
 worker_remainder_steps=$((STEPS_PER_EPOCH % NUM_WORKERS))
