@@ -95,11 +95,10 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
         action=argparse.BooleanOptionalAction,
         default=False,
         help=(
-            "Stage-2 hindsight mode: replace saved online condition PCs with "
-            "post-step actual object conditions and supervise them with the "
-            "executed action. Disabled by default for Stage-1 standard DAgger, "
-            "which saves reference conditions with RL-expert labels. Rollout "
-            "and evaluation inference always use reference conditions."
+            "Stage-2 corrective mode: replace only saved online condition PCs "
+            "with post-step actual object conditions while keeping RL-expert "
+            "action labels. Disabled by default for Stage-1 standard DAgger. "
+            "Rollout and evaluation inference always use reference conditions."
         ),
     )
     parser.add_argument("--collection-only", action="store_true", help=argparse.SUPPRESS)
@@ -126,6 +125,16 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
     parser.add_argument("--expert-prob-start", type=float, default=1.0)
     parser.add_argument("--expert-prob-end", type=float, default=0.1)
     parser.add_argument("--expert-prob-decay", type=float, default=0.9)
+    parser.add_argument(
+        "--teacher-mix-keep-ratio",
+        type=float,
+        default=0.25,
+        help=(
+            "teacher_mix only: fixed fraction of envs that execute the expert "
+            "for the whole rollout and store reference-condition/expert-action "
+            "clean anchors. Remaining envs use the scheduled per-step mixture."
+        ),
+    )
     parser.add_argument(
         "--require-expert-labels",
         action=argparse.BooleanOptionalAction,
@@ -244,6 +253,7 @@ def build_dagger_config(args: argparse.Namespace) -> DAggerConfig:
         expert_prob_start=args.expert_prob_start,
         expert_prob_end=args.expert_prob_end,
         expert_prob_decay=args.expert_prob_decay,
+        teacher_mix_keep_ratio=args.teacher_mix_keep_ratio,
         require_expert_labels=args.require_expert_labels,
         use_student_prefix_expert_takeover=args.use_student_prefix_expert_takeover,
         takeover_max_prefix_steps=args.takeover_max_prefix_steps,
@@ -397,6 +407,7 @@ def _collection_worker_command(
         "--expert-prob-start", str(args.expert_prob_start),
         "--expert-prob-end", str(args.expert_prob_end),
         "--expert-prob-decay", str(args.expert_prob_decay),
+        "--teacher-mix-keep-ratio", str(args.teacher_mix_keep_ratio),
         "--collection-epoch", str(worker_collection_epoch),
         "--seed", str(worker_seed),
         "--collection-only",
@@ -582,6 +593,9 @@ def make_isolated_collection_round(
             "collection_sim_steps": 0,
             "collection_worker_sim_steps": [],
             "expert_probability": dagger_cfg.expert_probability(max(epoch, 0)),
+            "teacher_mix_keep_ratio": float(dagger_cfg.teacher_mix_keep_ratio),
+            "teacher_mix_clean_reference_envs": 0,
+            "teacher_mix_mixed_envs": 0,
             "expert_execution_fraction": 0.0, "collection_num_workers": worker_count,
             "collection_simulator_recreated": 1.0,
             "collection_phase": "bootstrap" if is_bootstrap else "epoch",
@@ -595,16 +609,29 @@ def make_isolated_collection_round(
             "collection_worker_controller_assignments": controller_assignments,
             "collection_trajectory_validation": float(dagger_cfg.collection_trajectory_validation),
             "training_action_target": (
-                "executed_action_for_hindsight_actual_condition"
+                "executed_action"
                 if dagger_cfg.use_actual_object_condition
-                else "expert_action_for_reference_condition"
+                else "expert_action"
+            ),
+            "training_condition_source": (
+                "reference_anchor_plus_actual_hindsight_condition"
+                if (
+                    dagger_cfg.use_actual_object_condition
+                    and dagger_cfg.rollout_mode == "teacher_mix"
+                    and dagger_cfg.teacher_mix_keep_ratio > 0.0
+                )
+                else "actual_hindsight_condition"
+                if dagger_cfg.use_actual_object_condition
+                else "reference_motion_condition"
             ),
             "expert_rollout_envs": 0,
             "student_rollout_envs": 0,
             "collection_expert_rollout_steps": 0,
             "collection_student_rollout_steps": 0,
+            "collection_mixed_rollout_steps": 0,
             "collection_expert_rollout_episodes": 0,
             "collection_student_rollout_episodes": 0,
+            "collection_mixed_rollout_episodes": 0,
             "replay_source": (
                 "fresh_current_round_expert_and_student_envs_only"
                 if dagger_cfg.rollout_mode == "half_half"
@@ -655,8 +682,12 @@ def make_isolated_collection_round(
                 "expert_rollout_envs", "student_rollout_envs", "executed_actions",
                 "collection_expert_rollout_steps",
                 "collection_student_rollout_steps",
+                "collection_mixed_rollout_steps",
                 "collection_expert_rollout_episodes",
                 "collection_student_rollout_episodes",
+                "collection_mixed_rollout_episodes",
+                "teacher_mix_clean_reference_envs",
+                "teacher_mix_mixed_envs",
             ):
                 merged[key] += int(worker_collection.get(key, 0))
             executed = int(worker_collection.get("executed_actions", 0))
@@ -700,6 +731,14 @@ def make_isolated_collection_round(
         merged["expert_execution_fraction"] = weighted_expert_fraction / max(
             int(merged["executed_actions"]), 1
         )
+        if dagger_cfg.rollout_mode == "teacher_mix":
+            scheduled_probability = float(
+                dagger_cfg.expert_probability(max(epoch, 0))
+            )
+            keep_ratio = float(dagger_cfg.teacher_mix_keep_ratio)
+            merged["teacher_mix_expected_expert_execution_fraction"] = (
+                keep_ratio + (1.0 - keep_ratio) * scheduled_probability
+            )
         if dagger_cfg.rollout_mode == "half_half":
             partition_envs = int(merged["expert_rollout_envs"]) + int(
                 merged["student_rollout_envs"]

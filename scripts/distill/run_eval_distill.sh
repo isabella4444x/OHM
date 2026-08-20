@@ -36,7 +36,7 @@ USE_VIS_TRAJ="${USE_VIS_TRAJ:-False}"
 # Keep reset-state noise separate from simulator startup randomization. The
 # default eval preset disables startup DR, while the motion command retains its
 # configured initial pose noise.
-INITIAL_NOISE_SCALE="${INITIAL_NOISE_SCALE:-1.0}"
+OVERALL_NOISE_SCALE="${OVERALL_NOISE_SCALE:-0.0}"
 RANDOMIZE_ROBOT_INITIAL_POSE="${RANDOMIZE_ROBOT_INITIAL_POSE:-True}"
 
 TRAJECTORY_GLOBAL_ROTATION_RANGE="${TRAJECTORY_GLOBAL_ROTATION_RANGE:-0.05}"
@@ -200,7 +200,7 @@ case "${RANDOMIZATION_MODE,,}" in
 esac
 
 RANDOMIZATION_ARGS+=(
-  --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.overall-noise-scale "$INITIAL_NOISE_SCALE"
+  --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.overall-noise-scale "$OVERALL_NOISE_SCALE"
   --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.randomize-robot-initial-pose "$RANDOMIZE_ROBOT_INITIAL_POSE"
   --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.robot-position-noise "$ROBOT_POSITION_NOISE"
   --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.robot-position-noise-limit "$ROBOT_POSITION_NOISE_LIMIT"

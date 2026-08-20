@@ -10,11 +10,12 @@ Inference always gives the student the reference motion condition (randomized
 and augmented during collection when configured, deterministic during eval).
 Saved training supervision has two explicit contracts:
 
-- With `use_actual_object_condition: true`, the saved condition is the actual
-  object state at `t+1` relative to the actual pelvis at `t+1`, and the target
-  is the action actually executed at `t`. Thus an expert-controlled sample is
-  paired with its expert action and a student-controlled sample is paired with
-  its student action. This is Vid2Dex-style hindsight goal-conditioned BC.
+- With `use_actual_object_condition: true`, rollout inference still uses the
+  reference/motion condition. Only the condition written to training replay is
+  replaced by the actual object state at `t+1` relative to the actual pelvis
+  at `t+1`; the target is the action actually executed at `t`. This matches
+  Vid2Dex hindsight relabeling: the saved action is the one that produced the
+  saved post-step object condition.
 - With `use_actual_object_condition: false`, the saved condition remains the
   reference condition and every target is the expert action queried at that
   state. This retains the standard DAgger expert-correction path and is the
@@ -29,7 +30,7 @@ BC student. Stage 2 must explicitly load the desired Stage-1 checkpoint:
 STUDENT_CHECKPOINT="" USE_ACTUAL_OBJECT_CONDITION=False \
   bash scripts/dagger/run_dagger_multi.sh
 
-# Stage 2: actual/hindsight condition -> causally executed action label
+# Stage 2: actual/hindsight condition -> executed action label
 STUDENT_CHECKPOINT=/path/to/stage1/checkpoints/latest.ckpt \
   USE_ACTUAL_OBJECT_CONDITION=True \
   bash scripts/dagger/run_dagger_multi.sh
@@ -38,15 +39,21 @@ STUDENT_CHECKPOINT=/path/to/stage1/checkpoints/latest.ckpt \
 The rollout modes are:
 
 - `pure_student`: the student executes every step. It produces student-action
-  hindsight pairs in actual-condition mode, or canonical expert corrections
-  in reference-condition mode.
+  hindsight pairs in actual-condition mode, or standard expert-correction
+  pairs in reference-condition mode.
 - `teacher_mix`: the executed action is sampled from a teacher/student mixture
-  using the scheduled expert probability.
+  using the scheduled expert probability. `teacher_mix_keep_ratio` reserves a
+  fixed fraction of each worker vector as clean anchors: those environments
+  execute the expert for complete rollouts and store reference conditions.
+  Remaining environments use the per-step mixture and, when enabled, store
+  actual/hindsight conditions. With hindsight enabled, every sample stores its
+  actually executed teacher/student action; clean reference anchors execute
+  the expert, so their executed action is also the expert action.
 - `half_half`: GR00T-style fixed vector split. The first `floor(num_envs/2)`
   environments execute the expert for complete episodes and the remaining
-  environments execute the student for complete episodes. Both halves are
-  written to replay. In hindsight mode each sample uses its own executed
-  action, so the actual achieved condition and its causal action stay aligned.
+  environments execute the student for complete episodes. With reference
+  conditions both halves use RL-expert labels; with hindsight actual
+  conditions both halves use their executed-action labels.
   The combined batch supplies the optimized BC loss, while BC loss/action MSE
   are additionally logged separately for expert- and student-rollout samples.
   In this mode, "replay" exists only long enough to preserve episode boundaries

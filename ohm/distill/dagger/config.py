@@ -25,11 +25,12 @@ class DAggerConfig:
     # Match Vid2Dex collection semantics: augmentation is allowed, but the
     # expensive trajectory validation/replacement pass is not run online.
     collection_trajectory_validation: bool = False
-    # Vid2Dex-style hindsight relabeling for saved online transitions.  This
-    # never changes the condition used by the rollout/eval student, which is
-    # always the reference object trajectory.  When enabled, the saved actual
+    # Hindsight condition replacement for saved online transitions. This never
+    # changes the condition used by the rollout/eval student, which is always
+    # the reference object trajectory. When enabled, the saved actual
     # object(t+1) condition is paired with the action actually executed at t.
-    # When disabled, the reference condition is paired with the expert action.
+    # When disabled, the reference condition is paired with the expert action
+    # queried at t.
     # Stage 1 defaults to standard DAgger: the condition saved for training is
     # exactly the same reference-motion condition consumed during rollout and
     # evaluation, and every visited state is supervised by the RL expert.
@@ -37,16 +38,14 @@ class DAggerConfig:
     # it stores actual/hindsight object conditions with executed-action labels.
     use_actual_object_condition: bool = False
 
-    # ``pure_student`` visits student-policy states; it becomes canonical
-    # DAgger when reference conditions/expert targets are selected, and
-    # hindsight BC when actual conditions/executed targets are selected.
+    # ``pure_student`` visits student-policy states. It receives expert targets
+    # with reference conditions and its own executed targets with hindsight
+    # actual conditions.
     # ``teacher_mix`` visits per-step mixture-policy states. ``half_half``
     # follows GR00T's vectorized rollout:
     # a fixed first half of the environments executes the expert for the whole
     # episode, while the remaining environments execute the student for the
-    # whole episode. Both halves enter replay.  Their target is the executed
-    # action in hindsight-actual-condition mode, or the expert action in
-    # reference-condition (standard DAgger) mode.
+    # whole episode. The target follows the condition contract above.
     rollout_mode: str = "pure_student"
     # Internal half-half partition used by isolated collection workers.  A
     # single worker uses env_split.  With exactly two workers, the parent
@@ -57,6 +56,12 @@ class DAggerConfig:
     expert_prob_start: float = 0.0
     expert_prob_end: float = 0.0
     expert_prob_decay: float = 1.0
+    # teacher_mix only: this fraction of each worker's vector is a fixed clean
+    # anchor. Those environments execute the expert for the complete rollout
+    # and always store reference conditions. The remaining environments use
+    # the scheduled per-step expert/student mixture and the configured saved
+    # condition source.
+    teacher_mix_keep_ratio: float = 0.25
     require_expert_labels: bool = True
 
     # Alternative episode-level mixing: student prefix followed by a permanent
@@ -158,6 +163,11 @@ class DAggerConfig:
             value = float(getattr(self, name))
             if not 0.0 <= value <= 1.0:
                 raise ValueError(f"{name} must be in [0, 1], got {value}")
+        if not 0.0 <= float(self.teacher_mix_keep_ratio) <= 1.0:
+            raise ValueError(
+                "teacher_mix_keep_ratio must be in [0, 1], got "
+                f"{self.teacher_mix_keep_ratio}"
+            )
         if not 0.0 < self.expert_prob_decay <= 1.0:
             raise ValueError("expert_prob_decay must be in (0, 1]")
         if self.takeover_max_prefix_steps is not None and self.takeover_max_prefix_steps < 0:

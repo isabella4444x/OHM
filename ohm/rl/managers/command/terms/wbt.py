@@ -889,10 +889,13 @@ class MotionCommand(CommandTermBase):
         already_last_timestep_mask = self.time_steps[env_ids] >= end_idx - 1
         self.time_steps[env_ids] = torch.where(already_last_timestep_mask, end_idx - 2, self.time_steps[env_ids])
 
-        # Sample one hierarchy for the complete reference trajectory during
-        # collection. Evaluation uses the exact source reference: no
-        # augmentation, validation candidate, replacement, or random transform.
-        if evaluating:
+        # Evaluation controls trajectory augmentation independently from the
+        # rest of eval mode.  A normal eval uses the exact source reference,
+        # while an explicitly randomized eval samples the same per-environment
+        # hierarchy as collection and may validate it below.  Do not conflate
+        # ``is_evaluating`` (deterministic phase/runtime randomizers) with the
+        # motion config's explicit trajectory-randomization request.
+        if evaluating and not self.motion_cfg.randomize_trajectory:
             self._set_identity_trajectory_randomization(env_ids)
         else:
             self._sample_trajectory_randomization(env_ids)
@@ -909,8 +912,9 @@ class MotionCommand(CommandTermBase):
         # 2. Adding noise
         # 2.1 prepare the noise scale
         # Initial-state noise is intentionally retained during student eval;
-        # evaluation disables trajectory augmentation and simulator runtime
-        # randomizers, but should still match the configured reset-state noise.
+        # it is independent from both trajectory augmentation and simulator
+        # runtime randomizers, and can be disabled explicitly by setting the
+        # configured overall noise scale to zero.
         initial_noise_scale = 0.0 if validating else self.init_pose_cfg.overall_noise_scale
         dof_pos_noise = self.init_pose_cfg.dof_pos * initial_noise_scale  # float
         root_pos_noise = (
@@ -1975,7 +1979,6 @@ class MotionCommand(CommandTermBase):
         return (
             self.motion_cfg.validate_trajectory
             and not self._trajectory_validation_completed
-            and not getattr(self._env, "is_evaluating", False)
         )
 
     @torch.no_grad()

@@ -19,7 +19,7 @@ fi
 # RL teacher/expert checkpoint. Student and expert are intentionally separate.
 EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260731_142914-g1_29dof_wbt_largebox_multi_3seq_traj_dr-locomotion/model_29999.pt}"
 # Empty means initialize a new student. A non-empty path loads that student.
-STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-}"
+STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-logs/dagger/2026.08.18/19.47.54_largebox_dp3_multi_dagger/checkpoints/latest.ckpt}"
 [[ "${STUDENT_CHECKPOINT,,}" == "null" ]] && STUDENT_CHECKPOINT=""
 # Hydra student architecture/config.  The default is the legacy 64-D
 # proprio model; set STUDENT_CONFIG_NAME=train_ohm_dp3_with_dynamics for the
@@ -45,7 +45,7 @@ if [[ -z "${WORKER_DEVICES+x}" ]]; then
   fi
 fi
 NUM_EPOCHS="${NUM_EPOCHS:-50}"
-STEPS_PER_EPOCH="${STEPS_PER_EPOCH:-20000}"
+STEPS_PER_EPOCH="${STEPS_PER_EPOCH:-10000}"
 MAX_SIM_STEPS_PER_EPOCH="${MAX_SIM_STEPS_PER_EPOCH:-}"
 # Optional one-time online bootstrap before epoch 0. Empty disables it; in
 # half_half, every regular epoch already collects a fresh expert/student wave.
@@ -56,11 +56,11 @@ CHECKPOINT_EVERY_EPOCHS="${CHECKPOINT_EVERY_EPOCHS:-5}"
 SEED="${SEED:-42}"
 # half_half retains only the current fresh batch; capacity only needs to fit
 # the larger bootstrap collection, with modest episode/window headroom.
-BUFFER_CAPACITY="${BUFFER_CAPACITY:-30000}"
+BUFFER_CAPACITY="${BUFFER_CAPACITY:-50000}"
 # Optional offline replay prefill; half_half fresh-only mode requires 0.
 BC_PREFILL_STEPS="${BC_PREFILL_STEPS:-0}"
 MIN_BUFFER_SIZE_BEFORE_TRAINING="${MIN_BUFFER_SIZE_BEFORE_TRAINING:-1000}"
-MIN_EPISODE_LEN_TO_SAVE="${MIN_EPISODE_LEN_TO_SAVE:-10}"
+MIN_EPISODE_LEN_TO_SAVE="${MIN_EPISODE_LEN_TO_SAVE:-3}"
 UPDATE_BATCHES_RATIO="${UPDATE_BATCHES_RATIO:-1.0}"
 TRAIN_PASSES_PER_COLLECTION="${TRAIN_PASSES_PER_COLLECTION:-1}"
 
@@ -78,10 +78,22 @@ VIDEO_CAMERA_MODE="${VIDEO_CAMERA_MODE:-fixed}"
 EVAL_INTERVAL_EPOCHS="${EVAL_INTERVAL_EPOCHS:-0}"
 EVAL_NUM_EPISODES="${EVAL_NUM_EPISODES:-32}"
 EVAL_VIDEO_INTERVAL_EPOCHS="${EVAL_VIDEO_INTERVAL_EPOCHS:-0}"
+# DAgger collection trajectory contract. Keep this explicit instead of
+# inheriting whatever values happen to be stored in the RL expert checkpoint.
+# Vid2Dex-style online collection resamples augmentation every collection wave
+# but skips the expensive IK validation/replacement pass.
+RANDOMIZE_TRAJECTORY="${RANDOMIZE_TRAJECTORY:-True}"
+VALIDATE_TRAJECTORY="${VALIDATE_TRAJECTORY:-False}"
+# Reset-state noise multiplier used by MotionCommand on every worker reset.
+# This is independent from trajectory augmentation and simulator-startup DR.
+OVERALL_NOISE_SCALE="${OVERALL_NOISE_SCALE:-0.0}"
 
 # Explicit rollout policy. half_half fixes each environment to one controller
-# for complete episodes and stores both partitions with expert-action labels.
-ROLLOUT_MODE="${ROLLOUT_MODE:-half_half}"
+# for complete episodes. The saved target depends on the condition contract:
+# expert action for reference conditions, executed action for hindsight actual
+# conditions.
+ROLLOUT_MODE="${ROLLOUT_MODE:-teacher_mix}"
+TEACHER_MIX_KEEP_RATIO="${TEACHER_MIX_KEEP_RATIO:-0.20}"
 case "$ROLLOUT_MODE" in
   pure_student)
     EXPERT_PROB_START=0.0
@@ -89,8 +101,8 @@ case "$ROLLOUT_MODE" in
     EXPERT_PROB_DECAY=1.0
     ;;
   teacher_mix)
-    EXPERT_PROB_START="${EXPERT_PROB_START:-1.0}"
-    EXPERT_PROB_END="${EXPERT_PROB_END:-0.5}"
+    EXPERT_PROB_START="${EXPERT_PROB_START:-0.5}"
+    EXPERT_PROB_END="${EXPERT_PROB_END:-0.2}"
     EXPERT_PROB_DECAY="${EXPERT_PROB_DECAY:-0.98}"
     ;;
   half_half)
@@ -117,9 +129,10 @@ ROBOT_POINTCLOUD_PATH="${ROBOT_POINTCLOUD_PATH:-assets/robots/g1/pointclouds/mai
 OBJECT_CONDITION_TIMESTEP_OFFSET="${OBJECT_CONDITION_TIMESTEP_OFFSET:-1}"
 # False (default): Stage-1 standard DAgger. Both controller partitions save
 # reference-motion conditions and RL-expert action labels.
-# True: Stage-2 hindsight BC. Load the Stage-1 STUDENT_CHECKPOINT manually;
-# actual object(t+offset) conditions use the causally executed action as label.
-USE_ACTUAL_OBJECT_CONDITION="${USE_ACTUAL_OBJECT_CONDITION:-False}"
+# True: Stage-2 Vid2Dex-style hindsight relabeling. Rollout inference still
+# uses the reference motion condition, while replay pairs actual
+# object(t+offset) with the action that was really executed at t.
+USE_ACTUAL_OBJECT_CONDITION="${USE_ACTUAL_OBJECT_CONDITION:-True}"
 ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-2.5}"
 VIEWER_ENABLE_TRACKING="${VIEWER_ENABLE_TRACKING:-True}"
 OUTPUT_DIR="${OUTPUT_DIR:-logs/dagger/$(date +%Y.%m.%d/%H.%M.%S)_largebox_dp3_multi_dagger}"
@@ -198,6 +211,17 @@ fi
 motion_files_literal="$(python_string_list "${motion_files[@]}")"
 contact_files_literal="$(python_string_list "${contact_files[@]}")"
 
+case "${RANDOMIZE_TRAJECTORY,,}" in
+  true|1|yes|y) RANDOMIZE_TRAJECTORY_TYRO=True ;;
+  false|0|no|n) RANDOMIZE_TRAJECTORY_TYRO=False ;;
+  *) echo "RANDOMIZE_TRAJECTORY must be true/false or 1/0" >&2; exit 2 ;;
+esac
+case "${VALIDATE_TRAJECTORY,,}" in
+  true|1|yes|y) VALIDATE_TRAJECTORY_TYRO=True ;;
+  false|0|no|n) VALIDATE_TRAJECTORY_TYRO=False ;;
+  *) echo "VALIDATE_TRAJECTORY must be true/false or 1/0" >&2; exit 2 ;;
+esac
+
 ARGS=(
   --expert-checkpoint "$EXPERT_CHECKPOINT"
   --student-config-name "$STUDENT_CONFIG_NAME"
@@ -215,6 +239,7 @@ ARGS=(
   --expert-prob-start "$EXPERT_PROB_START"
   --expert-prob-end "$EXPERT_PROB_END"
   --expert-prob-decay "$EXPERT_PROB_DECAY"
+  --teacher-mix-keep-ratio "$TEACHER_MIX_KEEP_RATIO"
   --update-batches-ratio "$UPDATE_BATCHES_RATIO"
   --train-passes-per-collection "$TRAIN_PASSES_PER_COLLECTION"
   --student-lr "$STUDENT_LR"
@@ -260,6 +285,11 @@ case "${USE_ACTUAL_OBJECT_CONDITION,,}" in
   false|0|no|n) ARGS+=(--no-use-actual-object-condition) ;;
   *) echo "USE_ACTUAL_OBJECT_CONDITION must be true/false or 1/0" >&2; exit 2 ;;
 esac
+if [[ "$VALIDATE_TRAJECTORY_TYRO" == True ]]; then
+  ARGS+=(--collection-trajectory-validation)
+else
+  ARGS+=(--no-collection-trajectory-validation)
+fi
 case "${HEADLESS,,}" in
   true|1|yes|y) ARGS+=(--headless); export HEADLESS=1 ;;
   false|0|no|n) ARGS+=(--no-headless); export HEADLESS=0 ;;
@@ -282,18 +312,27 @@ ENV_ARGS=(
   --simulator.config.scene.ego-pointcloud.include-terrain False
   --simulator.config.scene.ego-pointcloud.include-hands True
   --simulator.config.scene.ego-pointcloud.include-foots False
+  --command.setup-terms.motion-command.params.motion-config.randomize-trajectory "$RANDOMIZE_TRAJECTORY_TYRO"
+  --command.setup-terms.motion-command.params.motion-config.validate-trajectory "$VALIDATE_TRAJECTORY_TYRO"
+  --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.overall-noise-scale "$OVERALL_NOISE_SCALE"
   --command.setup-terms.motion-command.params.motion-config.start-at-timestep-zero-prob 1.0
 )
 
 echo "OHM multi DAgGER: expert/RL=$EXPERT_CHECKPOINT STUDENT_CHECKPOINT=${STUDENT_CHECKPOINT:-<none>}"
 echo "Motions (${#motion_files[@]}): ${motion_files[*]}"
 echo "Env assignment: env_id % ${#motion_files[@]}"
-echo "Rollout mode: $ROLLOUT_MODE (expert_prob_start=$EXPERT_PROB_START expert_prob_end=$EXPERT_PROB_END decay=$EXPERT_PROB_DECAY)"
+echo "Collection trajectory randomization / validation: $RANDOMIZE_TRAJECTORY_TYRO / $VALIDATE_TRAJECTORY_TYRO"
+echo "Collection reset-state overall_noise_scale: $OVERALL_NOISE_SCALE"
+echo "Rollout mode: $ROLLOUT_MODE (expert_prob_start=$EXPERT_PROB_START expert_prob_end=$EXPERT_PROB_END decay=$EXPERT_PROB_DECAY keep_ratio=$TEACHER_MIX_KEEP_RATIO)"
 echo "BC prefill: $BC_PREFILL_STEPS transitions; dataset: $OHM_DP3_DATA"
 echo "Online bootstrap before epoch 0: ${COLLECT_STEPS_BEFORE_TRAINING:-<disabled>} transitions"
-echo "Saved condition: $([[ ${USE_ACTUAL_OBJECT_CONDITION,,} =~ ^(true|1|yes|y)$ ]] && echo actual || echo reference) object(t+$OBJECT_CONDITION_TIMESTEP_OFFSET) @ matching pelvis(t+$OBJECT_CONDITION_TIMESTEP_OFFSET)"
+if [[ ${USE_ACTUAL_OBJECT_CONDITION,,} =~ ^(true|1|yes|y)$ && "$ROLLOUT_MODE" == teacher_mix ]]; then
+  echo "Saved condition: keep_ratio=$TEACHER_MIX_KEEP_RATIO reference anchors; remaining envs use actual object(t+$OBJECT_CONDITION_TIMESTEP_OFFSET) @ matching pelvis"
+else
+  echo "Saved condition: $([[ ${USE_ACTUAL_OBJECT_CONDITION,,} =~ ^(true|1|yes|y)$ ]] && echo actual || echo reference) object(t+$OBJECT_CONDITION_TIMESTEP_OFFSET) @ matching pelvis(t+$OBJECT_CONDITION_TIMESTEP_OFFSET)"
+fi
 if [[ ${USE_ACTUAL_OBJECT_CONDITION,,} =~ ^(true|1|yes|y)$ ]]; then
-  echo "Training contract: Stage 2 hindsight condition -> executed action"
+  echo "Training contract: Stage 2 actual/hindsight condition -> executed action"
 else
   echo "Training contract: Stage 1 reference/motion condition -> RL expert action"
 fi

@@ -228,12 +228,13 @@ class DAggerTrainer:
     def _reset_round(self, *, evaluating: bool) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
         """Reset the complete vector for one collection/evaluation round.
 
-        Collection rounds must invalidate the command's cached trajectory batch
-        before reset so augmentation, validation, and invalid-candidate
-        replacement are rerun for every epoch. Evaluation also gets a fresh
-        reset, but the command sees ``is_evaluating`` and therefore uses exact
-        source references with no trajectory augmentation/validation. The
-        configured reset-state noise remains enabled for eval.
+        Collection rounds invalidate the command's cached trajectory batch
+        before reset so the configured augmentation (and optional validation)
+        is rerun for every epoch. Evaluation also gets a fresh reset. Whether
+        that reset uses original or randomized/validated references is governed
+        only by the motion config; ``is_evaluating`` controls deterministic
+        phase/runtime-randomizer behavior and must not override that choice.
+        Configured reset-state noise remains an independent axis.
         """
         env = self.env
         env.set_is_evaluating(evaluating)
@@ -256,7 +257,7 @@ class DAggerTrainer:
         Every environment contributes at most one completed rollout per round.
         If the transition quota is still short, the complete vector receives a
         newly sampled trajectory batch and starts another round.  Rollout
-        inference always uses the randomized reference condition.  Saved
+        inference always uses the randomized reference condition. Saved
         supervision follows the configured condition contract: hindsight
         actual conditions use the action that was actually executed, whereas
         reference conditions use the RL expert action queried at that state.
@@ -279,6 +280,20 @@ class DAggerTrainer:
         half_half_student_count = int((~half_half_expert_mask).sum().item())
         expert_env_count = int(half_half_expert_mask.sum().item())
 
+        # teacher_mix reserves a deterministic fraction of the vector as a
+        # clean anchor. These envs never switch controller within the rollout
+        # and never replace their saved reference condition with hindsight.
+        teacher_mix_clean_mask = torch.zeros(
+            env.num_envs, device=self.device, dtype=torch.bool
+        )
+        if self.cfg.rollout_mode == "teacher_mix":
+            clean_count = int(
+                np.ceil(env.num_envs * float(self.cfg.teacher_mix_keep_ratio))
+            )
+            clean_count = min(max(clean_count, 0), env.num_envs)
+            teacher_mix_clean_mask[:clean_count] = True
+        teacher_mix_clean_env_count = int(teacher_mix_clean_mask.sum().item())
+
         schedule_epoch = max(int(epoch), 0)
         expert_probability = (
             float(half_half_expert_mask.float().mean().item())
@@ -295,9 +310,20 @@ class DAggerTrainer:
                 target_steps * expert_env_count // max(env.num_envs, 1)
             )
             student_target_steps = target_steps - expert_target_steps
+            clean_target_steps = 0
+            mixed_target_steps = 0
+        elif self.cfg.rollout_mode == "teacher_mix":
+            clean_target_steps = (
+                target_steps * teacher_mix_clean_env_count // max(env.num_envs, 1)
+            )
+            mixed_target_steps = target_steps - clean_target_steps
+            expert_target_steps = 0
+            student_target_steps = 0
         else:
             expert_target_steps = 0
             student_target_steps = 0
+            clean_target_steps = 0
+            mixed_target_steps = 0
 
         saved_steps = 0
         saved_episodes = 0
@@ -393,7 +419,7 @@ class DAggerTrainer:
                     student_action = student_result["action"][:, 0].detach()
 
                 if self.cfg.use_student_prefix_expert_takeover:
-                    use_expert = episode_steps >= takeover_steps
+                    use_expert = (episode_steps >= takeover_steps) | teacher_mix_clean_mask
                 elif self.cfg.rollout_mode == "half_half":
                     use_expert = half_half_expert_mask
                 elif self.cfg.rollout_mode == "pure_student":
@@ -405,6 +431,7 @@ class DAggerTrainer:
                         torch.rand(env.num_envs, device=self.device)
                         < expert_probability
                     )
+                    use_expert |= teacher_mix_clean_mask
                 else:
                     use_expert = torch.zeros(
                         env.num_envs, device=self.device, dtype=torch.bool
@@ -415,16 +442,21 @@ class DAggerTrainer:
                     executed_action = torch.where(
                         use_expert.unsqueeze(-1), expert_action, student_action
                     )
-                # Hindsight goal-conditioned BC contract:
-                # actual object(t+1) was caused by executed_action(t), so that
-                # executed action is its only causally consistent target. If
-                # reference conditions are saved instead, retain standard
-                # DAgger supervision from the expert queried at state t.
-                label_action = (
-                    executed_action
-                    if self.cfg.use_actual_object_condition or expert_action is None
-                    else expert_action
-                )
+                # Keep the action target consistent with the saved condition.
+                #
+                # Standard DAgger (reference condition) queries the expert at
+                # the visited state. Vid2Dex-style hindsight relabeling pairs
+                # the post-step actual object condition with the action that
+                # actually produced that post-state. Rollout inference still
+                # always consumes the reference condition in both modes.
+                if self.cfg.use_actual_object_condition:
+                    label_action = executed_action
+                else:
+                    label_action = (
+                        expert_action
+                        if expert_action is not None
+                        else executed_action
+                    )
 
                 active_before_step = ~round_finished
                 condition_index = self.n_obs_steps - 1
@@ -435,7 +467,11 @@ class DAggerTrainer:
                     for key, value in current_obs.items():
                         buffer[key].append(value[env_id].detach().cpu().numpy())
                     for key, value in policy_cond.items():
-                        if key == "condition_pointcloud" and actual_condition_pc is not None:
+                        if (
+                            key == "condition_pointcloud"
+                            and actual_condition_pc is not None
+                            and not bool(teacher_mix_clean_mask[env_id].item())
+                        ):
                             value = actual_condition_pc.unsqueeze(1).expand(
                                 -1, policy_cond[key].shape[1], -1, -1
                             )
@@ -488,6 +524,10 @@ class DAggerTrainer:
                     field: np.stack(values)
                     for field, values in episode_buffers[env_id].items()
                 }
+                use_actual_for_episode = (
+                    self.cfg.use_actual_object_condition
+                    and not bool(teacher_mix_clean_mask[env_id].item())
+                )
                 episode = (
                     align_online_actual_object_condition(
                         raw_episode,
@@ -495,7 +535,7 @@ class DAggerTrainer:
                             self.state_builder.contract.object_condition_timestep_offset
                         ),
                     )
-                    if self.cfg.use_actual_object_condition
+                    if use_actual_for_episode
                     else raw_episode
                 )
                 length = len(episode["expert_action"])
@@ -552,8 +592,21 @@ class DAggerTrainer:
                         }
                         length = min(length, keep_steps)
                 else:
-                    rollout_controller = "mixed"
-                    remaining_steps = max(target_steps - saved_steps, 0)
+                    rollout_controller = (
+                        "expert"
+                        if bool(teacher_mix_clean_mask[env_id].item())
+                        else "mixed"
+                    )
+                    controller_target = (
+                        clean_target_steps
+                        if rollout_controller == "expert"
+                        else mixed_target_steps
+                    )
+                    remaining_steps = max(
+                        controller_target
+                        - saved_controller_steps[rollout_controller],
+                        0,
+                    )
                     if remaining_steps <= 0:
                         continue
                     if length > remaining_steps:
@@ -602,6 +655,11 @@ class DAggerTrainer:
                     saved_controller_steps["expert"] >= expert_target_steps
                     and saved_controller_steps["student"] >= student_target_steps
                 )
+            elif self.cfg.rollout_mode == "teacher_mix":
+                collection_complete = (
+                    saved_controller_steps["expert"] >= clean_target_steps
+                    and saved_controller_steps["mixed"] >= mixed_target_steps
+                )
             else:
                 collection_complete = saved_steps >= target_steps
             if collection_complete:
@@ -627,6 +685,11 @@ class DAggerTrainer:
                 saved_controller_steps["expert"] >= expert_target_steps
                 and saved_controller_steps["student"] >= student_target_steps
             )
+        elif self.cfg.rollout_mode == "teacher_mix":
+            collection_complete = (
+                saved_controller_steps["expert"] >= clean_target_steps
+                and saved_controller_steps["mixed"] >= mixed_target_steps
+            )
         else:
             collection_complete = saved_steps >= target_steps
         if not collection_complete:
@@ -636,6 +699,8 @@ class DAggerTrainer:
                 f"target={target_steps}, saved={saved_steps}, "
                 f"expert={saved_controller_steps['expert']}/{expert_target_steps}, "
                 f"student={saved_controller_steps['student']}/{student_target_steps}, "
+                f"clean={saved_controller_steps['expert']}/{clean_target_steps}, "
+                f"mixed={saved_controller_steps['mixed']}/{mixed_target_steps}, "
                 f"max_sim_steps={explicit_max_sim_steps}. Increase "
                 "MAX_SIM_STEPS_PER_EPOCH or inspect short/failed episodes."
             )
@@ -664,10 +729,28 @@ class DAggerTrainer:
             "trajectory_validation_stats": trajectory_validation_stats,
             **validation_scalars,
             "expert_probability": expert_probability,
+            "teacher_mix_keep_ratio": float(self.cfg.teacher_mix_keep_ratio),
+            "teacher_mix_clean_reference_envs": teacher_mix_clean_env_count,
+            "teacher_mix_mixed_envs": (
+                env.num_envs - teacher_mix_clean_env_count
+                if self.cfg.rollout_mode == "teacher_mix"
+                else 0
+            ),
             "training_action_target": (
-                "executed_action_for_hindsight_actual_condition"
+                "executed_action"
                 if self.cfg.use_actual_object_condition
-                else "expert_action_for_reference_condition"
+                else "expert_action"
+            ),
+            "training_condition_source": (
+                "reference_anchor_plus_actual_hindsight_condition"
+                if (
+                    self.cfg.use_actual_object_condition
+                    and self.cfg.rollout_mode == "teacher_mix"
+                    and teacher_mix_clean_env_count > 0
+                )
+                else "actual_hindsight_condition"
+                if self.cfg.use_actual_object_condition
+                else "reference_motion_condition"
             ),
             "half_half_controller_assignment": (
                 self.cfg.half_half_controller_assignment
@@ -677,6 +760,13 @@ class DAggerTrainer:
             "expert_execution_fraction": (
                 expert_exec_count / executed_count if executed_count else 0.0
             ),
+            "teacher_mix_expected_expert_execution_fraction": (
+                float(self.cfg.teacher_mix_keep_ratio)
+                + (1.0 - float(self.cfg.teacher_mix_keep_ratio))
+                * float(expert_probability)
+                if self.cfg.rollout_mode == "teacher_mix"
+                else float("nan")
+            ),
             "expert_rollout_envs": int(half_half_expert_mask.sum().item()),
             "student_rollout_envs": half_half_student_count,
             "collection_expert_rollout_steps": int(
@@ -685,11 +775,17 @@ class DAggerTrainer:
             "collection_student_rollout_steps": int(
                 saved_controller_steps["student"]
             ),
+            "collection_mixed_rollout_steps": int(
+                saved_controller_steps["mixed"]
+            ),
             "collection_expert_rollout_episodes": int(
                 saved_controller_episodes["expert"]
             ),
             "collection_student_rollout_episodes": int(
                 saved_controller_episodes["student"]
+            ),
+            "collection_mixed_rollout_episodes": int(
+                saved_controller_episodes["mixed"]
             ),
             "replay_source": (
                 "fresh_current_round_expert_and_student_envs_only"
