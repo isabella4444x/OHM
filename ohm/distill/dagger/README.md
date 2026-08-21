@@ -56,13 +56,39 @@ The rollout modes are:
   conditions both halves use their executed-action labels.
   The combined batch supplies the optimized BC loss, while BC loss/action MSE
   are additionally logged separately for expert- and student-rollout samples.
-  In this mode, "replay" exists only long enough to preserve episode boundaries
-  while building DP3 windows: every fresh collection is shuffled, trained
-  without replacement, and cleared before the next collection. Historical
-  epochs and offline prefill are not mixed into the batch.
+  Retention and sampling are controlled separately by `data_mode`.
+
+Training-data retention is selected independently from the rollout controller
+with `DATA_MODE` / `data_mode`:
+
+- `fresh`: clear replay before collection, train shuffled windows from only the
+  current collection without replacement for `TRAIN_PASSES_PER_COLLECTION`
+  passes, then discard it. This works with `half_half`, `teacher_mix`, or
+  `pure_student`; `BC_PREFILL_STEPS` must be zero.
+- `buffer_sample`: retain complete episodes up to `BUFFER_CAPACITY`, evict the
+  oldest complete episodes as needed, and sample temporal windows with
+  replacement. The update count is controlled by `UPDATE_BATCHES_RATIO` and
+  the number of newly collected transitions. This also works with every
+  rollout mode.
+
+Periodic evaluation is isolated from the simulator-free training parent.
+After an update, the parent saves `latest.ckpt` and launches one temporary eval
+worker. That worker executes only the student, always supplies reference-motion
+conditions, and disables trajectory augmentation/validation, reset-state
+noise, object scaling, and simulator startup randomization. It never queries
+the expert and never writes transitions to replay. `EVAL_INTERVAL_EPOCHS`
+controls frequency; unless explicitly overridden,
+`EVAL_VIDEO_INTERVAL_EPOCHS` follows it so every periodic eval records one
+clip. Set `EVAL_VIDEO_INTERVAL_EPOCHS=0` for scalar evaluation only.
+
+Eval scalars are written into `dagger_log.jsonl`, `eval_metrics.jsonl`, and the
+configured TensorBoard/WandB backend. They include return, episode length,
+success/completion and termination rates, object translation/rotation error,
+and reference/body/joint position, rotation, and velocity errors. Each tracking
+error has mean and p95 values. Videos are stored under `eval_videos/`.
 
 `COLLECT_STEPS_BEFORE_TRAINING` is a one-time online bootstrap collection before
-epoch 0. It is trained and discarded even when `BC_PREFILL_STEPS=0`.
+epoch 0. Whether it remains in replay is governed by `data_mode`.
 `STEPS_PER_EPOCH` is the separate fresh online budget for every later epoch.
 With `TRAIN_PASSES_PER_COLLECTION=1`, every available DP3 temporal window from
 the bootstrap/current epoch is used exactly once. Collection workers load the

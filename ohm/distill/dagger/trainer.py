@@ -56,6 +56,7 @@ class DAggerTrainer:
         output_dir: str | Path,
         logger: DAggerLogger | None = None,
         collection_round: Callable[[int, Any], dict[str, Any]] | None = None,
+        evaluation_round: Callable[[int], dict[str, Any]] | None = None,
     ) -> None:
         cfg.validate()
         self.env = env
@@ -74,6 +75,7 @@ class DAggerTrainer:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.logger = logger
         self.collection_round = collection_round
+        self.evaluation_round = evaluation_round
         try:
             model_device = next(student_model.parameters()).device
         except StopIteration:
@@ -788,9 +790,9 @@ class DAggerTrainer:
                 saved_controller_episodes["mixed"]
             ),
             "replay_source": (
-                "fresh_current_round_expert_and_student_envs_only"
-                if self.cfg.rollout_mode == "half_half"
-                else "all_envs"
+                "fresh_current_round_only"
+                if self.cfg.data_mode == "fresh"
+                else "cumulative_buffer"
             ),
             "executed_actions": executed_count,
             "video_path": video_path,
@@ -802,7 +804,7 @@ class DAggerTrainer:
                 "num_update_batches": 0,
                 "num_train_samples": 0,
             }
-        if self.cfg.rollout_mode == "half_half":
+        if self.cfg.data_mode == "fresh":
             candidates = self.replay.window_candidates(
                 horizon=self.horizon,
                 n_obs_steps=self.n_obs_steps,
@@ -810,7 +812,7 @@ class DAggerTrainer:
                 future_cond_offsets=self.future_cond_offsets,
             )
             if not candidates:
-                raise RuntimeError("Fresh half_half collection has no trainable windows")
+                raise RuntimeError("Fresh collection has no trainable windows")
             batch_windows: list[list[tuple[int, int]]] = []
             window_rng = random.Random(
                 int(self.cfg.seed) + 1_000_003 * int(self.global_step + 1)
@@ -925,14 +927,15 @@ class DAggerTrainer:
             "train_sampling": train_sampling,
             "train_passes_per_collection": (
                 int(self.cfg.train_passes_per_collection)
-                if self.cfg.rollout_mode == "half_half"
+                if self.cfg.data_mode == "fresh"
                 else float("nan")
             ),
             "fresh_trainable_windows": (
                 len(candidates)
-                if self.cfg.rollout_mode == "half_half"
+                if self.cfg.data_mode == "fresh"
                 else float("nan")
             ),
+            "data_mode": self.cfg.data_mode,
             "num_train_samples": sampled_offline_windows + sampled_online_windows,
             "train_online_fraction": sampled_online_windows
             / max(sampled_offline_windows + sampled_online_windows, 1),
@@ -1005,6 +1008,8 @@ class DAggerTrainer:
         max_steps = max_motion_length * max(2, int(np.ceil(target_episodes / env.num_envs)) + 1)
 
         error_name_map = {
+            "motion/error_object_pos": "object_translation_error",
+            "motion/error_object_rot": "object_rotation_error",
             "motion/error_ref_pos": "ref_pos_error",
             "motion/error_ref_rot": "ref_rot_error",
             "motion/error_ref_lin_vel": "ref_lin_vel_error",
@@ -1033,15 +1038,36 @@ class DAggerTrainer:
             motion_command = env.command_manager.get_state("motion_command")
             motion_command.update_metrics()
             step_metrics: dict[str, torch.Tensor] = {}
+            if all(
+                hasattr(motion_command, name)
+                for name in (
+                    "object_pos_w",
+                    "object_quat_w",
+                    "simulator_object_pos_w",
+                    "simulator_object_quat_w",
+                )
+            ):
+                object_pos_error = torch.norm(
+                    motion_command.object_pos_w
+                    - motion_command.simulator_object_pos_w,
+                    dim=-1,
+                ).reshape(env.num_envs, -1).mean(dim=1)
+                object_rot_error = quat_error_magnitude(
+                    motion_command.object_quat_w,
+                    motion_command.simulator_object_quat_w,
+                ).reshape(env.num_envs, -1).mean(dim=1)
+                step_metrics["motion/error_object_pos"] = object_pos_error
+                step_metrics["motion/error_object_rot"] = object_rot_error
             for key, value in getattr(motion_command, "metrics", {}).items():
                 if not isinstance(value, torch.Tensor) or value.ndim == 0:
                     continue
                 if value.shape[0] != env.num_envs:
                     continue
                 step_metrics[key] = value.reshape(env.num_envs, -1).mean(dim=1)
+            for key, value in step_metrics.items():
                 if key not in metric_sums:
                     metric_sums[key] = torch.zeros(env.num_envs, device=self.device)
-                metric_sums[key] += step_metrics[key]
+                metric_sums[key] += value
 
             with torch.inference_mode():
                 student_result = self.student_model.predict_action(
@@ -1219,7 +1245,7 @@ class DAggerTrainer:
                     f"{int(bootstrap_steps)} transitions",
                     flush=True,
                 )
-                if self.cfg.rollout_mode == "half_half":
+                if self.cfg.data_mode == "fresh":
                     self.replay.clear()
                 bootstrap_collection = (
                     self.collection_round(-1, self.replay)
@@ -1236,7 +1262,7 @@ class DAggerTrainer:
                     update=bootstrap_update,
                 )
                 self._save(epoch=-1, name="latest.ckpt")
-                if self.cfg.rollout_mode == "half_half":
+                if self.cfg.data_mode == "fresh":
                     self.replay.clear()
 
             for epoch in range(epoch_budget):
@@ -1244,9 +1270,9 @@ class DAggerTrainer:
                     f"[DAgger] starting epoch {epoch + 1}/{epoch_budget}",
                     flush=True,
                 )
-                if self.cfg.rollout_mode == "half_half":
-                    # GR00T semantics: train only this round's rollout. No
-                    # episode/window survives from bootstrap or prior epochs.
+                if self.cfg.data_mode == "fresh":
+                    # Fresh-data semantics: train only this round's rollout.
+                    # No episode/window survives from prior epochs.
                     self.replay.clear()
                 collection = (
                     self.collection_round(epoch, self.replay)
@@ -1259,13 +1285,38 @@ class DAggerTrainer:
                 update = self.update_student(update_steps)
                 evaluation: dict[str, float | int | str | None] = {}
                 eval_interval = int(self.cfg.eval_interval_epochs)
+                saved_latest_for_eval = False
                 if eval_interval > 0 and (epoch + 1) % eval_interval == 0:
-                    if self.env is None:
+                    if self.env is None and self.evaluation_round is None:
                         raise RuntimeError(
-                            "eval_interval_epochs > 0 requires a dedicated evaluation worker; "
-                            "the simulator-free trainer cannot evaluate in-process"
+                            "eval_interval_epochs > 0 requires a dedicated evaluation worker"
                         )
-                    evaluation = self.evaluate_student(epoch)
+                    # The isolated evaluator must see the just-updated model,
+                    # not the previous epoch's latest.ckpt.
+                    self._save(epoch=epoch, name="latest.ckpt")
+                    saved_latest_for_eval = True
+                    try:
+                        evaluation = (
+                            self.evaluation_round(epoch)
+                            if self.evaluation_round is not None
+                            else self.evaluate_student(epoch)
+                        )
+                        evaluation.setdefault("eval/failed", 0.0)
+                    except Exception as eval_exc:
+                        # Evaluation is diagnostic and runs after the updated
+                        # checkpoint has already been saved. A transient eval
+                        # worker/renderer failure must not discard an expensive
+                        # collection-and-update round or terminate training.
+                        error = f"{type(eval_exc).__name__}: {eval_exc}"
+                        print(
+                            f"[DAgger] evaluation failed at epoch {epoch + 1}; "
+                            f"continuing training: {error}",
+                            flush=True,
+                        )
+                        evaluation = {
+                            "eval/failed": 1.0,
+                            "eval/error": error,
+                        }
                 finish_round(
                     phase="epoch",
                     epoch=epoch,
@@ -1273,10 +1324,11 @@ class DAggerTrainer:
                     update=update,
                     evaluation=evaluation,
                 )
-                self._save(epoch=epoch, name="latest.ckpt")
+                if not saved_latest_for_eval:
+                    self._save(epoch=epoch, name="latest.ckpt")
                 if (epoch + 1) % int(self.cfg.checkpoint_every_epochs) == 0:
                     self._save(epoch=epoch, name=f"epoch={epoch + 1:04d}.ckpt")
-                if self.cfg.rollout_mode == "half_half":
+                if self.cfg.data_mode == "fresh":
                     self.replay.clear()
         except BaseException as exc:
             print(

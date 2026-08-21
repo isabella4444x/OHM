@@ -81,7 +81,13 @@ class DAggerConfig:
     # GR00T-style current-rollout training: shuffle all windows from the fresh
     # collection and consume each exactly once per pass, then discard them.
     train_passes_per_collection: int = 1
-    # Legacy cumulative-replay sampling ratio, used by non-half_half modes.
+    # Training-data retention/sampling is independent of rollout_mode:
+    # fresh consumes the current collection without replacement and clears it;
+    # buffer_sample retains episodes up to buffer_capacity and samples windows
+    # with replacement from the cumulative buffer.
+    data_mode: str = "buffer_sample"
+    # Number of sampled batches relative to newly collected transitions in
+    # buffer_sample mode. Ignored in fresh mode.
     update_batches_ratio: float = 1.0
     student_lr: float | None = 8.0e-5
 
@@ -134,6 +140,11 @@ class DAggerConfig:
             raise ValueError(
                 "rollout_mode must be pure_student, teacher_mix, or half_half, "
                 f"got {self.rollout_mode!r}"
+            )
+        if self.data_mode not in {"fresh", "buffer_sample"}:
+            raise ValueError(
+                "data_mode must be fresh or buffer_sample, "
+                f"got {self.data_mode!r}"
             )
         if self.half_half_controller_assignment not in {
             "env_split",
@@ -192,19 +203,19 @@ class DAggerConfig:
             raise ValueError("min_episode_len_to_save must be positive")
         if self.update_batches_ratio <= 0:
             raise ValueError("update_batches_ratio must be positive")
-        if self.rollout_mode == "half_half" and self.bc_prefill_steps != 0:
+        if self.data_mode == "fresh" and self.bc_prefill_steps != 0:
             raise ValueError(
-                "half_half uses only the current fresh online collection; "
+                "data_mode=fresh uses only the current online collection; "
                 "bc_prefill_steps must be 0"
             )
-        if self.rollout_mode == "half_half":
+        if self.data_mode == "fresh":
             largest_fresh_collection = max(
                 int(self.steps_per_epoch),
                 int(self.collect_steps_before_training or 0),
             )
             if int(self.buffer_capacity) < largest_fresh_collection:
                 raise ValueError(
-                    "half_half buffer_capacity must fit one complete fresh "
+                    "data_mode=fresh buffer_capacity must fit one complete fresh "
                     "collection: "
                     f"capacity={self.buffer_capacity}, "
                     f"required={largest_fresh_collection}"

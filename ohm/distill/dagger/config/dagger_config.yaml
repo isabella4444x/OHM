@@ -73,12 +73,15 @@ dagger:
 
   # Replay and student optimization
   bc_prefill_steps: 0
-  # half_half keeps only bootstrap/current-epoch data, never prior epochs.
+  # Independent of rollout_mode:
+  # fresh = only the current collection, no replacement, then discard.
+  # buffer_sample = bounded cumulative buffer, sampling with replacement.
+  data_mode: "buffer_sample"
   buffer_capacity: 30000
   min_buffer_size_before_training: 1000
   batch_size: 32
   train_passes_per_collection: 1  # shuffled, no-replacement fresh-data pass
-  # Compatibility-only for cumulative replay modes; ignored by half_half.
+  # Used only by data_mode=buffer_sample.
   update_batches_ratio: 1.0
   student_lr: 8.0e-5
   # Workers read this single formal latest.ckpt directly; no snapshot copies.

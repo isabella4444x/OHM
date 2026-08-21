@@ -19,7 +19,8 @@ fi
 # RL teacher/expert checkpoint. Student and expert are intentionally separate.
 EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260731_142914-g1_29dof_wbt_largebox_multi_3seq_traj_dr-locomotion/model_29999.pt}"
 # Empty means initialize a new student. A non-empty path loads that student.
-STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-logs/dagger/2026.08.18/19.47.54_largebox_dp3_multi_dagger/checkpoints/latest.ckpt}"
+# STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-}"
+STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-logs/dagger/2026.08.20/14.53.04_largebox_dp3_multi_dagger/checkpoints/epoch=0045.ckpt}"
 [[ "${STUDENT_CHECKPOINT,,}" == "null" ]] && STUDENT_CHECKPOINT=""
 # Hydra student architecture/config.  The default is the legacy 64-D
 # proprio model; set STUDENT_CONFIG_NAME=train_ohm_dp3_with_dynamics for the
@@ -47,17 +48,22 @@ fi
 NUM_EPOCHS="${NUM_EPOCHS:-50}"
 STEPS_PER_EPOCH="${STEPS_PER_EPOCH:-10000}"
 MAX_SIM_STEPS_PER_EPOCH="${MAX_SIM_STEPS_PER_EPOCH:-}"
-# Optional one-time online bootstrap before epoch 0. Empty disables it; in
-# half_half, every regular epoch already collects a fresh expert/student wave.
+# Optional one-time online bootstrap before epoch 0. Empty disables it.
 COLLECT_STEPS_BEFORE_TRAINING="${COLLECT_STEPS_BEFORE_TRAINING:-}"
 BATCH_SIZE="${BATCH_SIZE:-32}"
 STUDENT_LR="${STUDENT_LR:-8.0e-5}"
 CHECKPOINT_EVERY_EPOCHS="${CHECKPOINT_EVERY_EPOCHS:-5}"
 SEED="${SEED:-42}"
-# half_half retains only the current fresh batch; capacity only needs to fit
-# the larger bootstrap collection, with modest episode/window headroom.
 BUFFER_CAPACITY="${BUFFER_CAPACITY:-50000}"
-# Optional offline replay prefill; half_half fresh-only mode requires 0.
+# Training-data mode is independent of rollout mode:
+# fresh = current collection only, shuffled/no replacement, then discarded.
+# buffer_sample = bounded cumulative episode buffer, sampled with replacement.
+DATA_MODE="${DATA_MODE:-buffer_sample}"
+case "$DATA_MODE" in
+  fresh|buffer_sample) ;;
+  *) echo "DATA_MODE must be fresh or buffer_sample" >&2; exit 2 ;;
+esac
+# Optional offline replay prefill; data_mode=fresh requires 0.
 BC_PREFILL_STEPS="${BC_PREFILL_STEPS:-0}"
 MIN_BUFFER_SIZE_BEFORE_TRAINING="${MIN_BUFFER_SIZE_BEFORE_TRAINING:-1000}"
 MIN_EPISODE_LEN_TO_SAVE="${MIN_EPISODE_LEN_TO_SAVE:-3}"
@@ -75,9 +81,10 @@ VIDEO_STEPS="${VIDEO_STEPS:-500}"
 VIDEO_WIDTH="${VIDEO_WIDTH:-1280}"
 VIDEO_HEIGHT="${VIDEO_HEIGHT:-720}"
 VIDEO_CAMERA_MODE="${VIDEO_CAMERA_MODE:-fixed}"
-EVAL_INTERVAL_EPOCHS="${EVAL_INTERVAL_EPOCHS:-0}"
+EVAL_INTERVAL_EPOCHS="${EVAL_INTERVAL_EPOCHS:-5}"
 EVAL_NUM_EPISODES="${EVAL_NUM_EPISODES:-32}"
-EVAL_VIDEO_INTERVAL_EPOCHS="${EVAL_VIDEO_INTERVAL_EPOCHS:-0}"
+# Record every periodic eval by default. Set explicitly to 0 for scalar-only.
+EVAL_VIDEO_INTERVAL_EPOCHS="${EVAL_VIDEO_INTERVAL_EPOCHS:-$EVAL_INTERVAL_EPOCHS}"
 # DAgger collection trajectory contract. Keep this explicit instead of
 # inheriting whatever values happen to be stored in the RL expert checkpoint.
 # Vid2Dex-style online collection resamples augmentation every collection wave
@@ -101,7 +108,7 @@ case "$ROLLOUT_MODE" in
     EXPERT_PROB_DECAY=1.0
     ;;
   teacher_mix)
-    EXPERT_PROB_START="${EXPERT_PROB_START:-0.5}"
+    EXPERT_PROB_START="${EXPERT_PROB_START:-0.35}"
     EXPERT_PROB_END="${EXPERT_PROB_END:-0.2}"
     EXPERT_PROB_DECAY="${EXPERT_PROB_DECAY:-0.98}"
     ;;
@@ -240,6 +247,7 @@ ARGS=(
   --expert-prob-end "$EXPERT_PROB_END"
   --expert-prob-decay "$EXPERT_PROB_DECAY"
   --teacher-mix-keep-ratio "$TEACHER_MIX_KEEP_RATIO"
+  --data-mode "$DATA_MODE"
   --update-batches-ratio "$UPDATE_BATCHES_RATIO"
   --train-passes-per-collection "$TRAIN_PASSES_PER_COLLECTION"
   --student-lr "$STUDENT_LR"
@@ -325,6 +333,7 @@ echo "Collection trajectory randomization / validation: $RANDOMIZE_TRAJECTORY_TY
 echo "Collection reset-state overall_noise_scale: $OVERALL_NOISE_SCALE"
 echo "Rollout mode: $ROLLOUT_MODE (expert_prob_start=$EXPERT_PROB_START expert_prob_end=$EXPERT_PROB_END decay=$EXPERT_PROB_DECAY keep_ratio=$TEACHER_MIX_KEEP_RATIO)"
 echo "BC prefill: $BC_PREFILL_STEPS transitions; dataset: $OHM_DP3_DATA"
+echo "Training data mode: $DATA_MODE (independent of rollout mode: $ROLLOUT_MODE)"
 echo "Online bootstrap before epoch 0: ${COLLECT_STEPS_BEFORE_TRAINING:-<disabled>} transitions"
 if [[ ${USE_ACTUAL_OBJECT_CONDITION,,} =~ ^(true|1|yes|y)$ && "$ROLLOUT_MODE" == teacher_mix ]]; then
   echo "Saved condition: keep_ratio=$TEACHER_MIX_KEEP_RATIO reference anchors; remaining envs use actual object(t+$OBJECT_CONDITION_TIMESTEP_OFFSET) @ matching pelvis"

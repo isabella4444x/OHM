@@ -95,15 +95,17 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
         action=argparse.BooleanOptionalAction,
         default=False,
         help=(
-            "Stage-2 corrective mode: replace only saved online condition PCs "
-            "with post-step actual object conditions while keeping RL-expert "
-            "action labels. Disabled by default for Stage-1 standard DAgger. "
+            "Stage-2 hindsight mode: pair saved post-step actual object "
+            "conditions with the action actually executed at the preceding "
+            "step. Disabled by default for Stage-1 standard DAgger. "
             "Rollout and evaluation inference always use reference conditions."
         ),
     )
     parser.add_argument("--collection-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--collection-output", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--collection-epoch", type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument("--eval-output", type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--eval-epoch", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument(
         "--rollout-mode",
         choices=("pure_student", "teacher_mix", "half_half"),
@@ -158,8 +160,19 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
         type=int,
         default=1,
         help=(
-            "For half_half, number of shuffled no-replacement passes over "
-            "the current fresh collection before it is discarded."
+            "For data_mode=fresh, number of shuffled no-replacement passes "
+            "over the current collection before it is discarded."
+        ),
+    )
+    parser.add_argument(
+        "--data-mode",
+        choices=("fresh", "buffer_sample"),
+        default="buffer_sample",
+        help=(
+            "fresh: train only on the current collection without replacement "
+            "and then discard it; buffer_sample: retain a bounded cumulative "
+            "episode buffer and sample windows with replacement. Independent "
+            "of rollout_mode."
         ),
     )
     parser.add_argument("--update-batches-ratio", type=float, default=1.0)
@@ -264,6 +277,7 @@ def build_dagger_config(args: argparse.Namespace) -> DAggerConfig:
         min_episode_len_to_save=args.min_episode_len_to_save,
         batch_size=args.batch_size,
         train_passes_per_collection=args.train_passes_per_collection,
+        data_mode=args.data_mode,
         update_batches_ratio=args.update_batches_ratio,
         student_lr=args.student_lr,
         checkpoint_every_epochs=args.checkpoint_every_epochs,
@@ -401,6 +415,7 @@ def _collection_worker_command(
         "--video-height", str(args.video_height),
         "--video-camera-mode", str(args.video_camera_mode),
         "--rollout-mode", str(args.rollout_mode),
+        "--data-mode", str(args.data_mode),
         "--half-half-controller-assignment", worker_controller_assignment,
         # Preserve the complete schedule in every worker config. The explicit
         # global collection epoch selects this worker's scheduled probability.
@@ -633,9 +648,9 @@ def make_isolated_collection_round(
             "collection_student_rollout_episodes": 0,
             "collection_mixed_rollout_episodes": 0,
             "replay_source": (
-                "fresh_current_round_expert_and_student_envs_only"
-                if dagger_cfg.rollout_mode == "half_half"
-                else "all_envs"
+                "fresh_current_round_only"
+                if dagger_cfg.data_mode == "fresh"
+                else "cumulative_buffer"
             ),
             "executed_actions": 0,
             "video_path": None,
@@ -751,6 +766,232 @@ def make_isolated_collection_round(
         return merged
 
     return collect
+
+
+def _evaluation_worker_command(
+    *,
+    args: argparse.Namespace,
+    worker_dir: Path,
+    latest_checkpoint_path: Path,
+    eval_epoch: int,
+    worker_device: str | None,
+    expert_overrides: list[str],
+) -> list[str]:
+    """Build a clean, pure-student, reference-condition eval command."""
+    command = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--expert-checkpoint",
+        str(args.expert_checkpoint),
+        "--student-config-name",
+        str(args.student_config_name),
+        "--student-checkpoint",
+        str(latest_checkpoint_path),
+        "--output-dir",
+        str(worker_dir),
+        "--num-envs",
+        str(args.num_envs),
+        "--num-epochs",
+        "1",
+        "--steps-per-epoch",
+        "1",
+        "--buffer-capacity",
+        str(max(int(args.buffer_capacity), 1)),
+        "--bc-prefill-steps",
+        "0",
+        "--min-buffer-size-before-training",
+        "0",
+        "--logging-backend",
+        "none",
+        "--rollout-mode",
+        "pure_student",
+        "--data-mode",
+        "buffer_sample",
+        "--no-require-expert-labels",
+        "--no-use-actual-object-condition",
+        "--eval-only",
+        "--eval-output",
+        str(worker_dir / "eval_result.json"),
+        "--eval-epoch",
+        str(eval_epoch),
+        "--eval-interval-epochs",
+        "1",
+        "--eval-num-episodes",
+        str(args.eval_num_episodes),
+        "--eval-video-interval-epochs",
+        str(args.eval_video_interval_epochs),
+        "--video-interval-epochs",
+        "0",
+        "--video-steps",
+        str(args.video_steps),
+        "--video-width",
+        str(args.video_width),
+        "--video-height",
+        str(args.video_height),
+        "--video-camera-mode",
+        str(args.video_camera_mode),
+        "--seed",
+        str(args.seed),
+    ]
+    for override in args.student_override:
+        command.extend(["--student-override", str(override)])
+    command.append("--headless" if args.headless else "--no-headless")
+    if worker_device:
+        command.extend(["--device", worker_device])
+    for path in args.object_pointcloud_path:
+        command.extend(["--object-pointcloud-path", str(path)])
+    command.extend(["--robot-pointcloud-path", str(args.robot_pointcloud_path)])
+    command.extend(["--robot-pointcloud-mode", str(args.robot_pointcloud_mode)])
+    command.extend(["--obs-object-points", str(args.obs_object_points)])
+    command.extend(["--obs-robot-points", str(args.obs_robot_points)])
+    command.extend(["--obs-terrain-points", str(args.obs_terrain_points)])
+    command.extend(["--cond-object-points", str(args.cond_object_points)])
+    command.extend(["--cond-terrain-points", str(args.cond_terrain_points)])
+    command.extend(
+        [
+            "--object-condition-timestep-offset",
+            str(args.object_condition_timestep_offset),
+        ]
+    )
+    # The parent expert overrides describe the collection environment and may
+    # already contain trajectory/noise/randomization options. Tyro rejects an
+    # option supplied twice, even when a later value is meant to override it.
+    # Remove every option owned by the clean-eval preset before appending its
+    # single authoritative value below.
+    clean_eval_options = {
+        "--command.setup-terms.motion-command.params.motion-config.randomize-trajectory",
+        "--command.setup-terms.motion-command.params.motion-config.validate-trajectory",
+        "--command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.overall-noise-scale",
+        "--command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.randomize-robot-initial-pose",
+        "--command.setup-terms.motion-command.params.motion-config.start-at-timestep-zero-prob",
+        "--simulator.config.randomize-object-scale",
+    }
+    filtered_overrides: list[str] = []
+    skip_value = False
+    for token in expert_overrides:
+        if skip_value:
+            skip_value = False
+            continue
+        option = token.split("=", 1)[0]
+        if option in clean_eval_options:
+            # Launcher-generated options use a following value; support the
+            # self-contained --option=value form as well.
+            skip_value = "=" not in token
+            continue
+        filtered_overrides.append(token)
+    command.extend(filtered_overrides)
+    # Do not inherit collection or RL-training randomization. This mirrors the
+    # clean standalone distill eval while keeping normal termination enabled so
+    # mean episode length and success/completion remain meaningful.
+    command.extend(
+        [
+            "randomization:g1-29dof-wbt-minimal",
+            "--command.setup-terms.motion-command.params.motion-config.randomize-trajectory",
+            "False",
+            "--command.setup-terms.motion-command.params.motion-config.validate-trajectory",
+            "False",
+            "--command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.overall-noise-scale",
+            "0.0",
+            "--command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.randomize-robot-initial-pose",
+            "False",
+            "--command.setup-terms.motion-command.params.motion-config.start-at-timestep-zero-prob",
+            "1.0",
+            "--simulator.config.randomize-object-scale",
+            "False",
+        ]
+    )
+    return command
+
+
+def make_isolated_evaluation_round(
+    *,
+    args: argparse.Namespace,
+    dagger_cfg: DAggerConfig,
+    expert_overrides: list[str],
+) -> Callable[[int], dict[str, object]]:
+    """Run clean student evaluation without creating a simulator in parent."""
+
+    def evaluate(epoch: int) -> dict[str, object]:
+        latest_checkpoint = Path(args.output_dir) / "checkpoints" / "latest.ckpt"
+        if not latest_checkpoint.is_file():
+            raise FileNotFoundError(
+                f"Evaluation worker requires {latest_checkpoint}"
+            )
+        temp_context = tempfile.TemporaryDirectory(
+            dir="/dev/shm" if Path("/dev/shm").is_dir() else None,
+            prefix=f"ohm_dagger_eval_epoch_{epoch:04d}_",
+        )
+        root = Path(temp_context.name)
+        devices = list(dagger_cfg.worker_devices)
+        eval_device = devices[-1] if devices else args.device
+        command = _evaluation_worker_command(
+            args=args,
+            worker_dir=root,
+            latest_checkpoint_path=latest_checkpoint,
+            eval_epoch=epoch,
+            worker_device=eval_device,
+            expert_overrides=expert_overrides,
+        )
+        log_path = root / "eval_worker.log"
+        with log_path.open("wb") as log_handle:
+            process = subprocess.run(
+                command,
+                cwd=str(PROJECT_ROOT),
+                env=os.environ.copy(),
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+        if process.returncode != 0:
+            log_tail = log_path.read_text(errors="replace")[-12000:]
+            failure_log = (
+                Path(args.output_dir)
+                / f"eval_worker_epoch_{epoch + 1:04d}_failed.log"
+            )
+            shutil.copy2(log_path, failure_log)
+            temp_context.cleanup()
+            raise RuntimeError(
+                f"Isolated student eval failed with code {process.returncode}\n"
+                f"Full worker log: {failure_log}\n"
+                f"{log_tail}"
+            )
+        result_path = root / "eval_result.json"
+        if not result_path.is_file():
+            log_tail = log_path.read_text(errors="replace")[-12000:]
+            temp_context.cleanup()
+            raise RuntimeError(
+                "Evaluation worker exited without eval_result.json\n"
+                f"{log_tail}"
+            )
+        result: dict[str, object] = json.loads(result_path.read_text())
+        source_video_value = result.get("eval/video_path")
+        if isinstance(source_video_value, str) and source_video_value:
+            source_video = Path(source_video_value)
+            if source_video.is_file():
+                video_dir = Path(args.output_dir) / "eval_videos"
+                video_dir.mkdir(parents=True, exist_ok=True)
+                destination = video_dir / (
+                    f"eval_epoch_{epoch + 1:04d}_{source_video.name}"
+                )
+                shutil.move(str(source_video), str(destination))
+                result["eval/video_path"] = str(destination)
+        result.update(
+            {
+                "eval/policy": "pure_student",
+                "eval/condition_source": "reference_motion",
+                "eval/randomize_trajectory": 0.0,
+                "eval/validate_trajectory": 0.0,
+                "eval/overall_noise_scale": 0.0,
+                "eval/startup_randomization": 0.0,
+            }
+        )
+        eval_log_path = Path(args.output_dir) / "eval_metrics.jsonl"
+        with eval_log_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(result) + "\n")
+        temp_context.cleanup()
+        return result
+
+    return evaluate
 
 def main() -> None:
     init_eval_logging()
@@ -897,32 +1138,35 @@ def main() -> None:
                     flush=True,
                 )
             else:
-                dagger_logger = DAggerLogger(
-                    backend=dagger_cfg.logging_backend,
-                    output_dir=args.output_dir,
-                    config=plan,
-                    wandb_project=dagger_cfg.wandb_project,
-                    wandb_name=dagger_cfg.wandb_name or args.output_dir.name,
-                    wandb_entity=dagger_cfg.wandb_entity,
-                    wandb_group=dagger_cfg.wandb_group,
-                    wandb_mode=dagger_cfg.wandb_mode,
-                )
-                evaluation = trainer.evaluate_student(epoch=0)
-                dagger_logger.log(evaluation, step=0)
-                eval_video_path = evaluation.get("eval/video_path")
-                if isinstance(eval_video_path, str):
-                    dagger_logger.log_video(eval_video_path, step=0, key="eval_video")
-                dagger_logger.close()
+                evaluation = trainer.evaluate_student(epoch=int(args.eval_epoch))
+                if args.eval_output is not None:
+                    args.eval_output.parent.mkdir(parents=True, exist_ok=True)
+                    args.eval_output.write_text(
+                        json.dumps(evaluation), encoding="utf-8"
+                    )
+                else:
+                    dagger_logger = DAggerLogger(
+                        backend=dagger_cfg.logging_backend,
+                        output_dir=args.output_dir,
+                        config=plan,
+                        wandb_project=dagger_cfg.wandb_project,
+                        wandb_name=dagger_cfg.wandb_name or args.output_dir.name,
+                        wandb_entity=dagger_cfg.wandb_entity,
+                        wandb_group=dagger_cfg.wandb_group,
+                        wandb_mode=dagger_cfg.wandb_mode,
+                    )
+                    dagger_logger.log(evaluation, step=0)
+                    eval_video_path = evaluation.get("eval/video_path")
+                    if isinstance(eval_video_path, str):
+                        dagger_logger.log_video(
+                            eval_video_path, step=0, key="eval_video"
+                        )
+                    dagger_logger.close()
         finally:
             if env is not None:
                 close_simulation_app(simulation_app)
         return
 
-    if int(dagger_cfg.eval_interval_epochs) > 0:
-        raise ValueError(
-            "Simulator-free DAgGER training currently requires "
-            "EVAL_INTERVAL_EPOCHS=0; use run_eval_distill_multi.sh separately"
-        )
     if not dagger_cfg.recreate_simulator_each_collection:
         raise ValueError(
             "Simulator-free DAgGER training requires "
@@ -974,6 +1218,12 @@ def main() -> None:
         dagger_cfg=dagger_cfg,
         expert_overrides=expert_overrides,
     )
+    if int(dagger_cfg.eval_interval_epochs) > 0:
+        trainer.evaluation_round = make_isolated_evaluation_round(
+            args=args,
+            dagger_cfg=dagger_cfg,
+            expert_overrides=expert_overrides,
+        )
     trainer.train()
 
 
