@@ -217,6 +217,7 @@ class TrainDP3Workspace:
         for local_epoch_idx in range(cfg.training.num_epochs):
             step_log = dict()
             # ========= train for this epoch ==========
+            self.model.train()
             train_losses = list()
             # Only show progress bar on main process
             tepoch = tqdm.tqdm(train_dataloader, desc=f"Training epoch {self.epoch}", 
@@ -295,6 +296,7 @@ class TrainDP3Workspace:
                 
             # run validation
             if (self.epoch % cfg.training.val_every) == 0 and RUN_VALIDATION:
+                self.model.eval()
                 with torch.no_grad():
                     val_losses = list()
                     # Only show progress bar on main process

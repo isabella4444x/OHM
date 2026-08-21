@@ -6,14 +6,15 @@ PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/../.." >/dev/null && pwd)"
 cd "$PROJECT_ROOT"
 
 # Retarget one OMOMO sequence to G1, then convert it to RL-ready WBT data.
-TASK_NAME="${TASK_NAME:-sub6_woodchair_002}"
+TASK_NAME="${TASK_NAME:-sub3_largebox_011}"
 RAW_DATA_DIR="${RAW_DATA_DIR:-data/retargeting/demo_data/OMOMO_new}"
 QPOS_DIR="${QPOS_DIR:-data/retargeting/demo_results/g1/object_interaction}"
 WBT_DIR="${WBT_DIR:-data/retargeting/converted_res/object_interaction}"
 CONTACT_DIR="${CONTACT_DIR:-data/retargeting/contact_res/object_interaction}"
 
-OBJECT_DIR="${OBJECT_DIR:-data/retargeting/models}"
-OBJECT_NAME="${OBJECT_NAME:-woodchair}"
+# OBJECT_DIR="${OBJECT_DIR:-data/retargeting/models}"
+OBJECT_DIR="${OBJECT_DIR:-assets/objects}"
+OBJECT_NAME="${OBJECT_NAME:-largebox}"
 mkdir -p "$QPOS_DIR" "$WBT_DIR" "$CONTACT_DIR"
 
 python -m ohm.retarget.examples.robot_retarget \
@@ -29,6 +30,7 @@ python -m ohm.retarget.examples.robot_retarget \
   --retargeter.visualize
 
 RETARGETED_FILE="$QPOS_DIR/${TASK_NAME}_original.npz"
+
 CONVERTED_FILE="$WBT_DIR/${TASK_NAME}_mj_w_obj.npz"
 CONTACT_FILE="$CONTACT_DIR/${TASK_NAME}_mj_w_obj.npz"
 

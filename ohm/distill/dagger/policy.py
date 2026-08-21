@@ -27,6 +27,61 @@ def compose_student_config(
         return compose(config_name=config_name, overrides=list(overrides))
 
 
+def _apply_requested_training_augmentation(
+    checkpoint_cfg: DictConfig,
+    requested_cfg: DictConfig,
+    *,
+    config_name: str,
+) -> DictConfig:
+    """Use a requested config's train-only augmentation with checkpoint weights.
+
+    DAgGER historically treated the checkpoint config as authoritative and
+    silently ignored ``--student-config-name``.  That made it impossible to
+    start condition-augmented DAgGER from a compatible clean BC/DAgGER model.
+    Keep the checkpoint architecture and data contract, but replace its
+    augmentation block after verifying that the requested shape contract is
+    identical.
+    """
+    checkpoint_shapes = OmegaConf.to_container(
+        checkpoint_cfg.policy.shape_meta, resolve=True
+    )
+    requested_shapes = OmegaConf.to_container(
+        requested_cfg.policy.shape_meta, resolve=True
+    )
+    if checkpoint_shapes != requested_shapes:
+        raise ValueError(
+            "Requested student config cannot be applied to this checkpoint: "
+            f"shape_meta mismatch for {config_name!r}. "
+            f"checkpoint={checkpoint_shapes}, requested={requested_shapes}"
+        )
+
+    requested_augmentation = OmegaConf.select(
+        requested_cfg, "policy.augmentation", default={}
+    )
+    OmegaConf.update(
+        checkpoint_cfg,
+        "policy.augmentation",
+        copy.deepcopy(requested_augmentation),
+        force_add=True,
+    )
+    top_level_augmentation = OmegaConf.select(
+        requested_cfg, "augmentation", default=None
+    )
+    if top_level_augmentation is not None:
+        OmegaConf.update(
+            checkpoint_cfg,
+            "augmentation",
+            copy.deepcopy(top_level_augmentation),
+            force_add=True,
+        )
+    print(
+        "[DAgger] policy augmentation loaded from requested student config: "
+        f"{config_name}",
+        flush=True,
+    )
+    return checkpoint_cfg
+
+
 def load_student(
     *,
     checkpoint: str | Path | None,
@@ -46,6 +101,16 @@ def load_student(
             raise KeyError(f"Student checkpoint has no cfg/config: {checkpoint_path}")
         if isinstance(cfg, dict):
             cfg = OmegaConf.create(cfg)
+        # A non-default requested config (or explicit overrides) is meaningful
+        # even when model weights come from a checkpoint.  Only the train-time
+        # augmentation block is replaced; architecture remains checkpoint-owned.
+        if config_name != "train_ohm_dp3" or config_overrides:
+            requested_cfg = compose_student_config(config_name, config_overrides)
+            cfg = _apply_requested_training_augmentation(
+                cfg,
+                requested_cfg,
+                config_name=config_name,
+            )
     else:
         cfg = compose_student_config(config_name, config_overrides)
 

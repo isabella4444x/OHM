@@ -19,13 +19,13 @@ fi
 # RL teacher/expert checkpoint. Student and expert are intentionally separate.
 EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260731_142914-g1_29dof_wbt_largebox_multi_3seq_traj_dr-locomotion/model_29999.pt}"
 # Empty means initialize a new student. A non-empty path loads that student.
-# STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-}"
-STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-logs/dagger/2026.08.20/14.53.04_largebox_dp3_multi_dagger/checkpoints/epoch=0045.ckpt}"
+STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-}"
+# STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-logs/dagger/2026.08.20/14.53.04_largebox_dp3_multi_dagger/checkpoints/epoch=0045.ckpt}"
 [[ "${STUDENT_CHECKPOINT,,}" == "null" ]] && STUDENT_CHECKPOINT=""
-# Hydra student architecture/config.  The default is the legacy 64-D
-# proprio model; set STUDENT_CONFIG_NAME=train_ohm_dp3_with_dynamics for the
-# finalized 128-D (vel/gravity/previous-action) input contract.train_ohm_dp3
-STUDENT_CONFIG_NAME="${STUDENT_CONFIG_NAME:-train_ohm_dp3_with_dynamics}"
+# Hydra student architecture/training config.  The augmented dynamics config
+# keeps the finalized 128-D proprio contract and applies condition augmentation
+# only during student updates; collection rollout and evaluation remain clean.
+STUDENT_CONFIG_NAME="${STUDENT_CONFIG_NAME:-train_ohm_dp3_with_dynamics_aug}"
 DEFAULT_MOTION_FILES="data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz"
 DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_004_mj_w_obj.npz"
 DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_005_mj_w_obj.npz"
@@ -45,7 +45,7 @@ if [[ -z "${WORKER_DEVICES+x}" ]]; then
     WORKER_DEVICES="cuda:0,cuda:1"
   fi
 fi
-NUM_EPOCHS="${NUM_EPOCHS:-50}"
+NUM_EPOCHS="${NUM_EPOCHS:-100}"
 STEPS_PER_EPOCH="${STEPS_PER_EPOCH:-10000}"
 MAX_SIM_STEPS_PER_EPOCH="${MAX_SIM_STEPS_PER_EPOCH:-}"
 # Optional one-time online bootstrap before epoch 0. Empty disables it.
@@ -54,7 +54,7 @@ BATCH_SIZE="${BATCH_SIZE:-32}"
 STUDENT_LR="${STUDENT_LR:-8.0e-5}"
 CHECKPOINT_EVERY_EPOCHS="${CHECKPOINT_EVERY_EPOCHS:-5}"
 SEED="${SEED:-42}"
-BUFFER_CAPACITY="${BUFFER_CAPACITY:-50000}"
+BUFFER_CAPACITY="${BUFFER_CAPACITY:-100000}"
 # Training-data mode is independent of rollout mode:
 # fresh = current collection only, shuffled/no replacement, then discarded.
 # buffer_sample = bounded cumulative episode buffer, sampled with replacement.
@@ -108,7 +108,7 @@ case "$ROLLOUT_MODE" in
     EXPERT_PROB_DECAY=1.0
     ;;
   teacher_mix)
-    EXPERT_PROB_START="${EXPERT_PROB_START:-0.35}"
+    EXPERT_PROB_START="${EXPERT_PROB_START:-0.9}"
     EXPERT_PROB_END="${EXPERT_PROB_END:-0.2}"
     EXPERT_PROB_DECAY="${EXPERT_PROB_DECAY:-0.98}"
     ;;
@@ -327,6 +327,7 @@ ENV_ARGS=(
 )
 
 echo "OHM multi DAgGER: expert/RL=$EXPERT_CHECKPOINT STUDENT_CHECKPOINT=${STUDENT_CHECKPOINT:-<none>}"
+echo "Student config: $STUDENT_CONFIG_NAME"
 echo "Motions (${#motion_files[@]}): ${motion_files[*]}"
 echo "Env assignment: env_id % ${#motion_files[@]}"
 echo "Collection trajectory randomization / validation: $RANDOMIZE_TRAJECTORY_TYRO / $VALIDATE_TRAJECTORY_TYRO"

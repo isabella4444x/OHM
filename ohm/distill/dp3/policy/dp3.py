@@ -494,7 +494,7 @@ class DP3(BasePolicy):
     ]:
         """Apply masking to normalized observations and conditions (set to 0)."""
         cfg = self.aug_cfg
-        if not cfg:
+        if not self.training or not cfg:
             return obs, cond, future_cond, None
 
         # Mask proprio entirely with probability (per sample, after normalization)
@@ -624,7 +624,7 @@ class DP3(BasePolicy):
     def _augment_batch(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
         """Apply data augmentations on-the-fly before normalization."""
         cfg = self.aug_cfg
-        if not cfg:
+        if not self.training or not cfg:
             return batch
 
         if cfg.get('augment_left_right_mirror', False):
@@ -638,6 +638,17 @@ class DP3(BasePolicy):
 
         obs_aug_prob = cfg.get('obs_aug_prob', 0.75)
         cond_aug_prob = cfg.get('cond_aug_prob', 0.75)
+        condition_apply_mask = None
+        if cfg.get('augment_condition_pointcloud', False) or cfg.get(
+            'augment_motion_condition', False
+        ):
+            condition_apply_mask = (
+                torch.rand(
+                    cond['motion_condition'].shape[0],
+                    device=cond['motion_condition'].device,
+                )
+                < cond_aug_prob
+            )
 
         # Proprio
         if cfg.get('augment_proprio', False):
@@ -663,31 +674,46 @@ class DP3(BasePolicy):
 
         # Condition point cloud (separate switch)
         if cfg.get('augment_condition_pointcloud', False):
-            cond['condition_pointcloud'] = self._augment_pointcloud(
-                cond['condition_pointcloud'],
+            cond_pc = cond['condition_pointcloud']
+            future_steps = 0
+            if future_cond is not None:
+                future_pc = future_cond['condition_pointcloud']
+                future_steps = future_pc.shape[1]
+                cond_pc = torch.cat((cond_pc, future_pc), dim=1)
+            cond_pc = self._augment_pointcloud(
+                cond_pc,
                 cond_aug_prob,
                 cfg,
+                apply_sample_mask=condition_apply_mask,
+                temporally_consistent=cfg.get('condition_temporally_consistent', True),
             )
-            if future_cond is not None:
-                future_cond['condition_pointcloud'] = self._augment_pointcloud(
-                    future_cond['condition_pointcloud'],
-                    cond_aug_prob,
-                    cfg,
-                )
+            if future_steps:
+                cond_steps = cond['condition_pointcloud'].shape[1]
+                cond['condition_pointcloud'] = cond_pc[:, :cond_steps]
+                future_cond['condition_pointcloud'] = cond_pc[:, cond_steps:]
+            else:
+                cond['condition_pointcloud'] = cond_pc
 
         # Motion condition
         if cfg.get('augment_motion_condition', False):
-            cond['motion_condition'] = self._augment_motion_condition(
-                cond['motion_condition'],
+            motion_cond = cond['motion_condition']
+            future_steps = 0
+            if future_cond is not None:
+                future_motion = future_cond['motion_condition']
+                future_steps = future_motion.shape[1]
+                motion_cond = torch.cat((motion_cond, future_motion), dim=1)
+            motion_cond = self._augment_motion_condition(
+                motion_cond,
                 cond_aug_prob,
                 cfg,
+                apply_sample_mask=condition_apply_mask,
             )
-            if future_cond is not None:
-                future_cond['motion_condition'] = self._augment_motion_condition(
-                    future_cond['motion_condition'],
-                    cond_aug_prob,
-                    cfg,
-                )
+            if future_steps:
+                cond_steps = cond['motion_condition'].shape[1]
+                cond['motion_condition'] = motion_cond[:, :cond_steps]
+                future_cond['motion_condition'] = motion_cond[:, cond_steps:]
+            else:
+                cond['motion_condition'] = motion_cond
 
         batch['obs'] = obs
         batch['cond'] = cond
@@ -695,7 +721,15 @@ class DP3(BasePolicy):
             batch['future_cond'] = future_cond
         return batch
 
-    def _augment_pointcloud(self, pc: torch.Tensor, prob: float, cfg: dict) -> torch.Tensor:
+    def _augment_pointcloud(
+        self,
+        pc: torch.Tensor,
+        prob: float,
+        cfg: dict,
+        *,
+        apply_sample_mask: torch.Tensor | None = None,
+        temporally_consistent: bool = False,
+    ) -> torch.Tensor:
         """Apply scale/translate/jitter/drop to point clouds shaped (B, T, N, 3)."""
         if pc.numel() == 0:
             return pc
@@ -709,11 +743,17 @@ class DP3(BasePolicy):
         pc_aug = pc.clone()
         B, T, N, _ = pc_aug.shape
 
-        scale = torch.empty((B, T, 1, 1), device=device, dtype=dtype).uniform_(scale_min, scale_max)
+        transform_steps = 1 if temporally_consistent else T
+        scale = torch.empty(
+            (B, transform_steps, 1, 1), device=device, dtype=dtype
+        ).uniform_(scale_min, scale_max)
         coords = pc_aug * scale
 
         if trans_std > 0:
-            translation = torch.randn((B, T, 1, 3), device=device, dtype=dtype) * trans_std
+            translation = (
+                torch.randn((B, transform_steps, 1, 3), device=device, dtype=dtype)
+                * trans_std
+            )
             coords = coords + translation
 
         if jitter_std > 0:
@@ -725,7 +765,15 @@ class DP3(BasePolicy):
             keep = (torch.rand((B, T, N, 1), device=device, dtype=dtype) > drop_rate).to(dtype)
             pc_aug = pc_aug * keep
 
-        apply_mask = (torch.rand((B, T, 1, 1), device=device, dtype=dtype) < prob).to(dtype)
+        if apply_sample_mask is None:
+            mask_steps = 1 if temporally_consistent else T
+            apply_mask = torch.rand((B, mask_steps, 1, 1), device=device) < prob
+        else:
+            if apply_sample_mask.shape != (B,):
+                raise ValueError(
+                    f"apply_sample_mask must have shape {(B,)}, got {apply_sample_mask.shape}"
+                )
+            apply_mask = apply_sample_mask[:, None, None, None]
         return torch.where(apply_mask.bool(), pc_aug, pc)
 
     def _augment_proprio(self, proprio: torch.Tensor, prob: float, cfg: dict) -> torch.Tensor:
@@ -783,28 +831,133 @@ class DP3(BasePolicy):
         )
         return out
 
-    def _augment_motion_condition(self, hand_cond: torch.Tensor, prob: float, cfg: dict) -> torch.Tensor:
-        """Jitter fingertip positions in motion_condition; halves are left/right."""
-        cond_dim = hand_cond.shape[-1]
-        if cond_dim % 2 != 0:
-            return hand_cond
-        per_hand = cond_dim // 2
-        if per_hand < 7:
-            return hand_cond
+    def _augment_motion_condition(
+        self,
+        motion_cond: torch.Tensor,
+        prob: float,
+        cfg: dict,
+        *,
+        apply_sample_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Jitter OHM whole-body reference targets without corrupting their layout.
 
-        fingertip_slice = slice(7, per_hand)
-        jitter_std = cfg.get('fingertip_pos_jitter_std', 0.0)
-        if jitter_std <= 0 or fingertip_slice.start >= fingertip_slice.stop:
-            return hand_cond
+        The four endpoint targets are pose7 values in pelvis-heading coordinates.
+        Remaining tracked bodies are xyz positions in the same frame.  When
+        ``with_base`` is enabled, the leading pose7 is env-local and receives
+        separate (zero by default) noise magnitudes.
+        """
+        if motion_cond.ndim < 3:
+            raise ValueError(
+                f"motion_condition must be shaped (B,T,D), got {motion_cond.shape}"
+            )
+        cond_dim = motion_cond.shape[-1]
+        with_base = bool(cfg.get('motion_condition_with_base', cond_dim == 62))
+        expected_dim = 62 if with_base else 58
+        if cond_dim != expected_dim:
+            raise ValueError(
+                "OHM motion_condition augmentation expects the WBT layout "
+                f"D={expected_dim} for with_base={with_base}, got D={cond_dim}."
+            )
 
-        aug = hand_cond.clone()
-        aug[..., fingertip_slice] = aug[..., fingertip_slice] + torch.randn_like(aug[..., fingertip_slice]) * jitter_std
+        aug = motion_cond.clone()
+        batch_size = aug.shape[0]
+        noise_shape = (batch_size, 1)
+        cursor = 0
 
-        right_slice = slice(per_hand + fingertip_slice.start, per_hand + fingertip_slice.stop)
-        aug[..., right_slice] = aug[..., right_slice] + torch.randn_like(aug[..., right_slice]) * jitter_std
+        def _jitter_pose(
+            pose: torch.Tensor,
+            pos_std: float,
+            quat_std: float,
+        ) -> None:
+            if pos_std > 0.0:
+                pose[..., :3] += (
+                    torch.randn(
+                        *noise_shape,
+                        3,
+                        device=pose.device,
+                        dtype=pose.dtype,
+                    )
+                    * pos_std
+                )
+            if quat_std > 0.0:
+                quat_noise = torch.randn(
+                    *noise_shape,
+                    3,
+                    device=pose.device,
+                    dtype=pose.dtype,
+                )
+                quat_noise = quat_noise.expand(*pose.shape[:-1], 3)
+                # One small rotation bias per sample, shared over condition time.
+                angle = quat_noise.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+                axis = quat_noise / angle
+                half = angle * (quat_std * 0.5)
+                noise_quat = torch.cat((torch.cos(half), torch.sin(half) * axis), dim=-1)
+                quat_xyzw = pose[..., 3:7]
+                quat_wxyz = quat_xyzw[..., [3, 0, 1, 2]]
+                w1, xyz1 = noise_quat[..., :1], noise_quat[..., 1:]
+                w2, xyz2 = quat_wxyz[..., :1], quat_wxyz[..., 1:]
+                rotated = torch.cat(
+                    (
+                        w1 * w2 - (xyz1 * xyz2).sum(-1, keepdim=True),
+                        w1 * xyz2
+                        + w2 * xyz1
+                        + torch.cross(xyz1, xyz2, dim=-1),
+                    ),
+                    dim=-1,
+                )
+                rotated = rotated / rotated.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+                pose[..., 3:7] = rotated[..., [1, 2, 3, 0]]
 
-        apply_mask = (torch.rand_like(hand_cond[..., 0:1]) < prob).to(hand_cond.dtype)
-        return torch.where(apply_mask.bool(), aug, hand_cond)
+        if with_base:
+            _jitter_pose(
+                aug[..., cursor : cursor + 7],
+                float(cfg.get('motion_condition_base_pos_jitter_std', 0.0)),
+                float(cfg.get('motion_condition_base_quat_jitter_std', 0.0)),
+            )
+            cursor += 7
+
+        endpoint_pos_std = float(cfg.get('motion_condition_pos_jitter_std', 0.0))
+        endpoint_quat_std = float(cfg.get('motion_condition_quat_jitter_std', 0.0))
+        for _ in range(4):
+            _jitter_pose(
+                aug[..., cursor : cursor + 7],
+                endpoint_pos_std,
+                endpoint_quat_std,
+            )
+            cursor += 7
+
+        remaining = aug[..., cursor:]
+        if remaining.shape[-1] % 3 != 0:
+            raise ValueError(
+                "Remaining OHM motion_condition positions must be packed as xyz triplets, "
+                f"got {remaining.shape[-1]} values."
+            )
+        remaining_std = float(
+            cfg.get('motion_condition_remaining_pos_jitter_std', endpoint_pos_std)
+        )
+        if remaining_std > 0.0:
+            remaining += (
+                torch.randn(
+                    batch_size,
+                    1,
+                    remaining.shape[-1],
+                    device=remaining.device,
+                    dtype=remaining.dtype,
+                )
+                * remaining_std
+            )
+
+        if apply_sample_mask is None:
+            apply_sample_mask = torch.rand(batch_size, device=motion_cond.device) < prob
+        elif apply_sample_mask.shape != (batch_size,):
+            raise ValueError(
+                "apply_sample_mask must have shape "
+                f"{(batch_size,)}, got {apply_sample_mask.shape}"
+            )
+        apply_mask = apply_sample_mask.view(
+            batch_size, *([1] * (motion_cond.dim() - 1))
+        )
+        return torch.where(apply_mask, aug, motion_cond)
 
     def _augment_left_right_mirror(
         self, batch: Dict[str, torch.Tensor], prob: float
