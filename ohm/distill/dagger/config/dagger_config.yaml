@@ -35,6 +35,9 @@ dagger:
   headless: true
   seed: 42
   recreate_simulator_each_collection: true
+  # Core/config default is false. The training launcher intentionally sets
+  # SHUFFLE_SEQS=True so each collection epoch gets a new paired template order.
+  shuffle_seqs: false
   # Explicit online collection contract. Do not inherit these implicitly from
   # the RL expert checkpoint.
   randomize_trajectory: true
@@ -61,13 +64,14 @@ dagger:
   # conditions each partition is supervised by its executed action; with
   # reference conditions both partitions use expert labels.
   rollout_mode: "half_half"  # pure_student, teacher_mix, or half_half
-  # half_half ignores the Bernoulli schedule and fixes a 50/50 env partition.
+  # Every worker uses the same split: first floor(num_envs * keep_ratio)
+  # environments are expert. In half_half, all remaining envs are student; in
+  # teacher_mix, the remaining envs use the scheduled per-step mixture.
+  keep_ratio: 0.5
+  # half_half ignores the Bernoulli schedule.
   expert_prob_start: 0.5
   expert_prob_end: 0.5
   expert_prob_decay: 1.0
-  # teacher_mix only. These envs are fixed expert/reference clean anchors;
-  # the remaining envs use the scheduled per-step controller mixture.
-  teacher_mix_keep_ratio: 0.25
   use_takeover: false
   takeover_max_prefix_steps: null
 

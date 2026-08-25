@@ -42,15 +42,16 @@ The rollout modes are:
   hindsight pairs in actual-condition mode, or standard expert-correction
   pairs in reference-condition mode.
 - `teacher_mix`: the executed action is sampled from a teacher/student mixture
-  using the scheduled expert probability. `teacher_mix_keep_ratio` reserves a
+  using the scheduled expert probability. `KEEP_RATIO`/`keep_ratio` reserves a
   fixed fraction of each worker vector as clean anchors: those environments
   execute the expert for complete rollouts and store reference conditions.
   Remaining environments use the per-step mixture and, when enabled, store
   actual/hindsight conditions. With hindsight enabled, every sample stores its
   actually executed teacher/student action; clean reference anchors execute
   the expert, so their executed action is also the expert action.
-- `half_half`: GR00T-style fixed vector split. The first `floor(num_envs/2)`
-  environments execute the expert for complete episodes and the remaining
+- `half_half`: GR00T-style fixed vector split in every worker. The first
+  `floor(num_envs * keep_ratio)` environments execute the expert for complete
+  episodes and the remaining
   environments execute the student for complete episodes. With reference
   conditions both halves use RL-expert labels; with hindsight actual
   conditions both halves use their executed-action labels.
@@ -169,5 +170,9 @@ For a one-off evaluation without collecting or updating the student:
   NUM_ENVS=3 EVAL_NUM_EPISODES=64 EVAL_VIDEO_INTERVAL_EPOCHS=1 \
     scripts/dagger/run_eval_dagger_multi.sh
 
-The multi wrapper uses the three large-box motions by default and keeps the
-reference assignment env_id % num_sequences.
+The multi manager keeps the reference assignment `env_id % num_sequences`.
+`shuffle_seqs` is false in the algorithm config, while
+`run_dagger_multi.sh` enables `SHUFFLE_SEQS=True` for training: once per
+collection epoch the parent deterministically shuffles the paired motion and
+contact lists, then gives the same order to every worker. Evaluation does not
+shuffle the lists.

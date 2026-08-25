@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from collections.abc import Callable
 from dataclasses import replace
 import json
 import os
 import pickle
+import random
 import shutil
 import subprocess
 from pathlib import Path
@@ -87,6 +89,16 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
                         help="Device per collection worker; may be repeated.")
     parser.add_argument("--recreate-simulator-each-collection",
                         action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--shuffle-seqs",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Shuffle the paired motion/contact file order once per collection "
+            "round before env_id %% num_sequences assignment. Every worker in "
+            "the same round receives the same deterministic permutation."
+        ),
+    )
     parser.add_argument("--collection-trajectory-validation",
                         action=argparse.BooleanOptionalAction, default=False,
                         help="Match Vid2Dex collection: augmentation without validation/replacement.")
@@ -113,30 +125,24 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
         help=(
             "pure_student: student executes every step and the expert only "
             "provides labels; teacher_mix: choose expert/student per env and "
-            "step using the scheduled probability; half_half: fixed first "
-            "half of envs execute expert and the remaining envs execute student, "
-            "with both fresh partitions trained and then discarded."
+            "step using the scheduled probability; half_half: a fixed leading "
+            "fraction of envs execute expert and the remaining envs execute student, "
+            "with both partitions handled by the selected data mode."
         ),
     )
     parser.add_argument(
-        "--half-half-controller-assignment",
-        choices=("env_split", "expert_only", "student_only"),
-        default="env_split",
-        help=argparse.SUPPRESS,
+        "--keep-ratio",
+        type=float,
+        default=0.5,
+        help=(
+            "Leading fixed expert-env fraction in every worker. In half_half, "
+            "all remaining envs are student; in teacher_mix, remaining envs "
+            "use the scheduled per-step mixture."
+        ),
     )
     parser.add_argument("--expert-prob-start", type=float, default=1.0)
     parser.add_argument("--expert-prob-end", type=float, default=0.1)
     parser.add_argument("--expert-prob-decay", type=float, default=0.9)
-    parser.add_argument(
-        "--teacher-mix-keep-ratio",
-        type=float,
-        default=0.25,
-        help=(
-            "teacher_mix only: fixed fraction of envs that execute the expert "
-            "for the whole rollout and store reference-condition/expert-action "
-            "clean anchors. Remaining envs use the scheduled per-step mixture."
-        ),
-    )
     parser.add_argument(
         "--require-expert-labels",
         action=argparse.BooleanOptionalAction,
@@ -259,14 +265,14 @@ def build_dagger_config(args: argparse.Namespace) -> DAggerConfig:
         num_workers=args.num_workers,
         worker_devices=tuple(args.worker_device),
         recreate_simulator_each_collection=args.recreate_simulator_each_collection,
+        shuffle_seqs=args.shuffle_seqs,
         collection_trajectory_validation=args.collection_trajectory_validation,
         use_actual_object_condition=args.use_actual_object_condition,
         rollout_mode=args.rollout_mode,
-        half_half_controller_assignment=args.half_half_controller_assignment,
         expert_prob_start=args.expert_prob_start,
         expert_prob_end=args.expert_prob_end,
         expert_prob_decay=args.expert_prob_decay,
-        teacher_mix_keep_ratio=args.teacher_mix_keep_ratio,
+        keep_ratio=args.keep_ratio,
         require_expert_labels=args.require_expert_labels,
         use_student_prefix_expert_takeover=args.use_student_prefix_expert_takeover,
         takeover_max_prefix_steps=args.takeover_max_prefix_steps,
@@ -372,13 +378,16 @@ def build_simulation_logger(args: argparse.Namespace, dagger_cfg: DAggerConfig):
         save_dir=str(args.output_dir / "videos"),
         upload_to_wandb=False,
         camera=camera,
-        # In half_half mode env 0 belongs to the expert partition. Record the
-        # first student-controlled env so videos expose closed-loop student
-        # performance even though both partitions now supply replay states.
+        # Collection video is produced only by worker 0. Inside that worker,
+        # record the first env outside the fixed leading expert partition. In
+        # half_half this is a pure-student env; in teacher_mix it is a scheduled
+        # mixed env. Eval uses pure_student and therefore records env 0.
         record_env_id=(
-            int(args.num_envs) // 2
-            if dagger_cfg.rollout_mode == "half_half"
-            and dagger_cfg.half_half_controller_assignment == "env_split"
+            min(
+                int(int(args.num_envs) * float(dagger_cfg.keep_ratio)),
+                int(args.num_envs) - 1,
+            )
+            if dagger_cfg.rollout_mode in {"half_half", "teacher_mix"}
             else 0
         ),
     )
@@ -391,7 +400,6 @@ def _collection_worker_command(
     worker_steps: int, worker_seed: int, worker_device: str | None,
     worker_collection_epoch: int,
     worker_record_video: bool, worker_video_steps: int,
-    worker_controller_assignment: str,
     latest_checkpoint_path: Path, expert_overrides: list[str],
 ) -> list[str]:
     command = [
@@ -416,13 +424,12 @@ def _collection_worker_command(
         "--video-camera-mode", str(args.video_camera_mode),
         "--rollout-mode", str(args.rollout_mode),
         "--data-mode", str(args.data_mode),
-        "--half-half-controller-assignment", worker_controller_assignment,
         # Preserve the complete schedule in every worker config. The explicit
         # global collection epoch selects this worker's scheduled probability.
         "--expert-prob-start", str(args.expert_prob_start),
         "--expert-prob-end", str(args.expert_prob_end),
         "--expert-prob-decay", str(args.expert_prob_decay),
-        "--teacher-mix-keep-ratio", str(args.teacher_mix_keep_ratio),
+        "--keep-ratio", str(args.keep_ratio),
         "--collection-epoch", str(worker_collection_epoch),
         "--seed", str(worker_seed),
         "--collection-only",
@@ -446,6 +453,7 @@ def _collection_worker_command(
         if args.collection_trajectory_validation
         else "--no-collection-trajectory-validation"
     )
+    command.append("--shuffle-seqs" if args.shuffle_seqs else "--no-shuffle-seqs")
     command.append(
         "--use-actual-object-condition"
         if args.use_actual_object_condition
@@ -483,6 +491,78 @@ def _collection_worker_command(
         str(bool(args.collection_trajectory_validation)),
     ])
     return command
+
+
+_MOTION_FILES_OPTION = (
+    "--command.setup-terms.motion-command.params.motion-config.motion-files"
+)
+_CONTACT_FILES_OPTION = (
+    "--command.setup-terms.motion-command.params.motion-config.contact-files"
+)
+
+
+def _parse_last_sequence_list_override(
+    overrides: list[str], option: str
+) -> tuple[int | None, list[str] | None]:
+    """Return the effective (last) literal list supplied for a Tyro option."""
+
+    indices = [index for index, value in enumerate(overrides) if value == option]
+    if not indices:
+        return None, None
+    index = indices[-1]
+    if index + 1 >= len(overrides):
+        raise ValueError(f"{option} is missing its list value")
+    try:
+        parsed = ast.literal_eval(overrides[index + 1])
+    except (SyntaxError, ValueError) as exc:
+        raise ValueError(f"{option} must be a Python list literal") from exc
+    if not isinstance(parsed, (list, tuple)) or not all(
+        isinstance(item, str) for item in parsed
+    ):
+        raise ValueError(f"{option} must contain only file-path strings")
+    return index + 1, list(parsed)
+
+
+def _sequence_overrides_for_collection(
+    expert_overrides: list[str], *, enabled: bool, seed: int, epoch: int
+) -> tuple[list[str], list[int]]:
+    """Apply one deterministic paired sequence permutation for a collection.
+
+    The parent computes this exactly once and passes the resulting overrides to
+    every collection worker, so worker-local seeds cannot produce inconsistent
+    motion/contact routing. ``epoch=-1`` denotes the optional bootstrap round.
+    """
+
+    result = list(expert_overrides)
+    motion_value_index, motions = _parse_last_sequence_list_override(
+        result, _MOTION_FILES_OPTION
+    )
+    if motions is None:
+        if enabled:
+            raise ValueError(
+                "--shuffle-seqs requires an explicit motion-files override"
+            )
+        return result, []
+    contact_value_index, contacts = _parse_last_sequence_list_override(
+        result, _CONTACT_FILES_OPTION
+    )
+    if contacts is not None and len(contacts) != len(motions):
+        raise ValueError(
+            "motion-files and contact-files must have equal lengths before "
+            "paired sequence shuffling"
+        )
+
+    permutation = list(range(len(motions)))
+    if enabled and len(permutation) > 1:
+        # Round token 0 is reserved for bootstrap (-1); epoch 0 starts at 1.
+        round_token = int(epoch) + 1
+        random.Random(int(seed) + 1_000_003 * round_token).shuffle(permutation)
+        result[motion_value_index] = repr([motions[index] for index in permutation])
+        if contacts is not None:
+            result[contact_value_index] = repr(
+                [contacts[index] for index in permutation]
+            )
+    return result, permutation
 
 
 def make_isolated_collection_round(
@@ -523,21 +603,17 @@ def make_isolated_collection_round(
         step_counts = [target // worker_count] * worker_count
         for index in range(target % worker_count):
             step_counts[index] += 1
-        if dagger_cfg.rollout_mode == "half_half" and worker_count == 2:
-            controller_assignments = ["expert_only", "student_only"]
-        else:
-            controller_assignments = ["env_split"] * worker_count
-        # Collection videos are closed-loop diagnostics, so record the
-        # student-only worker when half-half uses two isolated workers.  A
-        # single/mixed worker remains the fallback because it contains the
-        # only available student rollouts.
-        video_worker_id = next(
-            (
-                worker_id
-                for worker_id, assignment in enumerate(controller_assignments)
-                if assignment == "student_only"
-            ),
-            0,
+        # Every worker contains the same deterministic leading expert
+        # partition and trailing student/mixed partition. Record worker 0.
+        controller_assignments = ["env_split"] * worker_count
+        video_worker_id = 0
+        round_expert_overrides, sequence_permutation = (
+            _sequence_overrides_for_collection(
+                expert_overrides,
+                enabled=bool(dagger_cfg.shuffle_seqs),
+                seed=int(dagger_cfg.seed),
+                epoch=int(epoch),
+            )
         )
         devices = list(dagger_cfg.worker_devices)
         processes = []
@@ -562,9 +638,8 @@ def make_isolated_collection_round(
                     and worker_id == video_worker_id
                 ),
                 worker_video_steps=int(dagger_cfg.video_steps),
-                worker_controller_assignment=controller_assignments[worker_id],
                 latest_checkpoint_path=latest_checkpoint,
-                expert_overrides=expert_overrides,
+                expert_overrides=round_expert_overrides,
             )
             log_handle = (worker_dir / "worker.log").open("wb")
             worker_env = os.environ.copy()
@@ -608,7 +683,7 @@ def make_isolated_collection_round(
             "collection_sim_steps": 0,
             "collection_worker_sim_steps": [],
             "expert_probability": dagger_cfg.expert_probability(max(epoch, 0)),
-            "teacher_mix_keep_ratio": float(dagger_cfg.teacher_mix_keep_ratio),
+            "keep_ratio": float(dagger_cfg.keep_ratio),
             "teacher_mix_clean_reference_envs": 0,
             "teacher_mix_mixed_envs": 0,
             "expert_execution_fraction": 0.0, "collection_num_workers": worker_count,
@@ -622,6 +697,8 @@ def make_isolated_collection_round(
                 for worker_id in range(worker_count)
             ],
             "collection_worker_controller_assignments": controller_assignments,
+            "shuffle_seqs": bool(dagger_cfg.shuffle_seqs),
+            "sequence_permutation": sequence_permutation,
             "collection_trajectory_validation": float(dagger_cfg.collection_trajectory_validation),
             "training_action_target": (
                 "executed_action"
@@ -633,7 +710,7 @@ def make_isolated_collection_round(
                 if (
                     dagger_cfg.use_actual_object_condition
                     and dagger_cfg.rollout_mode == "teacher_mix"
-                    and dagger_cfg.teacher_mix_keep_ratio > 0.0
+                    and dagger_cfg.keep_ratio > 0.0
                 )
                 else "actual_hindsight_condition"
                 if dagger_cfg.use_actual_object_condition
@@ -750,7 +827,7 @@ def make_isolated_collection_round(
             scheduled_probability = float(
                 dagger_cfg.expert_probability(max(epoch, 0))
             )
-            keep_ratio = float(dagger_cfg.teacher_mix_keep_ratio)
+            keep_ratio = float(dagger_cfg.keep_ratio)
             merged["teacher_mix_expected_expert_execution_fraction"] = (
                 keep_ratio + (1.0 - keep_ratio) * scheduled_probability
             )
@@ -805,6 +882,7 @@ def _evaluation_worker_command(
         "none",
         "--rollout-mode",
         "pure_student",
+        "--no-shuffle-seqs",
         "--data-mode",
         "buffer_sample",
         "--no-require-expert-labels",
@@ -923,7 +1001,9 @@ def make_isolated_evaluation_round(
         )
         root = Path(temp_context.name)
         devices = list(dagger_cfg.worker_devices)
-        eval_device = devices[-1] if devices else args.device
+        # Workers no longer have dedicated expert/student roles. Keep eval on
+        # worker/device 0; the eval policy itself is explicitly pure_student.
+        eval_device = devices[0] if devices else args.device
         command = _evaluation_worker_command(
             args=args,
             worker_dir=root,
@@ -1013,11 +1093,9 @@ def main() -> None:
         "eval_only": bool(args.eval_only),
         "collection_only": bool(args.collection_only),
         "main_process_simulator": bool(args.eval_only or args.collection_only),
-        "collection_worker_controller_assignments": (
-            ["expert_only", "student_only"]
-            if dagger_cfg.rollout_mode == "half_half" and dagger_cfg.num_workers == 2
-            else ["env_split"] * int(dagger_cfg.num_workers)
-        ),
+        "collection_worker_controller_assignments": [
+            "env_split"
+        ] * int(dagger_cfg.num_workers),
         "dagger": dagger_cfg.to_dict(),
         "pointcloud": pc_contract.__dict__,
         "expert_config_overrides": expert_overrides,
@@ -1110,7 +1188,7 @@ def main() -> None:
                     raise ValueError("--collection-only requires --collection-output")
                 print(
                     "[DAgger worker] starting collection: "
-                    f"assignment={dagger_cfg.half_half_controller_assignment}, "
+                    f"assignment=env_split, keep_ratio={dagger_cfg.keep_ratio}, "
                     f"envs={args.num_envs}, target_steps={dagger_cfg.steps_per_epoch}",
                     flush=True,
                 )

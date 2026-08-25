@@ -14,11 +14,19 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
 fi
 
 # CHECKPOINT="${CHECKPOINT:-logs/dagger/2026.08.20/00.49.52_largebox_dp3_multi_dagger/checkpoints/latest.ckpt}"
-CHECKPOINT="${CHECKPOINT:-logs/dagger/2026.08.20/19.33.42_largebox_dp3_multi_dagger/checkpoints/epoch=0045.ckpt}"
+# CHECKPOINT="${CHECKPOINT:-logs/dagger/2026.08.20/19.33.42_largebox_dp3_multi_dagger/checkpoints/epoch=0045.ckpt}"
+CHECKPOINT="${CHECKPOINT:-logs/dagger/2026.08.24/11.20.52_largebox_dp3_multi_dagger/checkpoints/epoch=0160.ckpt}"
+
 # MOTION_FILES="${MOTION_FILES:-data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz,data/retargeting/converted_res/object_interaction/sub3_largebox_004_mj_w_obj.npz,data/retargeting/converted_res/object_interaction/sub3_largebox_005_mj_w_obj.npz}"
 
-MOTION_FILES="${MOTION_FILES:-data/retargeting/converted_res/object_interaction/sub3_largebox_009_mj_w_obj.npz,data/retargeting/converted_res/object_interaction/sub3_largebox_010_mj_w_obj.npz,data/retargeting/converted_res/object_interaction/sub3_largebox_011_mj_w_obj.npz}"
-# MOTION_FILES="${MOTION_FILES:-data/retargeting/converted_res/object_interaction/sub3_largebox_010_mj_w_obj.npz,data/retargeting/converted_res/object_interaction/sub3_largebox_010_mj_w_obj.npz}"
+DEFAULT_MOTION_FILES="data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_004_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_005_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_028_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_029_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_030_mj_w_obj.npz"
+
+MOTION_FILES="${MOTION_FILES:-$DEFAULT_MOTION_FILES}"
 
 CONTACT_FILES="${CONTACT_FILES:-}"
 OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/objects/largebox/largebox.urdf}"

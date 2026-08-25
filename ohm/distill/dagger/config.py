@@ -22,6 +22,10 @@ class DAggerConfig:
     num_workers: int = 1
     worker_devices: tuple[str, ...] = ()
     recreate_simulator_each_collection: bool = True
+    # Shuffle the paired motion/contact template order once per collection
+    # round before env_id % num_sequences assignment. All workers in a round
+    # receive the same order; the core default stays deterministic/off.
+    shuffle_seqs: bool = False
     # Match Vid2Dex collection semantics: augmentation is allowed, but the
     # expensive trajectory validation/replacement pass is not run online.
     collection_trajectory_validation: bool = False
@@ -42,26 +46,20 @@ class DAggerConfig:
     # with reference conditions and its own executed targets with hindsight
     # actual conditions.
     # ``teacher_mix`` visits per-step mixture-policy states. ``half_half``
-    # follows GR00T's vectorized rollout:
-    # a fixed first half of the environments executes the expert for the whole
-    # episode, while the remaining environments execute the student for the
-    # whole episode. The target follows the condition contract above.
+    # follows GR00T's vectorized rollout: a fixed leading fraction of every
+    # worker's environments executes the expert for the whole episode, while
+    # the remaining environments execute the student for the whole episode.
+    # The target follows the condition contract above.
     rollout_mode: str = "pure_student"
-    # Internal half-half partition used by isolated collection workers.  A
-    # single worker uses env_split.  With exactly two workers, the parent
-    # assigns one complete vector to expert_only and the other to
-    # student_only, preserving a global 50/50 split without wasting either
-    # worker's collection.
-    half_half_controller_assignment: str = "env_split"
     expert_prob_start: float = 0.0
     expert_prob_end: float = 0.0
     expert_prob_decay: float = 1.0
-    # teacher_mix only: this fraction of each worker's vector is a fixed clean
-    # anchor. Those environments execute the expert for the complete rollout
-    # and always store reference conditions. The remaining environments use
-    # the scheduled per-step expert/student mixture and the configured saved
-    # condition source.
-    teacher_mix_keep_ratio: float = 0.25
+    # Deterministic GR00T-style leading expert partition in every worker.
+    # half_half: first floor(num_envs * keep_ratio) envs are expert and all
+    # remaining envs are student. teacher_mix: the same leading partition is a
+    # fixed clean expert anchor and the remaining envs use the per-step
+    # scheduled mixture.
+    keep_ratio: float = 0.5
     require_expert_labels: bool = True
 
     # Alternative episode-level mixing: student prefix followed by a permanent
@@ -146,15 +144,6 @@ class DAggerConfig:
                 "data_mode must be fresh or buffer_sample, "
                 f"got {self.data_mode!r}"
             )
-        if self.half_half_controller_assignment not in {
-            "env_split",
-            "expert_only",
-            "student_only",
-        }:
-            raise ValueError(
-                "half_half_controller_assignment must be env_split, "
-                "expert_only, or student_only"
-            )
         if self.num_epochs <= 0:
             raise ValueError("num_epochs must be positive")
         if self.steps_per_epoch <= 0:
@@ -174,10 +163,10 @@ class DAggerConfig:
             value = float(getattr(self, name))
             if not 0.0 <= value <= 1.0:
                 raise ValueError(f"{name} must be in [0, 1], got {value}")
-        if not 0.0 <= float(self.teacher_mix_keep_ratio) <= 1.0:
+        if not 0.0 <= float(self.keep_ratio) <= 1.0:
             raise ValueError(
-                "teacher_mix_keep_ratio must be in [0, 1], got "
-                f"{self.teacher_mix_keep_ratio}"
+                "keep_ratio must be in [0, 1], got "
+                f"{self.keep_ratio}"
             )
         if not 0.0 < self.expert_prob_decay <= 1.0:
             raise ValueError("expert_prob_decay must be in (0, 1]")
@@ -231,6 +220,10 @@ class DAggerConfig:
         return (
             self.use_student_prefix_expert_takeover
             or self.rollout_mode == "half_half"
+            or (
+                self.rollout_mode == "teacher_mix"
+                and float(self.keep_ratio) > 0.0
+            )
             or self.expert_probability(epoch) > 0.0
         )
 

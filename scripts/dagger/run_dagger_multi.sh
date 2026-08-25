@@ -17,7 +17,9 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
 fi
 
 # RL teacher/expert checkpoint. Student and expert are intentionally separate.
-EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260731_142914-g1_29dof_wbt_largebox_multi_3seq_traj_dr-locomotion/model_29999.pt}"
+# EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260731_142914-g1_29dof_wbt_largebox_multi_3seq_traj_dr-locomotion/model_29999.pt}"
+EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260821_163005-g1_29dof_wbt_largebox_multi_11seq_traj_dr-locomotion/model_29999.pt}"
+
 # Empty means initialize a new student. A non-empty path loads that student.
 STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-}"
 # STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-logs/dagger/2026.08.20/14.53.04_largebox_dp3_multi_dagger/checkpoints/epoch=0045.ckpt}"
@@ -29,6 +31,15 @@ STUDENT_CONFIG_NAME="${STUDENT_CONFIG_NAME:-train_ohm_dp3_with_dynamics_aug}"
 DEFAULT_MOTION_FILES="data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz"
 DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_004_mj_w_obj.npz"
 DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_005_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_009_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_010_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_011_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_028_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_029_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_030_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_034_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_035_mj_w_obj.npz"
+
 MOTION_FILES="${MOTION_FILES:-$DEFAULT_MOTION_FILES}"
 CONTACT_FILES="${CONTACT_FILES:-}"
 # sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr
@@ -45,14 +56,14 @@ if [[ -z "${WORKER_DEVICES+x}" ]]; then
     WORKER_DEVICES="cuda:0,cuda:1"
   fi
 fi
-NUM_EPOCHS="${NUM_EPOCHS:-100}"
+NUM_EPOCHS="${NUM_EPOCHS:-200}"
 STEPS_PER_EPOCH="${STEPS_PER_EPOCH:-10000}"
 MAX_SIM_STEPS_PER_EPOCH="${MAX_SIM_STEPS_PER_EPOCH:-}"
 # Optional one-time online bootstrap before epoch 0. Empty disables it.
 COLLECT_STEPS_BEFORE_TRAINING="${COLLECT_STEPS_BEFORE_TRAINING:-}"
 BATCH_SIZE="${BATCH_SIZE:-32}"
 STUDENT_LR="${STUDENT_LR:-8.0e-5}"
-CHECKPOINT_EVERY_EPOCHS="${CHECKPOINT_EVERY_EPOCHS:-5}"
+CHECKPOINT_EVERY_EPOCHS="${CHECKPOINT_EVERY_EPOCHS:-20}"
 SEED="${SEED:-42}"
 BUFFER_CAPACITY="${BUFFER_CAPACITY:-100000}"
 # Training-data mode is independent of rollout mode:
@@ -76,13 +87,13 @@ WANDB_NAME="${WANDB_NAME:-}"
 WANDB_ENTITY="${WANDB_ENTITY:-}"
 WANDB_GROUP="${WANDB_GROUP:-}"
 WANDB_MODE="${WANDB_MODE:-online}"
-VIDEO_INTERVAL_EPOCHS="${VIDEO_INTERVAL_EPOCHS:-5}"
+VIDEO_INTERVAL_EPOCHS="${VIDEO_INTERVAL_EPOCHS:-20}"
 VIDEO_STEPS="${VIDEO_STEPS:-500}"
 VIDEO_WIDTH="${VIDEO_WIDTH:-1280}"
 VIDEO_HEIGHT="${VIDEO_HEIGHT:-720}"
 VIDEO_CAMERA_MODE="${VIDEO_CAMERA_MODE:-fixed}"
-EVAL_INTERVAL_EPOCHS="${EVAL_INTERVAL_EPOCHS:-5}"
-EVAL_NUM_EPISODES="${EVAL_NUM_EPISODES:-32}"
+EVAL_INTERVAL_EPOCHS="${EVAL_INTERVAL_EPOCHS:-10}"
+EVAL_NUM_EPISODES="${EVAL_NUM_EPISODES:-50}"
 # Record every periodic eval by default. Set explicitly to 0 for scalar-only.
 EVAL_VIDEO_INTERVAL_EPOCHS="${EVAL_VIDEO_INTERVAL_EPOCHS:-$EVAL_INTERVAL_EPOCHS}"
 # DAgger collection trajectory contract. Keep this explicit instead of
@@ -91,6 +102,9 @@ EVAL_VIDEO_INTERVAL_EPOCHS="${EVAL_VIDEO_INTERVAL_EPOCHS:-$EVAL_INTERVAL_EPOCHS}
 # but skips the expensive IK validation/replacement pass.
 RANDOMIZE_TRAJECTORY="${RANDOMIZE_TRAJECTORY:-True}"
 VALIDATE_TRAJECTORY="${VALIDATE_TRAJECTORY:-False}"
+# The library/YAML default is False. Multi-sequence DAgger training enables
+# one paired motion/contact order shuffle per collection epoch by default.
+SHUFFLE_SEQS="${SHUFFLE_SEQS:-True}"
 # Reset-state noise multiplier used by MotionCommand on every worker reset.
 # This is independent from trajectory augmentation and simulator-startup DR.
 OVERALL_NOISE_SCALE="${OVERALL_NOISE_SCALE:-0.0}"
@@ -100,7 +114,7 @@ OVERALL_NOISE_SCALE="${OVERALL_NOISE_SCALE:-0.0}"
 # expert action for reference conditions, executed action for hindsight actual
 # conditions.
 ROLLOUT_MODE="${ROLLOUT_MODE:-teacher_mix}"
-TEACHER_MIX_KEEP_RATIO="${TEACHER_MIX_KEEP_RATIO:-0.20}"
+KEEP_RATIO="${KEEP_RATIO:-0.20}"
 case "$ROLLOUT_MODE" in
   pure_student)
     EXPERT_PROB_START=0.0
@@ -228,6 +242,11 @@ case "${VALIDATE_TRAJECTORY,,}" in
   false|0|no|n) VALIDATE_TRAJECTORY_TYRO=False ;;
   *) echo "VALIDATE_TRAJECTORY must be true/false or 1/0" >&2; exit 2 ;;
 esac
+case "${SHUFFLE_SEQS,,}" in
+  true|1|yes|y) SHUFFLE_SEQS_ARG=--shuffle-seqs ;;
+  false|0|no|n) SHUFFLE_SEQS_ARG=--no-shuffle-seqs ;;
+  *) echo "SHUFFLE_SEQS must be true/false or 1/0" >&2; exit 2 ;;
+esac
 
 ARGS=(
   --expert-checkpoint "$EXPERT_CHECKPOINT"
@@ -235,6 +254,7 @@ ARGS=(
   --output-dir "$OUTPUT_DIR"
   --num-envs "$NUM_ENVS"
   --num-workers "$NUM_WORKERS"
+  "$SHUFFLE_SEQS_ARG"
   --num-epochs "$NUM_EPOCHS"
   --steps-per-epoch "$STEPS_PER_EPOCH"
   --rollout-mode "$ROLLOUT_MODE"
@@ -246,7 +266,7 @@ ARGS=(
   --expert-prob-start "$EXPERT_PROB_START"
   --expert-prob-end "$EXPERT_PROB_END"
   --expert-prob-decay "$EXPERT_PROB_DECAY"
-  --teacher-mix-keep-ratio "$TEACHER_MIX_KEEP_RATIO"
+  --keep-ratio "$KEEP_RATIO"
   --data-mode "$DATA_MODE"
   --update-batches-ratio "$UPDATE_BATCHES_RATIO"
   --train-passes-per-collection "$TRAIN_PASSES_PER_COLLECTION"
@@ -330,14 +350,15 @@ echo "OHM multi DAgGER: expert/RL=$EXPERT_CHECKPOINT STUDENT_CHECKPOINT=${STUDEN
 echo "Student config: $STUDENT_CONFIG_NAME"
 echo "Motions (${#motion_files[@]}): ${motion_files[*]}"
 echo "Env assignment: env_id % ${#motion_files[@]}"
+echo "Shuffle paired motion/contact order per collection epoch: $SHUFFLE_SEQS"
 echo "Collection trajectory randomization / validation: $RANDOMIZE_TRAJECTORY_TYRO / $VALIDATE_TRAJECTORY_TYRO"
 echo "Collection reset-state overall_noise_scale: $OVERALL_NOISE_SCALE"
-echo "Rollout mode: $ROLLOUT_MODE (expert_prob_start=$EXPERT_PROB_START expert_prob_end=$EXPERT_PROB_END decay=$EXPERT_PROB_DECAY keep_ratio=$TEACHER_MIX_KEEP_RATIO)"
+echo "Rollout mode: $ROLLOUT_MODE (expert_prob_start=$EXPERT_PROB_START expert_prob_end=$EXPERT_PROB_END decay=$EXPERT_PROB_DECAY keep_ratio=$KEEP_RATIO per worker)"
 echo "BC prefill: $BC_PREFILL_STEPS transitions; dataset: $OHM_DP3_DATA"
 echo "Training data mode: $DATA_MODE (independent of rollout mode: $ROLLOUT_MODE)"
 echo "Online bootstrap before epoch 0: ${COLLECT_STEPS_BEFORE_TRAINING:-<disabled>} transitions"
 if [[ ${USE_ACTUAL_OBJECT_CONDITION,,} =~ ^(true|1|yes|y)$ && "$ROLLOUT_MODE" == teacher_mix ]]; then
-  echo "Saved condition: keep_ratio=$TEACHER_MIX_KEEP_RATIO reference anchors; remaining envs use actual object(t+$OBJECT_CONDITION_TIMESTEP_OFFSET) @ matching pelvis"
+  echo "Saved condition: keep_ratio=$KEEP_RATIO reference anchors; remaining envs use actual object(t+$OBJECT_CONDITION_TIMESTEP_OFFSET) @ matching pelvis"
 else
   echo "Saved condition: $([[ ${USE_ACTUAL_OBJECT_CONDITION,,} =~ ^(true|1|yes|y)$ ]] && echo actual || echo reference) object(t+$OBJECT_CONDITION_TIMESTEP_OFFSET) @ matching pelvis(t+$OBJECT_CONDITION_TIMESTEP_OFFSET)"
 fi

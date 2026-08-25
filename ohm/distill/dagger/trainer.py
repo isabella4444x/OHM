@@ -272,13 +272,9 @@ class DAggerTrainer:
             env.num_envs, device=self.device, dtype=torch.bool
         )
         if self.cfg.rollout_mode == "half_half":
-            assignment = self.cfg.half_half_controller_assignment
-            if assignment == "expert_only":
-                half_half_expert_mask[:] = True
-            elif assignment == "student_only":
-                half_half_expert_mask[:] = False
-            else:
-                half_half_expert_mask[: env.num_envs // 2] = True
+            expert_count = int(env.num_envs * float(self.cfg.keep_ratio))
+            expert_count = min(max(expert_count, 0), env.num_envs)
+            half_half_expert_mask[:expert_count] = True
         half_half_student_count = int((~half_half_expert_mask).sum().item())
         expert_env_count = int(half_half_expert_mask.sum().item())
 
@@ -290,7 +286,7 @@ class DAggerTrainer:
         )
         if self.cfg.rollout_mode == "teacher_mix":
             clean_count = int(
-                np.ceil(env.num_envs * float(self.cfg.teacher_mix_keep_ratio))
+                env.num_envs * float(self.cfg.keep_ratio)
             )
             clean_count = min(max(clean_count, 0), env.num_envs)
             teacher_mix_clean_mask[:clean_count] = True
@@ -731,7 +727,7 @@ class DAggerTrainer:
             "trajectory_validation_stats": trajectory_validation_stats,
             **validation_scalars,
             "expert_probability": expert_probability,
-            "teacher_mix_keep_ratio": float(self.cfg.teacher_mix_keep_ratio),
+            "keep_ratio": float(self.cfg.keep_ratio),
             "teacher_mix_clean_reference_envs": teacher_mix_clean_env_count,
             "teacher_mix_mixed_envs": (
                 env.num_envs - teacher_mix_clean_env_count
@@ -754,17 +750,15 @@ class DAggerTrainer:
                 if self.cfg.use_actual_object_condition
                 else "reference_motion_condition"
             ),
-            "half_half_controller_assignment": (
-                self.cfg.half_half_controller_assignment
-                if self.cfg.rollout_mode == "half_half"
-                else None
+            "controller_assignment": (
+                "env_split" if self.cfg.rollout_mode == "half_half" else None
             ),
             "expert_execution_fraction": (
                 expert_exec_count / executed_count if executed_count else 0.0
             ),
             "teacher_mix_expected_expert_execution_fraction": (
-                float(self.cfg.teacher_mix_keep_ratio)
-                + (1.0 - float(self.cfg.teacher_mix_keep_ratio))
+                float(self.cfg.keep_ratio)
+                + (1.0 - float(self.cfg.keep_ratio))
                 * float(expert_probability)
                 if self.cfg.rollout_mode == "teacher_mix"
                 else float("nan")

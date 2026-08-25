@@ -182,11 +182,12 @@ def align_online_actual_object_condition(
     """Pair post-state actual-object conditions with transition rows.
 
     The online collector records the model-ready state at t before stepping
-    IsaacSim.  Each recorded actual condition is expressed in the pelvis (or
-    camera) frame belonging to that same recorded state.  Shifting only that
-    field therefore gives transition t the Vid2Dex hindsight contract:
-    object(t+offset) expressed in frame(t+offset).  The final offset rows have
-    no post-state condition and are dropped.
+    IsaacSim. Each recorded actual condition is expressed in the pelvis (or
+    camera) frame belonging to that same state. Shifting that field therefore
+    gives transition t the Vid2Dex hindsight contract: object(t+offset)
+    expressed in frame(t+offset). The final offset rows have no valid
+    post-state condition and are dropped, matching Vid2Dex terminated-tail
+    handling.
     """
     offset = int(timestep_offset)
     if offset < 0:
@@ -204,7 +205,7 @@ def align_online_actual_object_condition(
         array = np.asarray(value)
         # condition_pointcloud was built from the actual simulator object at
         # each collected state; shift it forward. All other fields, including
-        # the expert label/action, remain at the original t row.
+        # the executed action label, stay at t and drop their invalid tail.
         aligned[key] = array[offset:] if key == "condition_pointcloud" else array[:-offset]
     return aligned
 
@@ -616,8 +617,9 @@ class PolicyStateBuilder:
 
         The collector calls this once per pre-step state, stores it beside the
         transition, and later shifts the PC by ``object_condition_timestep_offset``.
-        Consequently row t receives object(t+1) in pelvis/camera(t+1), while
-        policy inference itself continues to consume reference conditions.
+        Consequently row t receives object(t+1) in pelvis/camera(t+1). The
+        terminal tail with no valid post-state condition is dropped, matching
+        Vid2Dex. Policy inference itself always uses reference conditions.
         """
         env = self.env
         simulator = env.simulator
