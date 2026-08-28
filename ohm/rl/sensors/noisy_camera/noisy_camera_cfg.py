@@ -21,3 +21,12 @@ class NoisyCameraCfgMixin:
     be placed in sensor.data[f"{data_type}_history"]
     NOTE: If you want to add history to the noised output, you need to specify the data_type as the one with _noised postfix.
     """
+
+    extrinsics_randomization_enabled: bool = False
+    """Randomize the camera mount independently per environment."""
+
+    extrinsics_position_noise_range: tuple[float, float, float] = (0.01, 0.05, 0.01)
+    """Symmetric camera-local XYZ translation ranges in meters."""
+
+    extrinsics_rotation_noise_range: tuple[float, float, float] = (0.05, 0.1, 0.05)
+    """Symmetric roll/pitch/yaw ranges in radians."""

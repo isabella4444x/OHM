@@ -7,9 +7,16 @@ cd "$PROJECT_ROOT"
 
 # Comma-separated, ordered lists. Each motion receives a fixed, near-equal
 # share of environments in WholeBodyTrackingManagerMulti.
-DEFAULT_MOTION_FILES="data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz"
-DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_004_mj_w_obj.npz"
-DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_005_mj_w_obj.npz"
+DEFAULT_MOTION_FILES="data/retargeting/converted_res/object_interaction/sub7_largebox_042_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub7_largebox_043_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub7_largebox_045_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub7_largebox_046_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub7_largebox_047_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub8_largebox_042_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub8_largebox_043_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub8_largebox_045_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub8_largebox_046_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub8_largebox_047_mj_w_obj.npz"
 MOTION_FILES="${MOTION_FILES:-$DEFAULT_MOTION_FILES}"
 CONTACT_FILES="${CONTACT_FILES:-}"
 

@@ -847,14 +847,24 @@ def process_episode(
         ):
             if name in raw.channels:
                 next_reference_channels[f"next_{name}"] = np.asarray(raw.channels[name][actual_offset:])
-        # Keep the actual pelvis pose used to express hindsight object PCs so
-        # replay/visualization can map those PCs back to env-local/world space
-        # without incorrectly reusing pelvis(t).
-        for name in ("robot_body_pos_w", "robot_body_quat_w"):
-            if name in raw.channels:
-                next_reference_channels[f"next_{name}"] = np.asarray(
-                    raw.channels[name][actual_offset:]
-                )
+        # Keep only the actual pelvis pose used to express hindsight object PCs.
+        # Saving all robot body poses at t+offset is unnecessary for training and
+        # substantially larger than the single 7D pose needed by replay.
+        if relative_pose_to_base:
+            if (
+                actual_condition_base_positions is None
+                or actual_condition_base_quaternions is None
+            ):
+                raise RuntimeError("Missing t+offset actual robot body poses")
+            body_names = [str(name) for name in raw.metadata.get("body_names", [])]
+            base_index = _find_body_index(body_names)
+            next_reference_channels["actual_condition_base_pose"] = np.concatenate(
+                (
+                    actual_condition_base_positions[:, base_index],
+                    actual_condition_base_quaternions[:, base_index],
+                ),
+                axis=-1,
+            ).astype(np.float32)
         channels = {name: value[:-actual_offset] if actual_offset else value for name, value in channels.items()}
     else:
         condition_pos = reference_pos

@@ -47,6 +47,14 @@ dagger:
   overall_noise_scale: 0.0
   isaac_env_spacing: 2.5
   viewer_enable_tracking: true
+  # Applied to every isolated collection worker. Each environment samples its
+  # own non-accumulating camera-local offset on reset.
+  camera:
+    use_d435_camera: false
+    extrinsics_randomization:
+      enabled: false
+      position_noise_range: [0.01, 0.05, 0.01]
+      rotation_noise_range: [0.05, 0.10, 0.05]
 
   # Epoch and transition budgets
   num_epochs: 50

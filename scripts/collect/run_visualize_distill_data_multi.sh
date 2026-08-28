@@ -14,7 +14,8 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
 
-DATASET_NAME="${DATASET_NAME:-sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr}"
+DATASET_NAME="${DATASET_NAME:-test_camera_d435_sub7_8_largebox_10trajs_multi_w_hands_contact_traj_dr}"
+# DATASET_NAME="${DATASET_NAME:-sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr_dynamics}"
 EPISODE="${EPISODE:-data/collect/processed/$DATASET_NAME/data.tar}"
 TRAJ_ID="${TRAJ_ID:-${TRAJECTORY:-0}}"
 [[ "$TRAJ_ID" =~ ^[0-9]+$ ]] || { echo "TRAJ_ID must be a non-negative integer" >&2; exit 2; }

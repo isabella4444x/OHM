@@ -136,6 +136,34 @@ def _sensor_pose_for_frame(channels: dict[str, np.ndarray], frame: int) -> np.nd
     return None
 
 
+def _camera_frustum_parameters(
+    channels: dict[str, np.ndarray],
+    frame: int,
+) -> tuple[float, float] | None:
+    """Return vertical FOV and width/height aspect from saved intrinsics."""
+    intrinsics = channels.get("ego_camera_intrinsics")
+    if intrinsics is None:
+        intrinsics = channels.get("camera_intrinsics")
+    if intrinsics is None:
+        return None
+
+    matrix = np.asarray(intrinsics)
+    if matrix.ndim == 3:
+        matrix = matrix[min(frame, matrix.shape[0] - 1)]
+    if matrix.shape != (3, 3):
+        return None
+
+    focal_y = float(matrix[1, 1])
+    center_x = float(matrix[0, 2])
+    center_y = float(matrix[1, 2])
+    if focal_y <= 0.0 or center_x <= 0.0 or center_y <= 0.0:
+        return None
+
+    vertical_fov = 2.0 * np.arctan(center_y / focal_y)
+    aspect = center_x / center_y
+    return float(vertical_fov), float(aspect)
+
+
 def _base_pose_for_frame(
     channels: dict[str, np.ndarray],
     metadata: dict,
@@ -243,10 +271,18 @@ class RolloutReplay:
         )
         # Viser's frustum uses OpenCV axes (+Z forward, +X right, +Y down),
         # while the ray-caster point cloud uses +X forward, +Y left, +Z up.
+        frustum_parameters = _camera_frustum_parameters(
+            self.episodes[self.episode_index].channels,
+            frame=0,
+        )
+        frustum_fov, frustum_aspect = frustum_parameters or (
+            np.deg2rad(58.0),
+            480.0 / 640.0,
+        )
         self.camera_frustum = self.server.scene.add_camera_frustum(
             "/camera/frame/frustum",
-            fov=np.deg2rad(58.0),
-            aspect=480.0 / 640.0,
+            fov=frustum_fov,
+            aspect=frustum_aspect,
             scale=0.22,
             line_width=3.0,
             color=(255, 220, 40),
@@ -406,6 +442,9 @@ class RolloutReplay:
         observation_pointcloud = channels.get("observation_pointcloud")
         sensor_pose = _sensor_pose_for_frame(channels, frame)
         base_pose = _base_pose_for_frame(channels, episode.metadata, frame)
+        frustum_parameters = _camera_frustum_parameters(channels, frame)
+        if frustum_parameters is not None:
+            self.camera_frustum.fov, self.camera_frustum.aspect = frustum_parameters
         if sensor_pose is not None:
             camera_position = sensor_pose[:3].copy()
             camera_position[:2] -= xy_offset[:2]

@@ -87,6 +87,10 @@ SAVE_EGO_CAMERA_SAMPLED_FRAMES="${SAVE_EGO_CAMERA_SAMPLED_FRAMES:-False}"
 EGO_CAMERA_SAMPLE_INTERVAL="${EGO_CAMERA_SAMPLE_INTERVAL:-10}"
 EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX="${EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX:-0}"
 INCLUDE_TERRAIN="${INCLUDE_TERRAIN:-${USE_TERRAIN:-False}}"
+USE_D435_CAMERA="${USE_D435_CAMERA:-False}"
+CAMERA_EXTRINSICS_RANDOMIZATION="${CAMERA_EXTRINSICS_RANDOMIZATION:-False}"
+CAMERA_EXTRINSICS_POSITION_RANGE="${CAMERA_EXTRINSICS_POSITION_RANGE:-[0.01,0.05,0.01]}"
+CAMERA_EXTRINSICS_ROTATION_RANGE="${CAMERA_EXTRINSICS_ROTATION_RANGE:-[0.05,0.1,0.05]}"
 INCLUDE_HANDS="${INCLUDE_HANDS:-True}"
 INCLUDE_FOOTS="${INCLUDE_FOOTS:-False}"
 
@@ -160,6 +164,8 @@ RANDOMIZE_TRAJECTORY_TYRO="$(normalize_bool_tyro "$RANDOMIZE_TRAJECTORY")"
 VALIDATE_TRAJECTORY_TYRO="$(normalize_bool_tyro "$VALIDATE_TRAJECTORY")"
 USE_VIS_TRAJ_TYRO="$(normalize_bool_tyro "$USE_VIS_TRAJ")"
 CONTACT_ENABLED_TYRO="$(normalize_bool_tyro "$CONTACT_ENABLED")"
+USE_D435_CAMERA_TYRO="$(normalize_bool_tyro "$USE_D435_CAMERA")"
+CAMERA_EXTRINSICS_RANDOMIZATION_TYRO="$(normalize_bool_tyro "$CAMERA_EXTRINSICS_RANDOMIZATION")"
 if [[ "$RANDOMIZE_TRAJECTORY_TYRO" == True && "$VALIDATE_TRAJECTORY_TYRO" != True ]]; then
   echo "RANDOMIZE_TRAJECTORY=True collection requires VALIDATE_TRAJECTORY=True." >&2
   exit 2
@@ -216,6 +222,10 @@ fi
 [[ -n "$OBJECT_URDF_FILE" ]] && ENV_OVERRIDE_ARGS+=(--robot.object.object_urdf_path "$OBJECT_URDF_FILE")
 ENV_OVERRIDE_ARGS+=(--command.setup-terms.motion-command.params.motion-config.start-at-timestep-zero-prob "$START_AT_TIMESTEP_ZERO_PROB")
 ENV_OVERRIDE_ARGS+=(
+  --simulator.config.scene.ego-pointcloud.use-d435-camera "$USE_D435_CAMERA_TYRO"
+  --simulator.config.scene.ego-pointcloud.extrinsics-randomization.enabled "$CAMERA_EXTRINSICS_RANDOMIZATION_TYRO"
+  --simulator.config.scene.ego-pointcloud.extrinsics-randomization.position-noise-range "$CAMERA_EXTRINSICS_POSITION_RANGE"
+  --simulator.config.scene.ego-pointcloud.extrinsics-randomization.rotation-noise-range "$CAMERA_EXTRINSICS_ROTATION_RANGE"
   --command.setup-terms.motion-command.params.motion-config.randomize-trajectory "$RANDOMIZE_TRAJECTORY_TYRO"
   --command.setup-terms.motion-command.params.motion-config.validate-trajectory "$VALIDATE_TRAJECTORY_TYRO"
   --command.setup-terms.motion-command.params.motion-config.use-vis-traj "$USE_VIS_TRAJ_TYRO"
@@ -300,6 +310,14 @@ echo "Trajectory identity: $([[ "${ANONYMIZE_SOURCE_ROUTING,,}" =~ ^(true|1|yes|
 echo "Use delta action: $USE_DELTA_ACTION"
 echo "Sampled depth frames: enabled=$SAVE_EGO_CAMERA_SAMPLED_FRAMES trajectory=$EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX interval=$EGO_CAMERA_SAMPLE_INTERVAL"
 echo "Include terrain: $INCLUDE_TERRAIN"
+echo "D435 camera profile: $USE_D435_CAMERA_TYRO"
+if [[ "$USE_D435_CAMERA_TYRO" == True ]]; then
+  echo "Camera extrinsics randomization: $CAMERA_EXTRINSICS_RANDOMIZATION_TYRO (position=$CAMERA_EXTRINSICS_POSITION_RANGE rotation=$CAMERA_EXTRINSICS_ROTATION_RANGE)"
+elif [[ "$CAMERA_EXTRINSICS_RANDOMIZATION_TYRO" == True ]]; then
+  echo "Camera extrinsics randomization: ignored for the legacy camera profile"
+else
+  echo "Camera extrinsics randomization: False"
+fi
 echo "Include hands: $INCLUDE_HANDS"
 echo "Include foots: $INCLUDE_FOOTS"
 echo "Observation points: total=$NUM_OBSERVATION_POINTS (merged valid ray hits, global FPS)"

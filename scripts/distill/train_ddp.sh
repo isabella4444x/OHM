@@ -5,6 +5,11 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
 PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/../.." >/dev/null && pwd)"
 cd "$PROJECT_ROOT"
 
+# The mmap-backed processed dataset keeps one descriptor per episode field.
+# Multi-sequence datasets can exceed the shell default (usually 1024).
+OPEN_FILE_LIMIT="${OPEN_FILE_LIMIT:-65536}"
+ulimit -Sn "$OPEN_FILE_LIMIT"
+
 if [[ -f "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh" ]]; then
   source "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh"
   conda activate hssim
@@ -21,6 +26,7 @@ WANDB_MESSAGE="${WANDB_MESSAGE:-}"
 USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
 WITH_BASE="${WITH_BASE:-True}"
 RELATIVE_POSE_TO_BASE="${RELATIVE_POSE_TO_BASE:-True}"
+USE_D435_CAMERA="${USE_D435_CAMERA:-False}"
 
 case "${USE_DELTA_ACTION,,}" in
   true|1|yes|y)
@@ -44,6 +50,11 @@ case "${RELATIVE_POSE_TO_BASE,,}" in
   false|0|no|n|off) RELATIVE_POSE_TO_BASE_HYDRA=false ;;
   *) echo "RELATIVE_POSE_TO_BASE must be true/false or 1/0" >&2; exit 2 ;;
 esac
+case "${USE_D435_CAMERA,,}" in
+  true|1|yes|y|on) USE_D435_CAMERA_HYDRA=true ;;
+  false|0|no|n|off) USE_D435_CAMERA_HYDRA=false ;;
+  *) echo "USE_D435_CAMERA must be true/false or 1/0" >&2; exit 2 ;;
+esac
 if [[ "$RELATIVE_POSE_TO_BASE_HYDRA" == true && "$WITH_BASE_HYDRA" != true ]]; then
   echo "RELATIVE_POSE_TO_BASE=True requires WITH_BASE=True" >&2
   exit 2
@@ -56,6 +67,7 @@ echo "Dataset name: $DATASET_NAME"
 echo "OHM DP3 data: $OHM_DP3_DATA"
 echo "Use delta action: $USE_DELTA_ACTION_HYDRA"
 echo "With base / relative endpoint poses: $WITH_BASE_HYDRA / $RELATIVE_POSE_TO_BASE_HYDRA"
+echo "D435 camera data/deployment profile: $USE_D435_CAMERA_HYDRA"
 echo "GPUs: $NUM_GPUS; mixed precision: $MIXED_PRECISION; config: $CONFIG_NAME"
 echo "W&B: mode=$WANDB_MODE project=$WANDB_PROJECT group=$WANDB_GROUP name=${WANDB_NAME:-<config-default>} message=${WANDB_MESSAGE:-<empty>}"
 
@@ -72,6 +84,7 @@ hydra_args=(
   "use_delta_action=$USE_DELTA_ACTION_HYDRA"
   "task.with_base=$WITH_BASE_HYDRA"
   "task.relative_pose_to_base=$RELATIVE_POSE_TO_BASE_HYDRA"
+  "camera.use_d435_camera=$USE_D435_CAMERA_HYDRA"
 )
 if [[ -n "$WANDB_NAME" ]]; then
   hydra_args+=("logging.name=$WANDB_NAME")

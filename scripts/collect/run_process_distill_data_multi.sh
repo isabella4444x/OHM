@@ -14,7 +14,7 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
 
-DATASET_NAME="${DATASET_NAME:-sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr}"
+DATASET_NAME="${DATASET_NAME:-sub7_8_largebox_10trajs_multi_w_hands_contact_traj_dr_dynamics_d435}"
 INPUT_DIR="${INPUT_DIR:-data/collect/raw/$DATASET_NAME}"
 OUTPUT_DATASET_NAME="${OUTPUT_DATASET_NAME:-$DATASET_NAME}"
 USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"

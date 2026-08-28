@@ -319,11 +319,32 @@ class RigidObjectConfig:
 
 
 @dataclass(frozen=True)
+class CameraExtrinsicsRandomizationConfig:
+    """Per-environment camera-mount perturbations sampled on environment reset."""
+
+    enabled: bool = False
+    """Whether to randomize the camera extrinsics independently in each environment."""
+
+    position_noise_range: list[float] = field(default_factory=lambda: [0.01, 0.05, 0.01])
+    """Symmetric camera-local XYZ translation ranges in meters."""
+
+    rotation_noise_range: list[float] = field(default_factory=lambda: [0.05, 0.1, 0.05])
+    """Symmetric roll/pitch/yaw ranges in radians."""
+
+
+@dataclass(frozen=True)
 class EgoPointCloudConfig:
     """Configuration for a robot-mounted ego point-cloud sensor."""
 
     enabled: bool = False
     """Whether to enable the ego point-cloud sensor."""
+
+    use_d435_camera: bool = False
+    """Use the preserved ``d435_link`` camera profile and its dedicated robot URDF.
+
+    When disabled, the WBT point-cloud environment keeps the original
+    ``torso_link`` camera mount, URDF, raster size, and depth range.
+    """
 
     camera_enabled: bool = False
     """Whether to enable the GPU tensor ray-caster camera observation."""
@@ -345,6 +366,11 @@ class EgoPointCloudConfig:
 
     camera_depth_dropout_probability: float = 0.0
     """Independent valid-pixel dropout probability for the noised depth."""
+
+    extrinsics_randomization: CameraExtrinsicsRandomizationConfig = field(
+        default_factory=CameraExtrinsicsRandomizationConfig
+    )
+    """Optional GR00T-style camera extrinsic randomization, disabled by default."""
 
     attachment_body_names: list[str] = field(
         default_factory=lambda: [

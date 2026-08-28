@@ -48,6 +48,7 @@ VIEWER_ENABLE_TRACKING="${VIEWER_ENABLE_TRACKING:-True}"
 HEADLESS="${HEADLESS:-True}"
 SEED="${SEED:-42}"
 DEVICE="${DEVICE:-cuda:0}"
+USE_D435_CAMERA="${USE_D435_CAMERA:-False}"
 OUTPUT_DIR="${OUTPUT_DIR:-}"
 RANDOMIZATION_MODE="${RANDOMIZATION_MODE:-none}"
 RANDOMIZE_TRAJECTORY="${RANDOMIZE_TRAJECTORY:-False}"
@@ -116,6 +117,8 @@ pylist() {
 bool() {
   case "${1,,}" in true|1|yes|y|on) echo True;; false|0|no|n|off) echo False;; *) echo "Invalid boolean: $1" >&2; exit 2;; esac
 }
+
+USE_D435_CAMERA_TYRO="$(bool "$USE_D435_CAMERA")"
 
 motion_files=(); split_csv "$MOTION_FILES" motion_files
 (( ${#motion_files[@]} >= 1 )) || { echo "Need at least one MOTION_FILES entry" >&2; exit 2; }
@@ -253,6 +256,7 @@ ENV_ARGS=("exp:g1-29dof-wbt-w-object" "logger:disabled" "simulator.config.viewer
   --training.headless "$HEADLESS_TYRO" --training.seed "$SEED" --training.export-onnx False
   --simulator.config.scene.env-spacing "$ISAAC_ENV_SPACING"
   --simulator.config.viewer.enable-tracking "$VIEWER_ENABLE_TRACKING"
+  --simulator.config.scene.ego-pointcloud.use-d435-camera "$USE_D435_CAMERA_TYRO"
   --simulator.config.scene.ego-pointcloud.include-terrain False
   --simulator.config.scene.ego-pointcloud.include-hands True
   --simulator.config.scene.ego-pointcloud.include-foots False
@@ -267,6 +271,7 @@ ENV_ARGS=("exp:g1-29dof-wbt-w-object" "logger:disabled" "simulator.config.viewer
 
 echo "Evaluating student only (no RL expert)"
 echo "Student: $CHECKPOINT"
+echo "D435 camera profile: $USE_D435_CAMERA_TYRO"
 echo "Motions (${#motion_files[@]}), assignment: env_id % ${#motion_files[@]}"
 echo "Trajectory randomization / validation: $RANDOMIZE_TRAJECTORY_TYRO / $VALIDATE_TRAJECTORY_TYRO"
 echo "Randomization: mode=$RANDOMIZATION_MODE object_startup=$RANDOMIZE_OBJECT_STARTUP robot_initial_pose=$RANDOMIZE_ROBOT_INITIAL_POSE overall_noise_scale=$OVERALL_NOISE_SCALE"

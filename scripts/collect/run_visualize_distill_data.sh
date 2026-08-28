@@ -16,7 +16,7 @@ fi
 
 DATASET_NAME="${DATASET_NAME:-sub3_largebox_003_w_hands_contact_traj_dr}"
 EPISODE="${EPISODE:-data/collect/processed/$DATASET_NAME/data.tar}"
-ROBOT_URDF="${ROBOT_URDF:-assets/robots/g1/main_mesh_collision_halfspherehand.urdf}"
+ROBOT_URDF="${ROBOT_URDF:-assets/robots/g1/main_mesh_collision_halfspherehand_d435.urdf}"
 FPS="${FPS:-50}"
 
 echo "Visualizing processed trajectories..."

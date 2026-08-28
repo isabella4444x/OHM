@@ -177,37 +177,67 @@ def _prepare_condition_pointcloud_comparison(
             "use_actual_object_condition=True."
         )
     actual_pc = arrays.get("condition_object_pointcloud")
+    actual_base_pose = arrays.get("actual_condition_base_pose")
+    # Backward compatibility for processed archives that stored every body at
+    # t+offset before the compact base-pose channel was introduced.
     next_base_pos = arrays.get("next_robot_body_pos_w")
     next_base_quat = arrays.get("next_robot_body_quat_w")
     reference_obj_pos = arrays.get("next_reference_object_pos_w")
     reference_obj_quat = arrays.get("next_reference_object_quat_w")
     reference_body_pos = arrays.get("next_reference_body_pos_w")
     reference_body_quat = arrays.get("next_reference_body_quat_w")
-    if any(value is None for value in (actual_pc, next_base_pos, next_base_quat, reference_obj_pos, reference_obj_quat, reference_body_pos, reference_body_quat)):
+    has_actual_base = actual_base_pose is not None or (
+        next_base_pos is not None and next_base_quat is not None
+    )
+    if actual_pc is None or not has_actual_base or any(
+        value is None
+        for value in (
+            reference_obj_pos,
+            reference_obj_quat,
+            reference_body_pos,
+            reference_body_quat,
+        )
+    ):
         raise KeyError(
             "Condition-PC comparison requires condition_object_pointcloud plus "
-            "next actual/reference object and pelvis pose arrays. Reprocess with the current processor."
+            "the actual condition base pose and next reference object/pelvis poses. "
+            "Reprocess with the current processor."
         )
     actual_pc = np.asarray(actual_pc, dtype=np.float32)
-    next_base_pos = np.asarray(next_base_pos, dtype=np.float32)
-    next_base_quat = np.asarray(next_base_quat, dtype=np.float32)
+    if actual_base_pose is not None:
+        actual_base_pose = np.asarray(actual_base_pose, dtype=np.float32)
+        actual_base_pos = actual_base_pose[:, :3]
+        actual_base_quat = actual_base_pose[:, 3:7]
+    else:
+        next_base_pos = np.asarray(next_base_pos, dtype=np.float32)
+        next_base_quat = np.asarray(next_base_quat, dtype=np.float32)
+        body_names = [
+            str(v)
+            for v in sample_metadata.get(
+                "body_names", dataset_metadata.get("body_names", [])
+            )
+        ]
+        actual_base = _body_index(body_names)
+        actual_base_pos = next_base_pos[:, actual_base]
+        actual_base_quat = next_base_quat[:, actual_base]
     reference_obj_pos = np.asarray(reference_obj_pos, dtype=np.float32)
     reference_obj_quat = np.asarray(reference_obj_quat, dtype=np.float32)
     reference_body_pos = np.asarray(reference_body_pos, dtype=np.float32)
     reference_body_quat = np.asarray(reference_body_quat, dtype=np.float32)
     length = min(
-        actual_pc.shape[0], next_base_pos.shape[0], next_base_quat.shape[0],
+        actual_pc.shape[0], actual_base_pos.shape[0], actual_base_quat.shape[0],
         reference_obj_pos.shape[0], reference_obj_quat.shape[0],
         reference_body_pos.shape[0], reference_body_quat.shape[0],
     )
     actual_pc = actual_pc[:length]
-    body_names = [str(v) for v in sample_metadata.get("body_names", dataset_metadata.get("body_names", []))]
     tracked_names = [str(v) for v in sample_metadata.get("tracked_body_names", dataset_metadata.get("tracked_body_names", []))]
-    actual_base = _body_index(body_names)
     reference_base = _body_index(tracked_names)
     actual_pc = actual_pc[:, :int(sample_metadata.get("num_object_condition_points", dataset_metadata.get("num_object_condition_points", actual_pc.shape[1])))]
-    actual_heading = heading_rotation_from_quat_xyzw(next_base_quat[:, actual_base])
-    actual_world = np.einsum("tij,tnj->tni", actual_heading, actual_pc) + next_base_pos[:, actual_base, None, :]
+    actual_heading = heading_rotation_from_quat_xyzw(actual_base_quat[:length])
+    actual_world = (
+        np.einsum("tij,tnj->tni", actual_heading, actual_pc)
+        + actual_base_pos[:length, None, :]
+    )
 
     ref_object_pos = reference_obj_pos.reshape(length, -1, 3)[:, :1]
     ref_object_quat = reference_obj_quat.reshape(length, -1, 4)[:, :1]

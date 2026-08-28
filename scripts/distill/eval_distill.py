@@ -584,14 +584,30 @@ def _build_policy_state(
     body_names = [str(name) for name in metadata["body_names"]]
     tracked_body_names = [str(name) for name in metadata["tracked_body_names"]]
     reference_base_index = _find_body_index(tracked_body_names)
-    try:
-        current_camera_parent_index = body_names.index(camera_attachment_body_name)
-        reference_camera_parent_index = tracked_body_names.index(camera_attachment_body_name)
-    except ValueError as error:
-        raise RuntimeError(
-            f"Ego camera attachment body {camera_attachment_body_name!r} must be present in "
-            "both simulator body_names and motion tracked_body_names."
-        ) from error
+    # ``d435_link`` is a camera-only fixed URDF link and is intentionally not
+    # present in historical motion tracked-body arrays.  Infer the exact live
+    # d435 mount relative to the common torso and apply it to the reference
+    # torso pose.  Legacy camera attachments retain the strict name contract.
+    camera_reference_body_name = camera_attachment_body_name
+    if (
+        camera_reference_body_name not in body_names
+        or camera_reference_body_name not in tracked_body_names
+    ):
+        if (
+            camera_attachment_body_name == "d435_link"
+            and "torso_link" in body_names
+            and "torso_link" in tracked_body_names
+        ):
+            camera_reference_body_name = "torso_link"
+        else:
+            raise RuntimeError(
+                f"Ego camera attachment body {camera_attachment_body_name!r} must be present in "
+                "both simulator body_names and motion tracked_body_names."
+            )
+    current_camera_parent_index = body_names.index(camera_reference_body_name)
+    reference_camera_parent_index = tracked_body_names.index(
+        camera_reference_body_name
+    )
     current_camera_parent_pos = channels["robot_body_pos_w"][:, current_camera_parent_index]
     current_camera_parent_quat = channels["robot_body_quat_w"][:, current_camera_parent_index]
 
@@ -1375,6 +1391,38 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     video_dir = run_dir / "videos"
 
+    camera_prefix = '--simulator.config.scene.ego-pointcloud.extrinsics-randomization'
+    camera_values = {
+        f'{camera_prefix}.enabled': OmegaConf.select(
+            cfg, 'camera.extrinsics_randomization.enabled', default=False
+        ),
+        f'{camera_prefix}.position-noise-range': OmegaConf.select(
+            cfg,
+            'camera.extrinsics_randomization.position_noise_range',
+            default=[0.01, 0.05, 0.01],
+        ),
+        f'{camera_prefix}.rotation-noise-range': OmegaConf.select(
+            cfg,
+            'camera.extrinsics_randomization.rotation_noise_range',
+            default=[0.05, 0.1, 0.05],
+        ),
+    }
+    for option, value in camera_values.items():
+        if option in tyro_args:
+            continue
+        rendered = (
+            str(bool(value))
+            if option.endswith('.enabled')
+            else repr([float(item) for item in value])
+        )
+        tyro_args.extend([option, rendered])
+    cprint(
+        '[INFO] Camera extrinsics config: '
+        f'enabled={camera_values[camera_prefix + ".enabled"]}, '
+        f'position_range={camera_values[camera_prefix + ".position-noise-range"]}, '
+        f'rotation_range={camera_values[camera_prefix + ".rotation-noise-range"]}',
+        'cyan',
+    )
     config = tyro.cli(AnnotatedExperimentConfig, args=tyro_args, config=TYRO_CONIFG)
     _validate_action_controller(config, use_delta_action)
     logger_cfg = config.logger

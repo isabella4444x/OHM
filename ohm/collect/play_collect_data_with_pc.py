@@ -57,7 +57,7 @@ _TRAJECTORY_TRANSFORM_FIELDS = (
 @dataclass(frozen=True)
 class PointCloudCollectionConfig:
     config: CollectionConfig = CollectionConfig()
-    save_ego_camera_sampled_frames: bool = False
+    save_ego_camera_sampled_frames: bool = True
     ego_camera_sample_interval: int = 10
     ego_camera_sample_trajectory_index: int = 0
     collect_ego_camera_timeseries: bool = False

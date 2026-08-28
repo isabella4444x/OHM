@@ -6,6 +6,7 @@ import math
 
 import numpy as np
 import torch
+import isaacsim.core.utils.prims as prim_utils
 import isaaclab.utils.math as math_utils
 import trimesh
 from isaaclab.sensors.ray_caster.patterns import PinholeCameraPatternCfg
@@ -115,6 +116,13 @@ class IsaacSim(BaseIsaacSim):
             ),
             data_types=[cfg.camera_depth_annotator],
             noise_pipeline=noise_pipeline,
+            extrinsics_randomization_enabled=bool(cfg.extrinsics_randomization.enabled),
+            extrinsics_position_noise_range=tuple(
+                float(value) for value in cfg.extrinsics_randomization.position_noise_range
+            ),
+            extrinsics_rotation_noise_range=tuple(
+                float(value) for value in cfg.extrinsics_randomization.rotation_noise_range
+            ),
             update_period=0,
             debug_vis=cfg.debug_vis,
             depth_clipping_behavior='none',
@@ -125,13 +133,25 @@ class IsaacSim(BaseIsaacSim):
         self.scene.sensors['ego_camera'] = self._ego_camera
         self._ego_camera_uses_gpu_tensor = True
         logger.info(
-            'Created noisy GPU tensor ego ray-caster camera on {} with {} mesh files at {}x{} ({})',
+            'Created noisy GPU tensor ego ray-caster camera on {} with {} mesh files at {}x{} ({}) '
+            'range=[{}, {}]m extrinsics_randomization={}',
             body_name,
             len(mesh_prim_paths),
             cfg.camera_width,
             cfg.camera_height,
             cfg.camera_depth_annotator,
+            cfg.min_distance,
+            cfg.max_distance,
+            cfg.extrinsics_randomization.enabled,
         )
+
+    def randomize_ego_camera_extrinsics(self, env_ids=None) -> None:
+        """Resample camera-local extrinsics for reset environments when enabled."""
+        if self._ego_camera is None:
+            return
+        randomize = getattr(self._ego_camera, 'randomize_extrinsics', None)
+        if callable(randomize):
+            randomize(env_ids)
 
     def _init_ego_raycaster_camera(self, mesh_entries: list[tuple[Path, int | None]]) -> None:
         cfg = self.simulator_config.scene.ego_pointcloud
@@ -183,9 +203,23 @@ class IsaacSim(BaseIsaacSim):
         zero_pos = torch.zeros(3, device=self.device, dtype=torch.float32)
         identity_quat = torch.tensor([1.0, 0.0, 0.0, 0.0], device=self.device, dtype=torch.float32)
         available = list(getattr(self.robot_config, 'body_names', []))
+        use_d435_camera = bool(
+            getattr(self.simulator_config.scene.ego_pointcloud, 'use_d435_camera', False)
+        )
         for body_name in candidates:
             if body_name in available:
                 return body_name, zero_pos, identity_quat
+
+            # Camera-only fixed bodies are deliberately excluded from OHM's
+            # policy/reward body ordering. During scene setup their USD prims
+            # already exist, while the articulation PhysX view does not.
+            if use_d435_camera:
+                direct_prim = prim_utils.get_prim_at_path(
+                    f'/World/envs/env_0/Robot/{body_name}'
+                )
+                if direct_prim.IsValid():
+                    logger.info('Ego sensor attached directly to preserved body {}.', body_name)
+                    return body_name, zero_pos, identity_quat
 
             fixed_parent = self._find_fixed_parent_link_pose(body_name)
             if fixed_parent is None:
@@ -339,6 +373,12 @@ class IsaacSim(BaseIsaacSim):
         self._ego_pointcloud_local_points = torch.tensor(local_points, device=self.device, dtype=torch.float32)
 
     def _get_ego_sensor_pose_w(self):
+        use_d435_camera = bool(
+            getattr(self.simulator_config.scene.ego_pointcloud, 'use_d435_camera', False)
+        )
+        if self._ego_camera is not None and use_d435_camera:
+            camera_data = self._ego_camera.data
+            return camera_data.pos_w, camera_data.quat_w_world
         if self._ego_pointcloud_body_name is None or self._ego_pointcloud_offset_pos is None:
             return None, None
         body_names = list(getattr(self, 'body_names', getattr(self, '_body_list', [])))

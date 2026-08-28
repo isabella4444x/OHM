@@ -29,7 +29,7 @@ import ohm.rl.config_values.logger as logger_values
 from ohm.collect.play_collect_data_with_pc import _object_mesh_paths
 from ohm.distill.dagger import DAggerConfig, DAggerReplayBuffer
 from ohm.distill.dagger.logging import DAggerLogger
-from ohm.distill.dagger.policy import load_student, make_optimizer
+from ohm.distill.dagger.policy import compose_student_config, load_student, make_optimizer
 from ohm.distill.dagger.state import PointCloudContract, PolicyStateBuilder
 from ohm.distill.dagger.trainer import DAggerTrainer
 from ohm.rl.agents.base_algo.base_algo import BaseAlgo
@@ -323,6 +323,45 @@ def build_pointcloud_contract(args: argparse.Namespace) -> PointCloudContract:
     )
     contract.validate()
     return contract
+
+
+def _merge_student_camera_overrides(
+    expert_overrides: list[str], student_cfg,
+) -> list[str]:
+    """Apply DP3 camera settings unless explicit simulator CLI args override them."""
+    from omegaconf import OmegaConf
+
+    camera_prefix = '--simulator.config.scene.ego-pointcloud'
+    prefix = f'{camera_prefix}.extrinsics-randomization'
+    values = {
+        f'{camera_prefix}.use-d435-camera': OmegaConf.select(
+            student_cfg, 'camera.use_d435_camera', default=False
+        ),
+        f'{prefix}.enabled': OmegaConf.select(
+            student_cfg, 'camera.extrinsics_randomization.enabled', default=False
+        ),
+        f'{prefix}.position-noise-range': OmegaConf.select(
+            student_cfg,
+            'camera.extrinsics_randomization.position_noise_range',
+            default=[0.01, 0.05, 0.01],
+        ),
+        f'{prefix}.rotation-noise-range': OmegaConf.select(
+            student_cfg,
+            'camera.extrinsics_randomization.rotation_noise_range',
+            default=[0.05, 0.1, 0.05],
+        ),
+    }
+    merged = list(expert_overrides)
+    for option, value in values.items():
+        if option in merged:
+            continue
+        rendered = (
+            str(bool(value))
+            if option.endswith('.enabled') or option.endswith('.use-d435-camera')
+            else repr([float(item) for item in value])
+        )
+        merged.extend([option, rendered])
+    return merged
 
 
 def validate_paths(args: argparse.Namespace, contract: PointCloudContract) -> None:
@@ -1076,6 +1115,12 @@ def make_isolated_evaluation_round(
 def main() -> None:
     init_eval_logging()
     args, expert_overrides = parse_args()
+    requested_student_cfg = compose_student_config(
+        args.student_config_name, args.student_override
+    )
+    expert_overrides = _merge_student_camera_overrides(
+        expert_overrides, requested_student_cfg
+    )
     dagger_cfg = build_dagger_config(args)
     pc_contract = build_pointcloud_contract(args)
     validate_paths(args, pc_contract)

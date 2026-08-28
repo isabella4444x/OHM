@@ -12,6 +12,18 @@ n_obs_steps: 2
 n_action_steps: 1
 future_cond_offsets: [10, 20]
 message: ""
+
+# Stored in the checkpoint and consumed by the DAgGER/eval simulator launchers.
+# Offline BC itself does not create a camera.
+camera:
+  # Recorded in the student checkpoint; simulator-based DAgGER/eval launchers
+  # use it to select the legacy or d435 ray-caster profile.
+  use_d435_camera: false
+  extrinsics_randomization:
+    enabled: false
+    position_noise_range: [0.01, 0.05, 0.01]
+    rotation_noise_range: [0.05, 0.10, 0.05]
+
 use_delta_action: false
 with_base: ${task.with_base}
 relative_pose_to_base: ${task.relative_pose_to_base}

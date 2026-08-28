@@ -19,6 +19,13 @@ DATA="${DATA:-data/collect/processed/$DATASET_NAME/data.tar}"
 REPLAY_TEMPLATE_FILE="${REPLAY_TEMPLATE_FILE:-data/retargeting/converted_res/object_interaction/sub3_largebox_004_mj_w_obj.npz}"
 REPLAY_CONTACT_FILE="${REPLAY_CONTACT_FILE:-${REPLAY_TEMPLATE_FILE/\/converted_res\//\/contact_res\/}}"
 TRAJ_ID="${TRAJ_ID:-${TRAJ_IDX:-0}}"
+USE_D435_CAMERA="${USE_D435_CAMERA:-False}"
+
+case "${USE_D435_CAMERA,,}" in
+  true|1|yes|y|on) USE_D435_CAMERA_TYRO=True ;;
+  false|0|no|n|off) USE_D435_CAMERA_TYRO=False ;;
+  *) echo "USE_D435_CAMERA must be true/false or 1/0" >&2; exit 2 ;;
+esac
 
 [[ -f "$REPLAY_TEMPLATE_FILE" ]] || { echo "Missing replay buffer template" >&2; exit 1; }
 [[ -f "$REPLAY_CONTACT_FILE" ]] || { echo "Missing replay contact template" >&2; exit 1; }
@@ -51,6 +58,7 @@ echo "Replaying mixed processed trajectories"
 echo "Data: $DATA"
 echo "Selected: $selected"
 echo "Replay envs: $NUM_ENVS; use_pc=$USE_PC"
+echo "D435 camera profile: $USE_D435_CAMERA_TYRO"
 
 if [[ "${VISUALIZE_CONDITION_PC,,}" == "true" || "${VISUALIZE_CONDITION_PC}" == "1" ]]; then
   ENV_CLASS=ohm.rl.envs.wbt.wbt_pointcloud_manager.WholeBodyTrackingPointCloudManager
@@ -60,4 +68,5 @@ fi
 
 exec bash "$SCRIPT_DIR/run_replay_distill.sh" \
   --env-class "$ENV_CLASS" \
+  --simulator.config.scene.ego-pointcloud.use-d435-camera "$USE_D435_CAMERA_TYRO" \
   "$@"

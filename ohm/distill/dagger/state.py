@@ -437,14 +437,31 @@ class PolicyStateBuilder:
         body_names = [str(name) for name in metadata["body_names"]]
         tracked_body_names = [str(name) for name in metadata["tracked_body_names"]]
         reference_base_index = _find_body_index(tracked_body_names)
-        try:
-            current_camera_parent_index = body_names.index(camera_attachment_body_name)
-            reference_camera_parent_index = tracked_body_names.index(camera_attachment_body_name)
-        except ValueError as error:
-            raise RuntimeError(
-                f"Ego camera attachment body {camera_attachment_body_name!r} must be "
-                "present in both simulator and tracked reference body names"
-            ) from error
+        # ``d435_link`` is a camera-only fixed URDF link and therefore is not
+        # part of old motion files' tracked-body ordering.  The live camera
+        # pose still contains its exact URDF extrinsic, so infer that rigid
+        # mount relative to its tracked parent and transplant it onto the
+        # reference torso pose.  Keep the legacy attachment contract strict.
+        camera_reference_body_name = camera_attachment_body_name
+        if (
+            camera_reference_body_name not in body_names
+            or camera_reference_body_name not in tracked_body_names
+        ):
+            if (
+                camera_attachment_body_name == "d435_link"
+                and "torso_link" in body_names
+                and "torso_link" in tracked_body_names
+            ):
+                camera_reference_body_name = "torso_link"
+            else:
+                raise RuntimeError(
+                    f"Ego camera attachment body {camera_attachment_body_name!r} must be "
+                    "present in both simulator and tracked reference body names"
+                )
+        current_camera_parent_index = body_names.index(camera_reference_body_name)
+        reference_camera_parent_index = tracked_body_names.index(
+            camera_reference_body_name
+        )
         current_camera_parent_pos = channels["robot_body_pos_w"][:, current_camera_parent_index]
         current_camera_parent_quat = channels["robot_body_quat_w"][:, current_camera_parent_index]
         actual_base_index = _find_body_index(body_names)

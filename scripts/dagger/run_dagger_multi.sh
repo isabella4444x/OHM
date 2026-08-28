@@ -9,6 +9,11 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
 PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/../.." >/dev/null && pwd)"
 cd "$PROJECT_ROOT"
 
+# BC prefill uses the same mmap-backed processed dataset as offline distill.
+# Multi-sequence datasets can exceed the shell default (usually 1024).
+OPEN_FILE_LIMIT="${OPEN_FILE_LIMIT:-65536}"
+ulimit -Sn "$OPEN_FILE_LIMIT"
+
 if [[ -f "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh" ]]; then
   source "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh"
   conda activate hssim
@@ -152,6 +157,7 @@ esac
 USE_TAKEOVER="${USE_TAKEOVER:-False}"
 TAKEOVER_MAX_PREFIX_STEPS="${TAKEOVER_MAX_PREFIX_STEPS:-}"
 DEVICE="${DEVICE:-cuda:0}"
+USE_D435_CAMERA="${USE_D435_CAMERA:-False}"
 HEADLESS="${HEADLESS:-True}"
 DRY_RUN="${DRY_RUN:-False}"
 
@@ -258,6 +264,11 @@ case "${SHUFFLE_SEQS,,}" in
   false|0|no|n) SHUFFLE_SEQS_ARG=--no-shuffle-seqs ;;
   *) echo "SHUFFLE_SEQS must be true/false or 1/0" >&2; exit 2 ;;
 esac
+case "${USE_D435_CAMERA,,}" in
+  true|1|yes|y|on) USE_D435_CAMERA_TYRO=True; USE_D435_CAMERA_HYDRA=true ;;
+  false|0|no|n|off) USE_D435_CAMERA_TYRO=False; USE_D435_CAMERA_HYDRA=false ;;
+  *) echo "USE_D435_CAMERA must be true/false or 1/0" >&2; exit 2 ;;
+esac
 
 ARGS=(
   --expert-checkpoint "$EXPERT_CHECKPOINT"
@@ -298,6 +309,7 @@ ARGS=(
   --object-pointcloud-path "$OBJECT_POINTCLOUD_PATH"
   --robot-pointcloud-path "$ROBOT_POINTCLOUD_PATH"
   --object-condition-timestep-offset "$OBJECT_CONDITION_TIMESTEP_OFFSET"
+  --student-override "camera.use_d435_camera=$USE_D435_CAMERA_HYDRA"
 )
 [[ -n "$COLLECT_STEPS_BEFORE_TRAINING" ]] && ARGS+=(--collect-steps-before-training "$COLLECT_STEPS_BEFORE_TRAINING")
 if [[ -n "$WORKER_DEVICES" ]]; then
@@ -345,6 +357,7 @@ ENV_ARGS=(
   --robot.object.object_urdf_path "$OBJECT_URDF_FILE"
   --simulator.config.scene.env-spacing "$ISAAC_ENV_SPACING"
   --simulator.config.viewer.enable-tracking "$VIEWER_ENABLE_TRACKING"
+  --simulator.config.scene.ego-pointcloud.use-d435-camera "$USE_D435_CAMERA_TYRO"
   --command.setup-terms.motion-command.params.motion-config.motion-files "$motion_files_literal"
   --command.setup-terms.motion-command.params.motion-config.contact-files "$contact_files_literal"
   --simulator.config.use-contact-match True
@@ -359,6 +372,7 @@ ENV_ARGS=(
 
 echo "OHM multi DAgGER: expert/RL=$EXPERT_CHECKPOINT STUDENT_CHECKPOINT=${STUDENT_CHECKPOINT:-<none>}"
 echo "Student config: $STUDENT_CONFIG_NAME"
+echo "D435 camera profile: $USE_D435_CAMERA_TYRO"
 echo "Motions (${#motion_files[@]}): ${motion_files[*]}"
 echo "Env assignment: env_id % ${#motion_files[@]}"
 echo "Shuffle paired motion/contact order per collection epoch: $SHUFFLE_SEQS"

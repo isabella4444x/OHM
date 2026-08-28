@@ -3,14 +3,17 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 
 import torch
+from torchvision.utils import save_image
 
 from ohm.rl.envs.wbt.wbt_manager import WholeBodyTrackingManager
 
 
 @dataclass(frozen=True)
 class EgoRayCasterCameraSettings:
-    # Fixed URDF links are collapsed by Isaac Sim. Mount on the surviving
-    # torso rigid body and use the mid360/head geometry as a calibrated offset.
+    robot_urdf_file: str | None = None
+    attachment_body_name: str = 'torso_link'
+    # Legacy OHM camera: fixed URDF links are collapsed by Isaac Sim, so mount
+    # on the surviving torso rigid body with the calibrated optical offset.
     prim_path: str = '/World/envs/env_.*/Robot/torso_link'
     mesh_prim_paths: list[tuple[str, int | None]] = field(
         default_factory=lambda: [('/World/envs/env_.*/Object/.*', 3)]
@@ -37,13 +40,14 @@ class EgoRayCasterCameraSettings:
             ('/World/envs/env_.*/Robot/right_ankle_roll_link', 1),
         ]
     )
-    # InstinctLab G1 nominal head-camera pose, expressed in torso_link.
     offset_pos: tuple[float, float, float] = (0.0487988662, 0.01, 0.4378029938)
-    # Approximately roll=0.5 deg, pitch=48 deg. Positive pitch points the
-    # camera's +X optical axis down toward manipulated objects and terrain.
-    offset_quat_wxyz: tuple[float, float, float, float] = (0.9135367613, 0.0043633093, 0.4067366431, 0.0)
+    offset_quat_wxyz: tuple[float, float, float, float] = (
+        0.9135367613,
+        0.0043633093,
+        0.4067366431,
+        0.0,
+    )
     attach_yaw_only: bool = False
-    # Wider G1 perception FOV from InstinctLab, with the Vid2Dex L515 raster.
     horizontal_fov_deg: float = 87.0
     vertical_fov_deg: float = 58.0
     height: int = 640
@@ -55,11 +59,48 @@ class EgoRayCasterCameraSettings:
 
 
 class WholeBodyTrackingPointCloudManager(WholeBodyTrackingManager):
-    ego_camera_settings = EgoRayCasterCameraSettings()
+    legacy_ego_camera_settings = EgoRayCasterCameraSettings()
+    d435_ego_camera_settings = replace(
+        legacy_ego_camera_settings,
+        robot_urdf_file='g1/main_mesh_collision_halfspherehand_d435.urdf',
+        attachment_body_name='d435_link',
+        prim_path='/World/envs/env_.*/Robot/d435_link',
+        offset_pos=(0.0, 0.0, 0.0),
+        offset_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
+        height=240,
+        width=320,
+        max_distance=5.0,
+    )
+    # Compatibility alias for callers that inspect the original class setting.
+    ego_camera_settings = legacy_ego_camera_settings
 
     def __init__(self, tyro_config, *, device):
-        camera_cfg = self.ego_camera_settings
         existing_ego_cfg = tyro_config.simulator.config.scene.ego_pointcloud
+        self.use_d435_camera = bool(existing_ego_cfg.use_d435_camera)
+        camera_cfg = (
+            self.d435_ego_camera_settings
+            if self.use_d435_camera
+            else self.legacy_ego_camera_settings
+        )
+        self.ego_camera_settings = camera_cfg
+        if camera_cfg.robot_urdf_file is not None:
+            object.__setattr__(
+                tyro_config,
+                'robot',
+                replace(
+                    tyro_config.robot,
+                    asset=replace(
+                        tyro_config.robot.asset,
+                        urdf_file=camera_cfg.robot_urdf_file,
+                    ),
+                ),
+            )
+        # The new extrinsic perturbation belongs to the d435 profile. Keeping
+        # it disabled in legacy mode makes use_d435_camera=False behaviorally
+        # identical to the original point-cloud camera.
+        extrinsics_cfg = existing_ego_cfg.extrinsics_randomization
+        if not self.use_d435_camera and extrinsics_cfg.enabled:
+            extrinsics_cfg = replace(extrinsics_cfg, enabled=False)
         mesh_prim_paths = list(camera_cfg.mesh_prim_paths)
         if existing_ego_cfg.include_hands:
             mesh_prim_paths.extend(camera_cfg.hand_mesh_prim_paths)
@@ -74,7 +115,7 @@ class WholeBodyTrackingPointCloudManager(WholeBodyTrackingManager):
                 tyro_config.simulator.config.scene.ego_pointcloud,
                 enabled=True,
                 camera_enabled=True,
-                attachment_body_names=['torso_link'],
+                attachment_body_names=[camera_cfg.attachment_body_name],
                 offset_pos=list(camera_cfg.offset_pos),
                 offset_quat_wxyz=list(camera_cfg.offset_quat_wxyz),
                 attach_yaw_only=camera_cfg.attach_yaw_only,
@@ -90,6 +131,7 @@ class WholeBodyTrackingPointCloudManager(WholeBodyTrackingManager):
                 camera_width=existing_ego_cfg.camera_width or camera_cfg.width,
                 camera_height=existing_ego_cfg.camera_height or camera_cfg.height,
                 camera_depth_annotator=camera_cfg.depth_annotator,
+                extrinsics_randomization=extrinsics_cfg,
             ),
         )
         pointcloud_simulator_init = replace(tyro_config.simulator.config, scene=pointcloud_scene)
@@ -118,6 +160,14 @@ class WholeBodyTrackingPointCloudManager(WholeBodyTrackingManager):
         self._condition_pc_expected = None
         if self._condition_pc_visualization_enabled:
             self._setup_condition_pointcloud_visualizer()
+
+    def _reset_buffers_callback(self, env_ids, target_buf=None):
+        super()._reset_buffers_callback(env_ids, target_buf)
+        randomize_camera = getattr(
+            self.simulator, 'randomize_ego_camera_extrinsics', None
+        )
+        if callable(randomize_camera):
+            randomize_camera(env_ids)
 
     def _setup_condition_pointcloud_visualizer(self) -> None:
         """Create a red(actual)/cyan(reference) object-PC overlay."""
@@ -252,6 +302,7 @@ class WholeBodyTrackingPointCloudManager(WholeBodyTrackingManager):
             return None
 
         mask = torch.isfinite(depth) & (depth > 0.0)
+        # save_image(torch.nan_to_num(depth[0], nan=0.0, posinf=0.0, neginf=0.0).unsqueeze(0), '/root/OHM/depth_img.png', normalize=True)
 
         camera_obs = {
             'depth': depth,
@@ -265,6 +316,7 @@ class WholeBodyTrackingPointCloudManager(WholeBodyTrackingManager):
             camera_obs['depth_noised'] = noised_depth
         rgb = self.get_ego_camera_rgb()
         if rgb is not None:
+            # save_image(rgb[0, ..., :3].permute(2, 0, 1).float().div(255.0 if rgb.dtype == torch.uint8 else 1.0).clamp(0.0, 1.0), '/root/OHM/rgb_img.png')
             camera_obs['rgb'] = rgb
         if segmentation_labels is not None:
             camera_obs['segmentation_labels'] = segmentation_labels
