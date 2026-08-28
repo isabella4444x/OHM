@@ -94,6 +94,8 @@ VIDEO_CAMERA_SMOOTHING="${VIDEO_CAMERA_SMOOTHING:-0.0}"
 METRICS_JSON="${METRICS_JSON:-}"
 DISTRIBUTION_DUMP_NPZ="${DISTRIBUTION_DUMP_NPZ:-}"
 TEMPORAL_TRACE_JSON="${TEMPORAL_TRACE_JSON:-}"
+BENCHMARK_RAW_NPZ="${BENCHMARK_RAW_NPZ:-}"
+BENCHMARK_CONTACT_FORCE_THRESHOLD="${BENCHMARK_CONTACT_FORCE_THRESHOLD:-1.0}"
 
 split_csv() {
   local csv="$1" name="$2"; local -n out="$name"; out=()
@@ -116,7 +118,7 @@ bool() {
 }
 
 motion_files=(); split_csv "$MOTION_FILES" motion_files
-(( ${#motion_files[@]} >= 2 )) || { echo "Need at least two MOTION_FILES" >&2; exit 2; }
+(( ${#motion_files[@]} >= 1 )) || { echo "Need at least one MOTION_FILES entry" >&2; exit 2; }
 contact_files=()
 if [[ -n "$CONTACT_FILES" ]]; then split_csv "$CONTACT_FILES" contact_files
 else
@@ -241,6 +243,8 @@ fi
 [[ -n "$METRICS_JSON" ]] && ARGS+=(--metrics-json "$METRICS_JSON")
 [[ -n "$DISTRIBUTION_DUMP_NPZ" ]] && ARGS+=(--distribution-dump-npz "$DISTRIBUTION_DUMP_NPZ")
 [[ -n "$TEMPORAL_TRACE_JSON" ]] && ARGS+=(--temporal-trace-json "$TEMPORAL_TRACE_JSON")
+[[ -n "$BENCHMARK_RAW_NPZ" ]] && ARGS+=(--benchmark-raw-npz "$BENCHMARK_RAW_NPZ")
+[[ -n "$BENCHMARK_RAW_NPZ" ]] && ARGS+=(--benchmark-contact-force-threshold "$BENCHMARK_CONTACT_FORCE_THRESHOLD")
 ARGS+=("${ACTION_ARGS[@]}" "${BASE_ARGS[@]}")
 motion_literal="$(pylist "${motion_files[@]}")"
 ENV_ARGS=("exp:g1-29dof-wbt-w-object" "logger:disabled" "simulator.config.viewer.camera:fixed-camera-config" "$RANDOMIZATION_PRESET"

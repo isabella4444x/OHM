@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "defaults": {
+    "env": {
+      "num_envs": 32,
+      "num_eval_steps": 500,
+      "headless": true,
+      "video_enabled": false,
+      "randomization_mode": "none",
+      "randomize_trajectory": false,
+      "validate_trajectory": false,
+      "contact_enabled": true,
+      "benchmark_contact_force_threshold": 1.0,
+      "object_urdf_file": "assets/objects/largebox/largebox.urdf",
+      "object_pointcloud_path": "assets/objects/largebox/largebox_pc.npz",
+      "robot_pointcloud_path": "assets/robots/g1/pointclouds/main_mesh_collision_halfspherehand_links_pc.npz",
+      "dataset_name": "sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr_dynamics"
+    }
+  },
+  "methods": {
+    "dagger_student": {
+      "checkpoint": "../logs/dagger/2026.08.25/11.42.59_largebox_dp3_multi_dagger/checkpoints/best.ckpt"
+    }
+  },
+  "groups": {
+    "largebox_seen": [
+      {
+        "name": "sub3_003_004_005",
+        "motion_files": [
+          "../data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub3_largebox_004_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub3_largebox_005_mj_w_obj.npz"
+        ]
+      }
+    ]
+  }
+}

@@ -50,7 +50,10 @@ from ohm.rl.config_values.experiment import AnnotatedExperimentConfig
 from ohm.rl.config_types.randomization import RandomizationManagerCfg
 from ohm.rl.config_types.termination import TerminationManagerCfg
 from ohm.rl.config_types.video import CartesianCameraConfig, FixedCameraConfig
+from ohm.rl.managers.observation.terms.wbt import gravity_vector
+from ohm.rl.managers.reward.terms.wbt import contact_mismatch as compute_contact_mismatch
 from ohm.rl.utils.eval_utils import init_eval_logging
+from ohm.rl.utils.rotations import quat_error_magnitude, quat_rotate_inverse
 from ohm.rl.utils.sim_utils import close_simulation_app, setup_simulation_environment
 from ohm.rl.utils.tyro_utils import TYRO_CONIFG
 
@@ -1078,12 +1081,33 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
         default=64,
         help="Maximum number of per-step rows retained in --temporal-trace-json.",
     )
+    parser.add_argument(
+        "--benchmark-raw-npz",
+        type=Path,
+        default=None,
+        help=(
+            "Optional lossless per-step benchmark trace. Stores rewards, episode "
+            "boundaries, motion routing, and tracking errors so benchmark metrics "
+            "can be recomputed without launching the simulator again."
+        ),
+    )
+    parser.add_argument(
+        "--benchmark-contact-force-threshold",
+        type=float,
+        default=1.0,
+        help=(
+            "Force threshold in newtons used to binarize actual contacts in the "
+            "benchmark raw contact-mismatch signal."
+        ),
+    )
     return parser.parse_known_args(argv)
 
 
 def main() -> None:
     init_eval_logging()
     args, tyro_args = parse_args()
+    if args.benchmark_contact_force_threshold <= 0:
+        raise ValueError("--benchmark-contact-force-threshold must be positive.")
     if not tyro_args:
         raise SystemExit(
             "Missing OHM experiment config. Pass an experiment preset and explicit env overrides, "
@@ -1616,6 +1640,46 @@ def main() -> None:
         active_prediction_call_index = -1
         policy_predict_calls = 0
         temporal_trace_rows: list[dict[str, Any]] = []
+        benchmark_extra_error_names = (
+            "object_translation_error_m",
+            "object_rotation_error_rad",
+            "reference_height_error_m",
+            "reference_gravity_z_error",
+            "key_body_height_error_max_m",
+        )
+        benchmark_stability_names = (
+            "nan_condition",
+            "robot_root_height_m",
+            "robot_tilt_rad",
+            "action_delta_rms",
+            "contact_mismatch_fraction",
+            "contact_mismatch_any",
+        )
+        benchmark_buffers: dict[str, list[np.ndarray]] = {
+            name: []
+            for name in (
+                "reward",
+                "done",
+                "motion_wrapped",
+                "motion_id",
+                "source_motion_id",
+                "motion_timestep",
+                *benchmark_extra_error_names,
+                *benchmark_stability_names,
+            )
+        }
+        previous_benchmark_action: torch.Tensor | None = None
+        previous_benchmark_action_valid = torch.zeros(
+            env.num_envs, dtype=torch.bool, device=device
+        )
+        motion_contact = getattr(getattr(eval_motion, "motion", None), "contact", None)
+        benchmark_contact_available = bool(
+            getattr(env.simulator, "use_contact_match", False)
+            and isinstance(motion_contact, torch.Tensor)
+            and motion_contact.numel() > 0
+            and getattr(eval_motion.motion, "contact_part_names", [])
+            and getattr(eval_motion.motion, "contact_target_names", [])
+        )
         distribution_rows = 0
         distribution_buffers: dict[str, list[np.ndarray]] = {
             "online_proprio": [],
@@ -1635,6 +1699,110 @@ def main() -> None:
                 cprint(f"=== Step {step_idx}/{args.num_eval_steps} ===", "blue")
 
             current_motion_steps = eval_motion.time_steps.clone()
+            benchmark_step_metrics: dict[str, torch.Tensor] = {}
+            if args.benchmark_raw_npz is not None:
+                if all(
+                    hasattr(eval_motion, name)
+                    for name in (
+                        "object_pos_w",
+                        "object_quat_w",
+                        "simulator_object_pos_w",
+                        "simulator_object_quat_w",
+                    )
+                ) and bool(getattr(getattr(eval_motion, "motion", None), "has_object", False)):
+                    benchmark_step_metrics["object_translation_error_m"] = torch.norm(
+                        eval_motion.object_pos_w - eval_motion.simulator_object_pos_w,
+                        dim=-1,
+                    ).reshape(env.num_envs, -1).mean(dim=1)
+                    benchmark_step_metrics["object_rotation_error_rad"] = quat_error_magnitude(
+                        eval_motion.object_quat_w,
+                        eval_motion.simulator_object_quat_w,
+                    ).reshape(env.num_envs, -1).mean(dim=1)
+                if all(
+                    hasattr(eval_motion, name)
+                    for name in (
+                        "ref_pos_w",
+                        "robot_ref_pos_w",
+                        "body_pos_relative_w",
+                        "robot_body_pos_w",
+                    )
+                ):
+                    benchmark_step_metrics["reference_height_error_m"] = torch.abs(
+                        eval_motion.ref_pos_w[:, -1] - eval_motion.robot_ref_pos_w[:, -1]
+                    )
+                    motion_projected_gravity = quat_rotate_inverse(
+                        eval_motion.ref_quat_w, gravity_vector(env), w_last=True
+                    )
+                    robot_projected_gravity = quat_rotate_inverse(
+                        eval_motion.robot_ref_quat_w, gravity_vector(env), w_last=True
+                    )
+                    benchmark_step_metrics["reference_gravity_z_error"] = torch.abs(
+                        motion_projected_gravity[:, 2] - robot_projected_gravity[:, 2]
+                    )
+                    tracked_names = list(eval_motion.motion_cfg.body_names_to_track)
+                    key_names = (
+                        "left_ankle_roll_link",
+                        "right_ankle_roll_link",
+                        "left_wrist_yaw_link",
+                        "right_wrist_yaw_link",
+                    )
+                    key_indices = [
+                        tracked_names.index(name) for name in key_names if name in tracked_names
+                    ]
+                    body_height_errors = torch.abs(
+                        eval_motion.body_pos_relative_w[..., -1]
+                        - eval_motion.robot_body_pos_w[..., -1]
+                    )
+                    if key_indices:
+                        body_height_errors = body_height_errors[:, key_indices]
+                    benchmark_step_metrics["key_body_height_error_max_m"] = (
+                        body_height_errors.max(dim=1).values
+                    )
+
+                robot_root_pos = eval_motion.robot_root_pos_w
+                robot_root_quat = eval_motion.robot_root_quat_w
+                origins = _env_origins(env)
+                root_height = robot_root_pos[:, 2]
+                if origins is not None:
+                    root_height = root_height - origins[:, 2]
+                benchmark_step_metrics["robot_root_height_m"] = root_height
+                robot_root_projected_gravity = quat_rotate_inverse(
+                    robot_root_quat, gravity_vector(env), w_last=True
+                )
+                benchmark_step_metrics["robot_tilt_rad"] = torch.acos(
+                    torch.clamp(-robot_root_projected_gravity[:, 2], -1.0, 1.0)
+                )
+
+                finite_tensors = [
+                    robot_root_pos,
+                    robot_root_quat,
+                    eval_motion.robot_joint_pos,
+                    eval_motion.robot_joint_vel,
+                    eval_motion.robot_body_pos_w,
+                    eval_motion.robot_body_quat_w,
+                ]
+                if bool(getattr(getattr(eval_motion, "motion", None), "has_object", False)):
+                    object_states = env.simulator.all_root_states[
+                        eval_motion.object_indices_in_simulator
+                    ].reshape(env.num_envs, -1, 13)
+                    finite_tensors.extend(
+                        [
+                            eval_motion.simulator_object_pos_w,
+                            eval_motion.simulator_object_quat_w,
+                            object_states,
+                        ]
+                    )
+                finite_state = torch.ones(env.num_envs, dtype=torch.bool, device=device)
+                for value in finite_tensors:
+                    finite_state &= torch.isfinite(value).reshape(env.num_envs, -1).all(dim=1)
+                benchmark_step_metrics["nan_condition"] = ~finite_state
+
+                contact_fraction = compute_contact_mismatch(
+                    env,
+                    force_threshold=args.benchmark_contact_force_threshold,
+                )
+                benchmark_step_metrics["contact_mismatch_fraction"] = contact_fraction
+                benchmark_step_metrics["contact_mismatch_any"] = contact_fraction > 0.0
             needs_policy = (
                 action_chunk is None
                 or action_chunk_idx >= int(action_chunk.shape[1])
@@ -1825,6 +1993,21 @@ def main() -> None:
                 raise RuntimeError(
                     f"DP3 action dim {actions.shape[-1]} does not match env.dim_actions {env.dim_actions}."
                 )
+            if args.benchmark_raw_npz is not None:
+                action_flat = actions.reshape(env.num_envs, -1)
+                finite_action = torch.isfinite(action_flat).all(dim=1)
+                benchmark_step_metrics["nan_condition"] |= ~finite_action
+                if previous_benchmark_action is None:
+                    previous_benchmark_action = torch.zeros_like(action_flat)
+                action_delta = action_flat - previous_benchmark_action
+                action_delta_rms = torch.sqrt(torch.mean(torch.square(action_delta), dim=1))
+                benchmark_step_metrics["action_delta_rms"] = torch.where(
+                    previous_benchmark_action_valid,
+                    action_delta_rms,
+                    torch.full_like(action_delta_rms, float("nan")),
+                )
+                previous_benchmark_action.copy_(action_flat)
+                previous_benchmark_action_valid.fill_(True)
 
             if (
                 args.temporal_trace_json is not None
@@ -1885,7 +2068,39 @@ def main() -> None:
                 (eval_motion.time_steps < pre_step_motion_steps)
                 | (eval_motion.motion_ids != pre_step_motion_ids)
             )
+            if args.benchmark_raw_npz is not None:
+                source_motion_ids = getattr(eval_motion, "fixed_motion_ids", pre_step_motion_ids)
+                if not isinstance(source_motion_ids, torch.Tensor):
+                    source_motion_ids = pre_step_motion_ids
+
+                def append_benchmark(name: str, value: torch.Tensor) -> None:
+                    benchmark_buffers[name].append(value.detach().cpu().numpy().copy())
+
+                append_benchmark("reward", rewards.reshape(-1).to(torch.float32))
+                append_benchmark("done", dones.reshape(-1).bool())
+                append_benchmark("motion_wrapped", motion_wrapped.reshape(-1).bool())
+                append_benchmark("motion_id", pre_step_motion_ids.reshape(-1).to(torch.int64))
+                append_benchmark("source_motion_id", source_motion_ids.reshape(-1).to(torch.int64))
+                append_benchmark("motion_timestep", pre_step_motion_steps.reshape(-1).to(torch.int64))
+                for metric_name in (
+                    *benchmark_extra_error_names,
+                    *benchmark_stability_names,
+                ):
+                    metric_value = benchmark_step_metrics.get(metric_name)
+                    if metric_value is None:
+                        metric_value = torch.full(
+                            (env.num_envs,),
+                            float("nan"),
+                            device=device,
+                            dtype=torch.float32,
+                        )
+                    if metric_name in {"nan_condition", "contact_mismatch_any"}:
+                        append_benchmark(metric_name, metric_value.bool())
+                    else:
+                        append_benchmark(metric_name, metric_value.to(torch.float32))
             new_rollout = done_reset | motion_wrapped
+            if args.benchmark_raw_npz is not None and torch.any(new_rollout):
+                previous_benchmark_action_valid[new_rollout] = False
             motion_wrap_resets += int(torch.count_nonzero(motion_wrapped & ~done_reset).item())
             done_resets += int(torch.count_nonzero(done_reset).item())
             if torch.any(new_rollout):
@@ -2047,6 +2262,46 @@ def main() -> None:
                 f"[INFO] Temporal trace written to {trace_path}: "
                 f"{policy_predict_calls} batched policy calls over "
                 f"{args.num_eval_steps} env steps.",
+                "green",
+            )
+        if args.benchmark_raw_npz is not None:
+            raw_path = args.benchmark_raw_npz.expanduser()
+            raw_path.parent.mkdir(parents=True, exist_ok=True)
+            raw_arrays = {
+                name: np.stack(rows, axis=0)
+                for name, rows in benchmark_buffers.items()
+                if rows
+            }
+            raw_metadata = {
+                "format": "ohm.dp3_benchmark_raw.v2",
+                "checkpoint": str(dp3_checkpoint),
+                "num_envs": int(env.num_envs),
+                "num_eval_steps": int(args.num_eval_steps),
+                "seed": args.seed,
+                "state_error_timing": "before_action",
+                "reward_and_boundary_timing": "after_action",
+                "rotation_error_unit": "radian",
+                "termination_disabled": bool(args.no_terminate),
+                "randomization_mode": args.randomization_mode,
+                "randomize_trajectory": bool(args.randomize_trajectory),
+                "validate_trajectory": bool(validate_trajectory),
+                "contact_mismatch_available": benchmark_contact_available,
+                "contact_force_threshold_n": args.benchmark_contact_force_threshold,
+                "contact_reference_source": "final_per_env_motion_command",
+                "stability_signal_frame": "env_local_for_height_world_for_velocity",
+                "arrays": sorted(raw_arrays),
+            }
+            raw_arrays["metadata_json"] = np.asarray(json.dumps(raw_metadata))
+            np.savez_compressed(raw_path, **raw_arrays)
+            metrics["benchmark_raw_npz"] = str(raw_path)
+            metrics["benchmark_raw_format"] = raw_metadata["format"]
+            metrics["benchmark_contact_mismatch_available"] = raw_metadata[
+                "contact_mismatch_available"
+            ]
+            metrics_path.write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
+            cprint(
+                f"[INFO] Benchmark raw trace written to {raw_path} "
+                f"({args.num_eval_steps} steps x {env.num_envs} envs)",
                 "green",
             )
         if args.distribution_dump_npz is not None:
