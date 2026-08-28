@@ -18,7 +18,8 @@ fi
 
 # RL teacher/expert checkpoint. Student and expert are intentionally separate.
 # EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260731_142914-g1_29dof_wbt_largebox_multi_3seq_traj_dr-locomotion/model_29999.pt}"
-EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260821_163005-g1_29dof_wbt_largebox_multi_11seq_traj_dr-locomotion/model_29999.pt}"
+# EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260821_163005-g1_29dof_wbt_largebox_multi_11seq_traj_dr-locomotion/model_29999.pt}"
+EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260824_063716-g1_29dof_wbt_largebox_multi_10seq_traj_dr-locomotion/model_08000.pt}"
 
 # Empty means initialize a new student. A non-empty path loads that student.
 STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-}"
@@ -28,17 +29,27 @@ STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-}"
 # keeps the finalized 128-D proprio contract and applies condition augmentation
 # only during student updates; collection rollout and evaluation remain clean.
 STUDENT_CONFIG_NAME="${STUDENT_CONFIG_NAME:-train_ohm_dp3_with_dynamics_aug}"
-DEFAULT_MOTION_FILES="data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz"
-DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_004_mj_w_obj.npz"
-DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_005_mj_w_obj.npz"
-DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_009_mj_w_obj.npz"
-DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_010_mj_w_obj.npz"
-DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_011_mj_w_obj.npz"
-DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_028_mj_w_obj.npz"
-DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_029_mj_w_obj.npz"
-DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_030_mj_w_obj.npz"
-DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_034_mj_w_obj.npz"
-DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_035_mj_w_obj.npz"
+DEFAULT_MOTION_FILES="data/retargeting/converted_res/object_interaction/sub7_largebox_042_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub7_largebox_043_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub7_largebox_045_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub7_largebox_046_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub7_largebox_047_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub8_largebox_042_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub8_largebox_043_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub8_largebox_045_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub8_largebox_046_mj_w_obj.npz"
+DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub8_largebox_047_mj_w_obj.npz"
+# DEFAULT_MOTION_FILES="data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz"
+# DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_004_mj_w_obj.npz"
+# DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_005_mj_w_obj.npz"
+# DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_009_mj_w_obj.npz"
+# DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_010_mj_w_obj.npz"
+# DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_011_mj_w_obj.npz"
+# DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_028_mj_w_obj.npz"
+# DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_029_mj_w_obj.npz"
+# DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_030_mj_w_obj.npz"
+# DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_034_mj_w_obj.npz"
+# DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub3_largebox_035_mj_w_obj.npz"
 
 MOTION_FILES="${MOTION_FILES:-$DEFAULT_MOTION_FILES}"
 CONTACT_FILES="${CONTACT_FILES:-}"
@@ -56,7 +67,7 @@ if [[ -z "${WORKER_DEVICES+x}" ]]; then
     WORKER_DEVICES="cuda:0,cuda:1"
   fi
 fi
-NUM_EPOCHS="${NUM_EPOCHS:-200}"
+NUM_EPOCHS="${NUM_EPOCHS:-150}"
 STEPS_PER_EPOCH="${STEPS_PER_EPOCH:-10000}"
 MAX_SIM_STEPS_PER_EPOCH="${MAX_SIM_STEPS_PER_EPOCH:-}"
 # Optional one-time online bootstrap before epoch 0. Empty disables it.
@@ -114,7 +125,7 @@ OVERALL_NOISE_SCALE="${OVERALL_NOISE_SCALE:-0.0}"
 # expert action for reference conditions, executed action for hindsight actual
 # conditions.
 ROLLOUT_MODE="${ROLLOUT_MODE:-teacher_mix}"
-KEEP_RATIO="${KEEP_RATIO:-0.20}"
+KEEP_RATIO="${KEEP_RATIO:-0.00}"
 case "$ROLLOUT_MODE" in
   pure_student)
     EXPERT_PROB_START=0.0
@@ -122,7 +133,7 @@ case "$ROLLOUT_MODE" in
     EXPERT_PROB_DECAY=1.0
     ;;
   teacher_mix)
-    EXPERT_PROB_START="${EXPERT_PROB_START:-0.9}"
+    EXPERT_PROB_START="${EXPERT_PROB_START:-1.0}"
     EXPERT_PROB_END="${EXPERT_PROB_END:-0.2}"
     EXPERT_PROB_DECAY="${EXPERT_PROB_DECAY:-0.98}"
     ;;

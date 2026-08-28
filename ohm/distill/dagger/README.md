@@ -82,6 +82,14 @@ controls frequency; unless explicitly overridden,
 `EVAL_VIDEO_INTERVAL_EPOCHS` follows it so every periodic eval records one
 clip. Set `EVAL_VIDEO_INTERVAL_EPOCHS=0` for scalar evaluation only.
 
+DAgger keeps both `checkpoints/latest.ckpt` and `checkpoints/best.ckpt`.
+With periodic evaluation enabled, `best.ckpt` is selected lexicographically by
+pure-student closed-loop success rate, completion ratio, then mean return. If
+periodic evaluation is disabled, the fallback criterion is minimum training
+action MSE; the same metric is provisional until the first successful eval so
+the file exists from epoch 1. Offline DP3 distillation also writes `best.ckpt`,
+using its configured top-k monitor (normally minimum validation loss).
+
 Eval scalars are written into `dagger_log.jsonl`, `eval_metrics.jsonl`, and the
 configured TensorBoard/WandB backend. They include return, episode length,
 success/completion and termination rates, object translation/rotation error,

@@ -61,7 +61,7 @@ def _sanitize_log(log: dict) -> dict:
 
 
 class TrainDP3Workspace:
-    include_keys = ['global_step', 'epoch']
+    include_keys = ['global_step', 'epoch', 'best_checkpoint_value']
     exclude_keys = tuple()
 
     def __init__(self, cfg: OmegaConf, output_dir=None):
@@ -104,6 +104,9 @@ class TrainDP3Workspace:
         # configure training state
         self.global_step = 0
         self.epoch = 0
+        # Persisted in latest/best checkpoints so resumed training keeps the
+        # same validation criterion instead of accepting a worse first epoch.
+        self.best_checkpoint_value = None
 
     def run(self):
         cfg = copy.deepcopy(self.cfg)
@@ -341,6 +344,40 @@ class TrainDP3Workspace:
                     del mse
 
             step_log['test_mean_score'] = - train_loss
+
+            # Keep one stable best.ckpt in addition to latest.ckpt and the
+            # metric-named top-k file. The configured top-k monitor defines the
+            # criterion (OHM DP3 configs use minimum validation loss).
+            if cfg.checkpoint.save_ckpt and self.accelerator.is_main_process:
+                monitor_key = str(cfg.checkpoint.topk.monitor_key)
+                monitor_mode = str(cfg.checkpoint.topk.mode)
+                monitor_value = step_log.get(monitor_key)
+                if monitor_value is not None:
+                    monitor_value = float(monitor_value)
+                    previous_best = self.best_checkpoint_value
+                    improved = np.isfinite(monitor_value) and (
+                        previous_best is None
+                        or (
+                            monitor_value < float(previous_best)
+                            if monitor_mode == 'min'
+                            else monitor_value > float(previous_best)
+                        )
+                    )
+                    if improved:
+                        self.best_checkpoint_value = monitor_value
+                        best_path = pathlib.Path(self.output_dir).joinpath(
+                            'checkpoints', 'best.ckpt'
+                        )
+                        self.save_checkpoint(path=best_path)
+                        print(
+                            f"[Checkpoint] updated best.ckpt: "
+                            f"{monitor_key}={monitor_value:.8g} ({monitor_mode})"
+                        )
+                    step_log['best_checkpoint_updated'] = float(improved)
+                    step_log['best_checkpoint_value'] = float(
+                        self.best_checkpoint_value
+                    )
+                    step_log['best_checkpoint_metric'] = monitor_key
                 
             # checkpoint (only on main process)
             if (self.epoch % cfg.training.checkpoint_every) == 0 and cfg.checkpoint.save_ckpt and self.accelerator.is_main_process:
@@ -450,21 +487,8 @@ class TrainDP3Workspace:
     def get_checkpoint_path(self, tag='latest'):
         if tag=='latest':
             return pathlib.Path(self.output_dir).joinpath('checkpoints', f'{tag}.ckpt')
-        elif tag=='best': 
-            # the checkpoints are saved as format: epoch={}-test_mean_score={}.ckpt
-            # find the best checkpoint
-            checkpoint_dir = pathlib.Path(self.output_dir).joinpath('checkpoints')
-            all_checkpoints = os.listdir(checkpoint_dir)
-            best_ckpt = None
-            best_score = -1e10
-            for ckpt in all_checkpoints:
-                if 'latest' in ckpt:
-                    continue
-                score = float(ckpt.split('test_mean_score=')[1].split('.ckpt')[0])
-                if score > best_score:
-                    best_ckpt = ckpt
-                    best_score = score
-            return pathlib.Path(self.output_dir).joinpath('checkpoints', best_ckpt)
+        elif tag=='best':
+            return pathlib.Path(self.output_dir).joinpath('checkpoints', 'best.ckpt')
         else:
             raise NotImplementedError(f"tag {tag} not implemented")
             

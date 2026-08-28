@@ -29,6 +29,26 @@ from ohm.distill.dp3.dataset.base_dataset import BaseDataset
 from ohm.rl.utils.rotations import quat_error_magnitude
 
 
+def _closed_loop_checkpoint_rank(
+    evaluation: dict[str, Any],
+) -> tuple[float, float, float] | None:
+    """Rank a successful pure-student eval for best-checkpoint selection."""
+
+    if float(evaluation.get("eval/failed", 0.0) or 0.0) != 0.0:
+        return None
+    keys = (
+        "eval/success_rate",
+        "eval/completion_ratio",
+        "eval/mean_return",
+    )
+    if any(key not in evaluation for key in keys):
+        return None
+    values = tuple(float(evaluation[key]) for key in keys)
+    if not all(np.isfinite(value) for value in values):
+        return None
+    return values
+
+
 class DAggerTrainer:
     """Collect mixture-policy states and train a goal-conditioned student.
 
@@ -985,6 +1005,58 @@ class DAggerTrainer:
             for key, value in initial_obs.items()
         }
 
+        # Evaluate every source motion with the same episode quota.  The old
+        # implementation stopped after the first ``eval_num_episodes``
+        # termination events across the whole vector, so environments that
+        # failed quickly could reset and be counted repeatedly while slower
+        # sequences were under-represented.  MultiMotion keeps source ownership
+        # fixed through ``fixed_motion_ids``; freeze that routing for the whole
+        # eval and derive one equal quota per source sequence.
+        motion_command = env.command_manager.get_state("motion_command")
+        eval_sequence_ids = getattr(motion_command, "fixed_motion_ids", None)
+        if not isinstance(eval_sequence_ids, torch.Tensor):
+            eval_sequence_ids = getattr(motion_command, "motion_ids", None)
+        if not isinstance(eval_sequence_ids, torch.Tensor):
+            raise RuntimeError(
+                "Balanced DAgGER eval requires per-environment motion_ids"
+            )
+        eval_sequence_ids = eval_sequence_ids.to(
+            device=self.device, dtype=torch.long
+        ).clone()
+        if eval_sequence_ids.shape != (env.num_envs,):
+            raise RuntimeError(
+                "Balanced DAgGER eval expected motion_ids with shape "
+                f"[{env.num_envs}], got {tuple(eval_sequence_ids.shape)}"
+            )
+        motion_library = getattr(motion_command, "motion", None)
+        num_sequences = int(
+            getattr(
+                motion_library,
+                "num_motions",
+                int(eval_sequence_ids.max().item()) + 1,
+            )
+        )
+        if num_sequences <= 0:
+            raise RuntimeError("Balanced DAgGER eval found no motion sequences")
+        sequence_env_counts = torch.bincount(
+            eval_sequence_ids, minlength=num_sequences
+        )
+        missing_sequences = (sequence_env_counts == 0).nonzero(
+            as_tuple=False
+        ).flatten()
+        if missing_sequences.numel() > 0:
+            raise RuntimeError(
+                "Balanced DAgGER eval requires at least one environment per "
+                "sequence; missing sequence ids "
+                f"{missing_sequences.detach().cpu().tolist()}"
+            )
+        requested_episodes = int(self.cfg.eval_num_episodes)
+        episodes_per_sequence = max(
+            1, int(np.ceil(requested_episodes / num_sequences))
+        )
+        target_episodes = episodes_per_sequence * num_sequences
+        sequence_episode_counts = [0 for _ in range(num_sequences)]
+
         current_rewards = torch.zeros(env.num_envs, device=self.device)
         current_lengths = torch.zeros(env.num_envs, dtype=torch.long, device=self.device)
         reference_lengths = (motion_ends - episode_start_steps).clamp_min(1)
@@ -995,11 +1067,29 @@ class DAggerTrainer:
         episode_reference_lengths: list[int] = []
         episode_success: list[float] = []
         reason_counts = {"bad_tracking": 0, "timeout": 0, "motion_end": 0}
-
+        sequence_rewards: list[list[float]] = [
+            [] for _ in range(num_sequences)
+        ]
+        sequence_lengths: list[list[int]] = [
+            [] for _ in range(num_sequences)
+        ]
+        sequence_reference_lengths: list[list[int]] = [
+            [] for _ in range(num_sequences)
+        ]
+        sequence_success: list[list[float]] = [
+            [] for _ in range(num_sequences)
+        ]
+        sequence_reason_counts = [
+            {"bad_tracking": 0, "timeout": 0, "motion_end": 0}
+            for _ in range(num_sequences)
+        ]
         video_started = self._maybe_start_video(epoch, eval_video=True)
         max_motion_length = int((motion_ends - episode_start_steps).max().item())
-        target_episodes = int(self.cfg.eval_num_episodes)
-        max_steps = max_motion_length * max(2, int(np.ceil(target_episodes / env.num_envs)) + 1)
+        required_waves = max(
+            int(np.ceil(episodes_per_sequence / int(env_count.item())))
+            for env_count in sequence_env_counts
+        )
+        max_steps = max_motion_length * max(2, required_waves + 1)
 
         error_name_map = {
             "motion/error_object_pos": "object_translation_error",
@@ -1029,7 +1119,6 @@ class DAggerTrainer:
                     [obs_history[key][:, 1:], value.unsqueeze(1)], dim=1
                 )
 
-            motion_command = env.command_manager.get_state("motion_command")
             motion_command.update_metrics()
             step_metrics: dict[str, torch.Tensor] = {}
             if all(
@@ -1082,10 +1171,12 @@ class DAggerTrainer:
                 timeouts = extras.get("time_outs")
                 for env_id_tensor in completed_ids:
                     env_id = int(env_id_tensor.item())
-                    # Keep exactly eval_num_episodes in the reported metrics.
-                    # When a clip is being recorded, later completed episodes
-                    # still reset normally but are not added to the score.
-                    if len(episode_rewards) < target_episodes:
+                    sequence_id = int(eval_sequence_ids[env_id].item())
+                    # Accept exactly the same number of episodes from every
+                    # source sequence.  Once a fast-failing sequence fills its
+                    # quota, its later resets continue normally but do not
+                    # displace episodes from slower sequences in the score.
+                    if sequence_episode_counts[sequence_id] < episodes_per_sequence:
                         if bool(dones[env_id].item()):
                             is_timeout = (
                                 isinstance(timeouts, torch.Tensor)
@@ -1095,12 +1186,22 @@ class DAggerTrainer:
                         else:
                             reason = "motion_end"
                         reason_counts[reason] += 1
+                        sequence_reason_counts[sequence_id][reason] += 1
                         length = int(current_lengths[env_id].item())
                         reference_length = int(reference_lengths[env_id].item())
-                        episode_rewards.append(float(current_rewards[env_id].item()))
+                        reward = float(current_rewards[env_id].item())
+                        success = float(reason == "motion_end")
+                        episode_rewards.append(reward)
                         episode_lengths.append(length)
                         episode_reference_lengths.append(reference_length)
-                        episode_success.append(float(reason == "motion_end"))
+                        episode_success.append(success)
+                        sequence_rewards[sequence_id].append(reward)
+                        sequence_lengths[sequence_id].append(length)
+                        sequence_reference_lengths[sequence_id].append(
+                            reference_length
+                        )
+                        sequence_success[sequence_id].append(success)
+                        sequence_episode_counts[sequence_id] += 1
                         for key, values in metric_sums.items():
                             values_for_episode = float(values[env_id].item()) / max(length, 1)
                             episode_metric_values[key].append(values_for_episode)
@@ -1133,10 +1234,24 @@ class DAggerTrainer:
                     and recorder is not None
                     and recorder.is_recording
                 )
-                if len(episode_rewards) >= target_episodes and not recording_for_video:
+                quotas_filled = all(
+                    count >= episodes_per_sequence
+                    for count in sequence_episode_counts
+                )
+                if quotas_filled and not recording_for_video:
                     break
 
         video_path = self._finish_video(epoch, video_started, eval_video=True)
+        if any(
+            count < episodes_per_sequence
+            for count in sequence_episode_counts
+        ):
+            raise RuntimeError(
+                "Balanced DAgGER eval exhausted its simulation-step budget "
+                "before every sequence reached its quota: "
+                f"quota={episodes_per_sequence}, "
+                f"counts={sequence_episode_counts}, max_steps={max_steps}"
+            )
         num_episodes = len(episode_rewards)
         result: dict[str, float | int | str | None] = {
             "eval/episodes": num_episodes,
@@ -1153,6 +1268,11 @@ class DAggerTrainer:
             "eval/epoch": int(epoch),
             "eval/trajectory_randomization": 0.0,
             "eval/trajectory_validation": 0.0,
+            "eval/sequence_balanced": 1.0,
+            "eval/num_sequences": num_sequences,
+            "eval/requested_episodes": requested_episodes,
+            "eval/episodes_per_sequence": episodes_per_sequence,
+            "eval/target_episodes": target_episodes,
         }
         for key, values in episode_metric_values.items():
             if not values or key not in error_name_map:
@@ -1160,6 +1280,64 @@ class DAggerTrainer:
             name = error_name_map[key]
             result[f"eval/{name}_mean"] = float(np.mean(values))
             result[f"eval/{name}_p95"] = float(np.percentile(values, 95))
+        sequence_summaries: list[dict[str, float | int]] = []
+        for sequence_id in range(num_sequences):
+            count = sequence_episode_counts[sequence_id]
+            lengths = sequence_lengths[sequence_id]
+            reference = sequence_reference_lengths[sequence_id]
+            rewards = sequence_rewards[sequence_id]
+            successes = sequence_success[sequence_id]
+            reasons = sequence_reason_counts[sequence_id]
+            completion_ratio = (
+                float(
+                    np.mean(
+                        [
+                            length / max(reference_length, 1)
+                            for length, reference_length in zip(
+                                lengths, reference, strict=True
+                            )
+                        ]
+                    )
+                )
+                if lengths
+                else 0.0
+            )
+            sequence_summaries.append(
+                {
+                    "sequence_id": sequence_id,
+                    "episodes": count,
+                    "success_rate": (
+                        float(np.mean(successes)) if successes else 0.0
+                    ),
+                    "completion_ratio": completion_ratio,
+                    "mean_return": (
+                        float(np.mean(rewards)) if rewards else 0.0
+                    ),
+                    "mean_episode_length": (
+                        float(np.mean(lengths)) if lengths else 0.0
+                    ),
+                    "bad_tracking_rate": (
+                        reasons["bad_tracking"] / max(count, 1)
+                    ),
+                    "timeout_rate": reasons["timeout"] / max(count, 1),
+                    "motion_end_rate": (
+                        reasons["motion_end"] / max(count, 1)
+                    ),
+                }
+            )
+        sequence_summaries.sort(
+            key=lambda summary: (
+                float(summary["completion_ratio"]),
+                float(summary["success_rate"]),
+                float(summary["mean_episode_length"]),
+                float(summary["mean_return"]),
+                int(summary["sequence_id"]),
+            )
+        )
+        for rank, summary in enumerate(sequence_summaries[:3], start=1):
+            prefix = f"eval/worst_sequence_{rank}"
+            for name, value in summary.items():
+                result[f"{prefix}/{name}"] = value
         if video_path:
             result["eval/video_path"] = video_path
 
@@ -1186,6 +1364,8 @@ class DAggerTrainer:
 
     def train(self) -> None:
         epoch_budget = int(self.cfg.num_epochs)
+        best_eval_rank: tuple[float, float, float] | None = None
+        best_train_action_mse: float | None = None
         print(f"[DAgger] training epoch budget: {epoch_budget}", flush=True)
         try:
             prefilled = self.prefill_from_bc()
@@ -1311,6 +1491,81 @@ class DAggerTrainer:
                             "eval/failed": 1.0,
                             "eval/error": error,
                         }
+
+                # Prefer independent closed-loop student performance. Training
+                # action MSE is used only before the first successful eval, or
+                # as the permanent fallback when periodic eval is disabled.
+                best_checkpoint_updated = False
+                if eval_interval > 0:
+                    current_rank = _closed_loop_checkpoint_rank(evaluation)
+                    if current_rank is not None and (
+                        best_eval_rank is None or current_rank > best_eval_rank
+                    ):
+                        best_eval_rank = current_rank
+                        self._save(epoch=epoch, name="best.ckpt")
+                        best_checkpoint_updated = True
+                    if best_eval_rank is not None:
+                        evaluation.update(
+                            {
+                                "best_checkpoint/metric": (
+                                    "eval_success_rate,completion_ratio,mean_return"
+                                ),
+                                "best_checkpoint/success_rate": best_eval_rank[0],
+                                "best_checkpoint/completion_ratio": best_eval_rank[1],
+                                "best_checkpoint/mean_return": best_eval_rank[2],
+                            }
+                        )
+                    else:
+                        # Guarantee best.ckpt exists before the first periodic
+                        # eval (or while eval is transiently failing). The first
+                        # successful closed-loop eval always supersedes this
+                        # provisional training-loss selection.
+                        action_mse_value = update.get(
+                            "train_action_mse_error", update.get("action_mse")
+                        )
+                        if action_mse_value is not None:
+                            action_mse = float(action_mse_value)
+                            if np.isfinite(action_mse) and (
+                                best_train_action_mse is None
+                                or action_mse < best_train_action_mse
+                            ):
+                                best_train_action_mse = action_mse
+                                self._save(epoch=epoch, name="best.ckpt")
+                                best_checkpoint_updated = True
+                            if best_train_action_mse is not None:
+                                evaluation.update(
+                                    {
+                                        "best_checkpoint/metric": (
+                                            "train_action_mse_error_provisional"
+                                        ),
+                                        "best_checkpoint/value": (
+                                            best_train_action_mse
+                                        ),
+                                    }
+                                )
+                else:
+                    action_mse_value = update.get(
+                        "train_action_mse_error", update.get("action_mse")
+                    )
+                    if action_mse_value is not None:
+                        action_mse = float(action_mse_value)
+                        if np.isfinite(action_mse) and (
+                            best_train_action_mse is None
+                            or action_mse < best_train_action_mse
+                        ):
+                            best_train_action_mse = action_mse
+                            self._save(epoch=epoch, name="best.ckpt")
+                            best_checkpoint_updated = True
+                        if best_train_action_mse is not None:
+                            update.update(
+                                {
+                                    "best_checkpoint/metric": "train_action_mse_error",
+                                    "best_checkpoint/value": best_train_action_mse,
+                                }
+                            )
+                (evaluation if eval_interval > 0 else update)[
+                    "best_checkpoint/updated"
+                ] = float(best_checkpoint_updated)
                 finish_round(
                     phase="epoch",
                     epoch=epoch,
