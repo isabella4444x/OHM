@@ -59,7 +59,7 @@ DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub8_l
 MOTION_FILES="${MOTION_FILES:-$DEFAULT_MOTION_FILES}"
 CONTACT_FILES="${CONTACT_FILES:-}"
 # sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr
-DATASET_NAME="${DATASET_NAME:-sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr_dynamics}"
+DATASET_NAME="${DATASET_NAME:-sub7_8_largebox_10trajs_multi_w_hands_contact_traj_dr_dynamics_d435}"
 export OHM_DP3_DATA="${OHM_DP3_DATA:-$PROJECT_ROOT/data/collect/processed/$DATASET_NAME/data.tar}"
 export OHM_DP3_CACHE="${OHM_DP3_CACHE:-$PROJECT_ROOT/data/collect/processed/.ohm_dp3_cache_$DATASET_NAME}"
 
@@ -79,7 +79,7 @@ MAX_SIM_STEPS_PER_EPOCH="${MAX_SIM_STEPS_PER_EPOCH:-}"
 COLLECT_STEPS_BEFORE_TRAINING="${COLLECT_STEPS_BEFORE_TRAINING:-}"
 BATCH_SIZE="${BATCH_SIZE:-32}"
 STUDENT_LR="${STUDENT_LR:-8.0e-5}"
-CHECKPOINT_EVERY_EPOCHS="${CHECKPOINT_EVERY_EPOCHS:-20}"
+CHECKPOINT_EVERY_EPOCHS="${CHECKPOINT_EVERY_EPOCHS:-40}"
 SEED="${SEED:-42}"
 BUFFER_CAPACITY="${BUFFER_CAPACITY:-100000}"
 # Training-data mode is independent of rollout mode:
@@ -129,7 +129,7 @@ OVERALL_NOISE_SCALE="${OVERALL_NOISE_SCALE:-0.0}"
 # for complete episodes. The saved target depends on the condition contract:
 # expert action for reference conditions, executed action for hindsight actual
 # conditions.
-ROLLOUT_MODE="${ROLLOUT_MODE:-teacher_mix}"
+ROLLOUT_MODE="${ROLLOUT_MODE:-half_half}"
 KEEP_RATIO="${KEEP_RATIO:-0.00}"
 case "$ROLLOUT_MODE" in
   pure_student)
@@ -157,7 +157,7 @@ esac
 USE_TAKEOVER="${USE_TAKEOVER:-False}"
 TAKEOVER_MAX_PREFIX_STEPS="${TAKEOVER_MAX_PREFIX_STEPS:-}"
 DEVICE="${DEVICE:-cuda:0}"
-USE_D435_CAMERA="${USE_D435_CAMERA:-False}"
+USE_D435_CAMERA="${USE_D435_CAMERA:-True}"
 HEADLESS="${HEADLESS:-True}"
 DRY_RUN="${DRY_RUN:-False}"
 
@@ -170,7 +170,7 @@ OBJECT_CONDITION_TIMESTEP_OFFSET="${OBJECT_CONDITION_TIMESTEP_OFFSET:-1}"
 # True: Stage-2 Vid2Dex-style hindsight relabeling. Rollout inference still
 # uses the reference motion condition, while replay pairs actual
 # object(t+offset) with the action that was really executed at t.
-USE_ACTUAL_OBJECT_CONDITION="${USE_ACTUAL_OBJECT_CONDITION:-True}"
+USE_ACTUAL_OBJECT_CONDITION="${USE_ACTUAL_OBJECT_CONDITION:-False}"
 ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-2.5}"
 VIEWER_ENABLE_TRACKING="${VIEWER_ENABLE_TRACKING:-True}"
 OUTPUT_DIR="${OUTPUT_DIR:-logs/dagger/$(date +%Y.%m.%d/%H.%M.%S)_largebox_dp3_multi_dagger}"

@@ -19,11 +19,28 @@
   },
   "methods": {
     "dagger_student": {
-      "checkpoint": "../logs/dagger/2026.08.25/11.42.59_largebox_dp3_multi_dagger/checkpoints/best.ckpt"
+      "checkpoint": "../logs/dagger/2026.08.28/12.53.16_largebox_dp3_multi_dagger/checkpoints/best.ckpt"
     }
   },
   "groups": {
     "largebox_seen": [
+      {
+        "name": "sub7_8",
+        "motion_files": [
+          "../data/retargeting/converted_res/object_interaction/sub7_largebox_042_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub7_largebox_043_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub7_largebox_045_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub7_largebox_046_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub7_largebox_047_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub8_largebox_042_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub8_largebox_043_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub8_largebox_045_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub8_largebox_046_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub8_largebox_047_mj_w_obj.npz"
+        ]
+      }
+    ],
+    "largebox_unseen": [
       {
         "name": "sub3_003_004_005",
         "motion_files": [

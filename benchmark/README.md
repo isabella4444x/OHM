@@ -9,15 +9,31 @@ offline recomputation:
   rebuilds per-episode, per-source, per-method, and per-group metrics from the
   saved traces.
 
+The result layout follows vid2dex. The primary metrics are exposed at every
+comparison level:
+
+- `summary.mean_pre_termination_length` and
+  `summary.mean_pre_termination_ratio` aggregate all benchmark episodes;
+- `group_summaries.<group>` contains the same aggregate per manifest group;
+- `method_summaries.<method>` contains the same aggregate per method;
+- `results.<method/group/case>.benchmark_metrics` contains
+  `benchmark/mean_pre_termination_length` and
+  `benchmark/mean_pre_termination_ratio` for one case.
+
+`pre_termination_length` is the number of valid rollout steps strictly before
+the first offline termination step. `pre_termination_ratio` is that value
+divided by the corresponding rollout/reference length. Raw rollout length is
+kept separate and is never substituted for pre-termination length.
+
 The raw trace contains rewards and episode boundaries plus a compact core set:
 robot height/tilt, task-object pose error, desired-vs-actual contact mismatch,
 one action-smoothness signal, and optional reference-tracking diagnostics.
-Rotations are stored in radians. Existing eval behavior is unchanged unless
-`BENCHMARK_RAW_NPZ` (or `--benchmark-raw-npz`) is provided.
+Rotations are stored in radians. The simulator setup, student inference loop,
+and raw-trace capture all live in `benchmark_dp3.py`.
 
 ## Run
 
-Use the same environment as `scripts/distill/run_eval_distill_multi.sh`:
+Use the OHM simulation environment:
 
 ```bash
 cd /root/OHM
@@ -31,11 +47,28 @@ python benchmark/benchmark_dp3.py run \
   --num-workers 4
 ```
 
-`CUDA_VISIBLE_DEVICES` is set per worker and the evaluator sees its assigned GPU
-as `cuda:0`. `--num-workers` defaults to the number of distinct GPU ids.
-Jobs assigned to the same physical GPU are serialized even when more workers
-are requested, preventing accidental same-GPU simulator overlap.
-`--resume` skips jobs with both raw and metrics outputs already present.
+To record videos in the same style as vid2dex, add the run-level video flags:
+
+```bash
+python benchmark/benchmark_dp3.py run \
+  --manifest benchmark/benchmark_manifest.json \
+  --output-dir runs/benchmark/dagger_best_video \
+  --gpus 0,1 \
+  --num-workers 2 \
+  --video \
+  --video-length 500 \
+  --video-interval 1
+```
+
+Every manifest case records into its own `<job_output>/videos/` directory, for
+example `dagger_student/largebox_seen/sub7_8/videos/`. Headless video recording
+is supported. `--no-video` explicitly overrides `video_enabled: true` from the
+manifest.
+
+`CUDA_VISIBLE_DEVICES` is set per worker and each worker sees its assigned GPU
+as `cuda:0`. `--num-workers` defaults to the number of listed GPU ids. Each
+worker also gets a distinct OHM URDF-to-USD cache namespace, preventing
+concurrent Isaac Sim startup from racing on generated USD files.
 
 On a busy machine, validate all paths and generated job environments without
 starting Isaac Sim:
@@ -49,10 +82,10 @@ python3 benchmark/benchmark_dp3.py run \
 
 The manifest defines methods and groups. A job is the Cartesian product of
 selected methods and cases. `defaults.env`, `methods.<name>.env`, and each
-case's `env` are merged in that order. Common lowercase keys such as
-`num_envs`, `randomization_mode`, and `video_enabled` map to the corresponding
-variables in `run_eval_distill_multi.sh`; uppercase environment names are also
-accepted. `extra_args` are passed to `eval_distill.py` through the shell script.
+case's `env` are merged in that order. Common keys include `num_envs`,
+`num_eval_steps`, `randomization_mode`, `video_enabled`, object/robot asset
+paths, and contact settings. `extra_args` are appended directly to the local
+OHM experiment configuration parsed inside each benchmark worker.
 
 To evaluate one checkpoint without editing the manifest, select one method and
 override it:

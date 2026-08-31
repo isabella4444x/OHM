@@ -23,6 +23,19 @@ class RecomputeTest(unittest.TestCase):
         self.assertTrue(enabled.use_contact_mismatch_terminate)
         self.assertFalse(disabled.use_contact_mismatch_terminate)
 
+    def test_video_cli_matches_vid2dex_style(self) -> None:
+        args = build_parser().parse_args([
+            "run",
+            "--manifest", "manifest.json",
+            "--output-dir", "output",
+            "--video",
+            "--video-length", "120",
+            "--video-interval", "5",
+        ])
+        self.assertTrue(args.video)
+        self.assertEqual(args.video_length, 120)
+        self.assertEqual(args.video_interval, 5)
+
     def _write_raw(self, path: Path) -> None:
         shape = (5, 1)
         zeros = np.zeros(shape, dtype=np.float32)
@@ -87,12 +100,13 @@ class RecomputeTest(unittest.TestCase):
             )
         self.assertEqual(strict["summary"]["success_rate"], 0.0)
         self.assertEqual(default_profile["summary"]["success_rate"], 1.0)
-        self.assertAlmostEqual(strict["summary"]["mean_completion_ratio"], 0.4)
+        self.assertAlmostEqual(strict["summary"]["mean_pre_termination_length"], 2.0)
+        self.assertAlmostEqual(strict["summary"]["mean_pre_termination_ratio"], 0.4)
         self.assertEqual(relaxed["summary"]["success_rate"], 1.0)
         self.assertEqual(consecutive["summary"]["success_rate"], 1.0)
         self.assertEqual(relaxed["by_source"]["7"]["episodes"], 1)
         self.assertAlmostEqual(
-            relaxed["summary"]["mean_action_delta_rms_before_failure"], 0.05
+            relaxed["summary"]["mean_action_delta_rms_before_termination"], 0.05
         )
 
     def test_contact_mismatch_can_terminate_offline(self) -> None:
@@ -111,9 +125,10 @@ class RecomputeTest(unittest.TestCase):
                 False,
             )
         episode = result["episodes"][0]
-        self.assertEqual(episode["failure_step"], 3)
+        self.assertEqual(episode["first_termination_step"], 3)
         self.assertEqual(episode["termination_reason"], "contact_mismatch")
-        self.assertAlmostEqual(episode["completion_ratio"], 0.6)
+        self.assertEqual(episode["pre_termination_length"], 3)
+        self.assertAlmostEqual(episode["pre_termination_ratio"], 0.6)
 
     def test_jobs_are_distributed_across_gpus(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -141,9 +156,15 @@ class RecomputeTest(unittest.TestCase):
                 output_dir=str(root / "output"),
                 num_envs=None,
                 num_eval_steps=None,
+                video=True,
+                video_length=120,
+                video_interval=5,
             )
             _, jobs = build_jobs(args)
         self.assertEqual([job.gpu for job in jobs], ["2", "5"])
+        self.assertTrue(all(job.options["video_enabled"] for job in jobs))
+        self.assertTrue(all(job.options["video_length"] == 120 for job in jobs))
+        self.assertTrue(all(job.options["video_interval"] == 5 for job in jobs))
 
     def test_recompute_command_writes_aggregate(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -189,8 +210,19 @@ class RecomputeTest(unittest.TestCase):
             )
             self.assertEqual(command_recompute(args), 0)
             recomputed = json.loads(output_path.read_text(encoding="utf-8"))
-        self.assertEqual(recomputed["summary"]["completed_episodes"], 1)
-        self.assertEqual(recomputed["summary"]["success_rate"], 0.0)
+        self.assertEqual(recomputed["summary"]["total_benchmark_episodes"], 1)
+        self.assertAlmostEqual(recomputed["summary"]["mean_pre_termination_length"], 2.0)
+        self.assertAlmostEqual(recomputed["summary"]["mean_pre_termination_ratio"], 0.4)
+        self.assertIn("seen", recomputed["group_summaries"])
+        result = recomputed["results"]["student/seen/a"]
+        self.assertAlmostEqual(
+            result["benchmark_metrics"]["benchmark/mean_pre_termination_length"],
+            2.0,
+        )
+        self.assertAlmostEqual(
+            result["benchmark_metrics"]["benchmark/mean_pre_termination_ratio"],
+            0.4,
+        )
 
 
 if __name__ == "__main__":
