@@ -56,18 +56,77 @@ PARALLEL_SAVE_DIRS = {
 }
 
 
-def find_files(data_dir: Path, data_format: str, object_name: str | None = None):
+def _input_extension(data_format: str) -> str:
+    """Return the on-disk motion extension for a configured data format."""
+    return {
+        "lafan": ".npy",
+        "smplh": ".pt",
+        "mocap": ".npy",
+        "smplx": ".npz",
+    }.get(data_format, ".npz")
+
+
+def _find_files_from_list(
+    data_dir: Path,
+    data_format: str,
+    file_list: list[str],
+    skip_error: bool,
+) -> list[str]:
+    """Resolve an ordered CLI list of sequence names against ``data_dir``."""
+    extension = _input_extension(data_format)
+    files: list[str] = []
+    missing: list[Path] = []
+    seen: set[Path] = set()
+
+    for entry in file_list:
+        entry = entry.strip().rstrip(",").strip("\"'")
+        if not entry:
+            continue
+        listed_path = Path(entry)
+        if listed_path.suffix != extension:
+            listed_path = listed_path.with_suffix(extension)
+        candidate = listed_path if listed_path.is_absolute() else data_dir / listed_path
+        candidate = candidate.resolve()
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if not candidate.is_file():
+            missing.append(candidate)
+            continue
+        files.append(str(candidate))
+
+    if missing:
+        message = "\n".join(f"  - {path}" for path in missing)
+        if not skip_error:
+            raise FileNotFoundError(f"{len(missing)} inputs from --file-list are missing:\n{message}")
+        print(f"Skipping {len(missing)} missing inputs from --file-list:\n{message}")
+
+    return files
+
+
+def find_files(
+    data_dir: Path,
+    data_format: str,
+    object_name: str | None = None,
+    file_list: list[str] | None = None,
+    skip_error: bool = False,
+):
     """Find files based on data format.
 
     Args:
         data_dir: Directory to search for files
         data_format: Data format ("lafan", "smplh", "mocap")
         object_name: Optional object name to filter files (for smplh format)
+        file_list: Optional sequence-name list resolved relative to data_dir
+        skip_error: Whether missing entries in file_list should be skipped
 
     Returns:
         Sorted list of file paths
     """
     data_dir = Path(data_dir)
+
+    if file_list:
+        return _find_files_from_list(data_dir, data_format, file_list, skip_error)
 
     if data_format == "lafan":
         # LAFAN: .npy files in root directory
@@ -160,6 +219,7 @@ def process_single_task(args):
         task_config,
         retargeter,
         augmentation,
+        overwrite,
     ) = args
 
     os.makedirs(save_dir, exist_ok=True)
@@ -200,6 +260,10 @@ def process_single_task(args):
         object_poses = object_poses_original.copy()
         aug_name = aug_config["name"]
         file_name = f"{save_dir}/{task_name}_{aug_name}.npz"
+
+        if not overwrite and Path(file_name).exists():
+            print(f"  Skipping existing output: {file_name}")
+            continue
 
         print(f"  Processing augmentation: {aug_name}")
 
@@ -282,10 +346,6 @@ def process_single_task(args):
                 task_name,
             )
 
-        # Check if file exists and skip retargeting if it does (after setting up conditions)
-        if Path.exists(Path(file_name)):
-            continue
-
         # Retarget motion
         retargeted_motions, _, _, _ = retargeter.retarget_motion(
             human_joint_motions=human_joints,
@@ -299,6 +359,31 @@ def process_single_task(args):
             original=(k == 0),
             dest_res_path=file_name,
         )
+
+
+def expected_output_paths(
+    file_path: str,
+    save_dir: Path,
+    task_type: str,
+    augmentation: bool,
+) -> list[Path]:
+    """Return all outputs that make an input task complete."""
+    path = Path(file_path)
+    task_name = path.parent.stem if task_type == "climbing" else path.stem
+    names = generate_augmentation_configs(task_type, augmentation)
+    return [save_dir / f"{task_name}_{item['name']}.npz" for item in names]
+
+
+def filter_completed_files(
+    files: list[str], save_dir: Path, task_type: str, augmentation: bool
+) -> tuple[list[str], int]:
+    """Remove inputs for which every expected destination already exists."""
+    pending = [
+        file_path
+        for file_path in files
+        if not all(path.exists() for path in expected_output_paths(file_path, save_dir, task_type, augmentation))
+    ]
+    return pending, len(files) - len(pending)
 
 
 def main(cfg: ParallelRetargetingConfig) -> None:
@@ -327,10 +412,17 @@ def main(cfg: ParallelRetargetingConfig) -> None:
         cfg.motion_data_config = MotionDataConfig(data_format=data_format, robot_type=robot)
 
     if task_type == "robot_only":
-        files = find_files(data_dir, data_format)
+        files = find_files(data_dir, data_format, file_list=cfg.file_list, skip_error=cfg.skip_error)
     else:
-        files = find_files(data_dir, data_format, cfg.task_config.object_name)
+        files = find_files(
+            data_dir, data_format, cfg.task_config.object_name, file_list=cfg.file_list, skip_error=cfg.skip_error
+        )
     print(f"Found {len(files)} files for task type: {task_type}")
+
+    if not cfg.overwrite:
+        files, skipped_existing = filter_completed_files(files, save_dir, task_type, cfg.augmentation)
+        print(f"Skipping {skipped_existing} tasks with complete existing outputs")
+        print(f"Pending tasks: {len(files)}")
 
     # Pass configs to worker processes
     process_args = [
@@ -344,6 +436,7 @@ def main(cfg: ParallelRetargetingConfig) -> None:
             cfg.task_config,
             cfg.retargeter,
             cfg.augmentation,
+            cfg.overwrite,
         )
         for file_path in files
     ]
@@ -374,6 +467,9 @@ def main(cfg: ParallelRetargetingConfig) -> None:
 
                 traceback.print_exc()
                 failed += 1
+
+    if failed and not cfg.skip_error:
+        raise RuntimeError(f"{failed} retargeting tasks failed; rerun with --skip-error to continue past failures")
 
     end_time = time.time()
 

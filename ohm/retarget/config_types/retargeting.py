@@ -80,3 +80,12 @@ class ParallelRetargetingConfig(RetargetingConfig):
 
     max_workers: int | None = None
     """Maximum number of parallel workers. Auto-determined if None."""
+
+    file_list: list[str] = field(default_factory=list)
+    """Optional sequence-name list to process instead of scanning data_dir."""
+
+    overwrite: bool = False
+    """Recompute outputs even when the destination files already exist."""
+
+    skip_error: bool = False
+    """Skip missing inputs and failed tasks instead of failing the batch."""

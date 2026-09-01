@@ -8,8 +8,8 @@ No shell script or external evaluator process is invoked.
 /root/.holosoma_deps/miniconda3/envs/hssim/bin/python \
   benchmark/benchmark_dp3.py run \
   --manifest benchmark/benchmark_manifest.json \
-  --output-dir results/benchmark/0901_pure_dagger_2 \
-  --gpus 0,1 \
+  --output-dir results/benchmark/0901_pure_distill \
+  --gpus 0 \
   --num-workers 2 \
   --video \
   --video-length 500 \
@@ -31,6 +31,7 @@ import os
 import random
 import sys
 import tarfile
+import termios
 import time
 import traceback
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
@@ -91,6 +92,52 @@ DEFAULT_ROBOT_PC_PATH = Path("assets/robots/g1/main_mesh_collision_halfspherehan
 
 
 OmegaConf.register_new_resolver("eval", eval, replace=True)
+
+
+@dataclass
+class _TerminalSnapshot:
+    fd: int
+    attributes: list[Any]
+
+
+def _capture_terminal_state(fd: int | None = None) -> _TerminalSnapshot | None:
+    """Duplicate a TTY fd and remember its exact pre-benchmark attributes."""
+    candidates: list[int] = []
+    if fd is not None:
+        candidates.append(fd)
+    else:
+        for stream in (sys.stdin, sys.stdout, sys.stderr):
+            try:
+                candidates.append(stream.fileno())
+            except (AttributeError, OSError, ValueError):
+                continue
+    for candidate in candidates:
+        try:
+            if not os.isatty(candidate):
+                continue
+            duplicate = os.dup(candidate)
+            try:
+                return _TerminalSnapshot(duplicate, termios.tcgetattr(duplicate))
+            except BaseException:
+                os.close(duplicate)
+        except (OSError, termios.error):
+            continue
+    return None
+
+
+def _restore_terminal_state(snapshot: _TerminalSnapshot | None) -> None:
+    """Restore a captured TTY without hiding the benchmark's real exit status."""
+    if snapshot is None:
+        return
+    try:
+        termios.tcsetattr(snapshot.fd, termios.TCSANOW, snapshot.attributes)
+    except (OSError, termios.error) as error:
+        print(f"[WARN] Failed to restore terminal state: {error}", file=sys.stderr)
+    finally:
+        try:
+            os.close(snapshot.fd)
+        except OSError:
+            pass
 
 
 def _parse_bool(value: str | bool) -> bool:
@@ -3189,6 +3236,34 @@ def benchmark_worker(job: Job, thresholds: Thresholds, include_partial: bool, re
         }))
 
 
+def _shutdown_worker_processes(
+    processes: dict[str, multiprocessing.Process],
+    *,
+    terminate_timeout_s: float = 5.0,
+) -> None:
+    """Reap all workers and stop any that outlive the parent run loop."""
+    lingering = {
+        key: process for key, process in processes.items() if process.is_alive()
+    }
+    if lingering:
+        print(
+            "[cleanup] stopping lingering benchmark workers: "
+            + ", ".join(
+                f"{key}(pid={process.pid})" for key, process in lingering.items()
+            ),
+            file=sys.stderr,
+        )
+        for process in lingering.values():
+            process.terminate()
+    for process in processes.values():
+        process.join(timeout=terminate_timeout_s)
+    stubborn = [process for process in processes.values() if process.is_alive()]
+    for process in stubborn:
+        process.kill()
+    for process in stubborn:
+        process.join(timeout=terminate_timeout_s)
+
+
 def _thresholds_from_args(args: argparse.Namespace) -> Thresholds:
     return Thresholds(
         nan_terminate=args.nan_terminate,
@@ -3255,61 +3330,73 @@ def command_run(args: argparse.Namespace) -> int:
     job_by_key = {job.key: job for job in jobs}
     results: list[dict[str, Any]] = []
     completed: set[str] = set()
-    while len(completed) < len(jobs):
-        while len(active) < worker_limit:
-            try:
-                job = next(pending)
-            except StopIteration:
-                break
-            process = multiprocessing.Process(
-                target=benchmark_worker,
-                args=(job, thresholds, args.include_partial, result_queue),
-                name=f"benchmark-{job.index}",
-            )
-            process.start()
-            active[job.key] = process
-            print(f"[start] {job.key} physical_gpu={job.gpu} pid={process.pid}")
-        try:
-            key, result = result_queue.get(timeout=1.0)
-            if key not in completed:
-                completed.add(key)
-                results.append(result)
-                print(f"[{result['status']}] {key}")
-            process = active.pop(key, None)
-            if process is not None:
-                process.join(timeout=5.0)
-        except Empty:
-            pass
-        for key, process in list(active.items()):
-            if process.is_alive() or key in completed:
-                continue
-            process.join()
-            job = job_by_key[key]
-            completed.add(key)
-            active.pop(key)
-            if process.exitcode == 0:
+    try:
+        while len(completed) < len(jobs):
+            while len(active) < worker_limit:
                 try:
-                    recovered = _result_from_job_outputs(
-                        job, thresholds, args.include_partial
-                    )
-                    results.append(recovered)
-                    print(f"[success] {key} (recovered from worker outputs)")
+                    job = next(pending)
+                except StopIteration:
+                    break
+                process = multiprocessing.Process(
+                    target=benchmark_worker,
+                    args=(job, thresholds, args.include_partial, result_queue),
+                    name=f"benchmark-{job.index}",
+                )
+                process.start()
+                active[job.key] = process
+                print(f"[start] {job.key} physical_gpu={job.gpu} pid={process.pid}")
+            try:
+                key, result = result_queue.get(timeout=1.0)
+                if key not in completed:
+                    completed.add(key)
+                    results.append(result)
+                    print(f"[{result['status']}] {key}")
+                process = active.get(key)
+                if process is not None:
+                    process.join(timeout=5.0)
+                    if not process.is_alive():
+                        active.pop(key)
+            except Empty:
+                pass
+            for key, process in list(active.items()):
+                if key in completed:
+                    if not process.is_alive():
+                        process.join()
+                        active.pop(key)
                     continue
-                except BaseException as error:
-                    recovery_error = f"; output recovery failed: {type(error).__name__}: {error}"
-            else:
-                recovery_error = ""
-            results.append({
-                "status": "failed", "key": key, "index": job.index,
-                "method": job.method, "group": job.group, "case": job.case,
-                "motion_files": [str(path) for path in job.motion_files],
-                "gpu": job.gpu,
-                "error": (
-                    f"Worker exited with code {process.exitcode} without a result"
-                    f"{recovery_error}."
-                ),
-            })
-        time.sleep(0.1)
+                if process.is_alive():
+                    continue
+                process.join()
+                job = job_by_key[key]
+                completed.add(key)
+                active.pop(key)
+                if process.exitcode == 0:
+                    try:
+                        recovered = _result_from_job_outputs(
+                            job, thresholds, args.include_partial
+                        )
+                        results.append(recovered)
+                        print(f"[success] {key} (recovered from worker outputs)")
+                        continue
+                    except BaseException as error:
+                        recovery_error = f"; output recovery failed: {type(error).__name__}: {error}"
+                else:
+                    recovery_error = ""
+                results.append({
+                    "status": "failed", "key": key, "index": job.index,
+                    "method": job.method, "group": job.group, "case": job.case,
+                    "motion_files": [str(path) for path in job.motion_files],
+                    "gpu": job.gpu,
+                    "error": (
+                        f"Worker exited with code {process.exitcode} without a result"
+                        f"{recovery_error}."
+                    ),
+                })
+            time.sleep(0.1)
+    finally:
+        _shutdown_worker_processes(active)
+        result_queue.close()
+        result_queue.join_thread()
     results.sort(key=lambda record: int(record["index"]))
     successful_cases = [record for record in results if record["status"] == "success"]
     sequence_records = _sequence_records_from_cases(results)
@@ -3564,16 +3651,20 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    args = build_parser().parse_args()
+    terminal_snapshot = _capture_terminal_state()
     try:
-        return int(args.func(args))
-    except (KeyboardInterrupt, SystemExit):
-        raise
-    except BaseException as error:
-        print(f"ERROR: {type(error).__name__}: {error}", file=sys.stderr)
-        if os.environ.get("OHM_BENCHMARK_DEBUG") == "1":
-            traceback.print_exc()
-        return 2
+        args = build_parser().parse_args()
+        try:
+            return int(args.func(args))
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as error:
+            print(f"ERROR: {type(error).__name__}: {error}", file=sys.stderr)
+            if os.environ.get("OHM_BENCHMARK_DEBUG") == "1":
+                traceback.print_exc()
+            return 2
+    finally:
+        _restore_terminal_state(terminal_snapshot)
 
 
 if __name__ == "__main__":
