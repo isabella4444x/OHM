@@ -52,7 +52,7 @@ The rollout modes are:
 - `half_half`: GR00T-style fixed vector split in every worker. The first
   `floor(num_envs * keep_ratio)` environments execute the expert for complete
   episodes and the remaining
-  environments execute the student for complete episodes. With reference
+  environments execute the student across independently reset segments. With reference
   conditions both halves use RL-expert labels; with hindsight actual
   conditions both halves use their executed-action labels.
   The combined batch supplies the optimized BC loss, while BC loss/action MSE
@@ -66,8 +66,8 @@ with `DATA_MODE` / `data_mode`:
   current collection without replacement for `TRAIN_PASSES_PER_COLLECTION`
   passes, then discard it. This works with `half_half`, `teacher_mix`, or
   `pure_student`; `BC_PREFILL_STEPS` must be zero.
-- `buffer_sample`: retain complete episodes up to `BUFFER_CAPACITY`, evict the
-  oldest complete episodes as needed, and sample temporal windows with
+- `buffer_sample`: retain contiguous reset-bounded segments up to
+  `BUFFER_CAPACITY`, evict the oldest segments as needed, and sample temporal windows with
   replacement. The update count is controlled by `UPDATE_BATCHES_RATIO` and
   the number of newly collected transitions. This also works with every
   rollout mode.

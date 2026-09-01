@@ -14,12 +14,12 @@
       "object_urdf_file": "assets/objects/largebox/largebox.urdf",
       "object_pointcloud_path": "assets/objects/largebox/largebox_pc.npz",
       "robot_pointcloud_path": "assets/robots/g1/pointclouds/main_mesh_collision_halfspherehand_links_pc.npz",
-      "dataset_name": "sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr_dynamics"
+      "dataset_name": "sub7_8_largebox_10trajs_multi_w_hands_contact_traj_dr_dynamics_d435"
     }
   },
   "methods": {
     "dagger_student": {
-      "checkpoint": "../logs/dagger/2026.08.28/12.53.16_largebox_dp3_multi_dagger/checkpoints/best.ckpt"
+      "checkpoint": "../logs/dagger/2026.08.31/17.15.51_largebox_dp3_multi_dagger/checkpoints/best.ckpt"
     }
   },
   "groups": {

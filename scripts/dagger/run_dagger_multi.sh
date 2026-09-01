@@ -93,7 +93,7 @@ esac
 # Optional offline replay prefill; data_mode=fresh requires 0.
 BC_PREFILL_STEPS="${BC_PREFILL_STEPS:-0}"
 MIN_BUFFER_SIZE_BEFORE_TRAINING="${MIN_BUFFER_SIZE_BEFORE_TRAINING:-1000}"
-MIN_EPISODE_LEN_TO_SAVE="${MIN_EPISODE_LEN_TO_SAVE:-3}"
+MIN_EPISODE_LEN_TO_SAVE="${MIN_EPISODE_LEN_TO_SAVE:-1}"
 UPDATE_BATCHES_RATIO="${UPDATE_BATCHES_RATIO:-1.0}"
 TRAIN_PASSES_PER_COLLECTION="${TRAIN_PASSES_PER_COLLECTION:-1}"
 
@@ -126,11 +126,12 @@ SHUFFLE_SEQS="${SHUFFLE_SEQS:-True}"
 OVERALL_NOISE_SCALE="${OVERALL_NOISE_SCALE:-0.0}"
 
 # Explicit rollout policy. half_half fixes each environment to one controller
-# for complete episodes. The saved target depends on the condition contract:
+# across independently reset contiguous segments. The target is a transition
+# count, not a complete-episode count. Saved labels depend on the condition:
 # expert action for reference conditions, executed action for hindsight actual
 # conditions.
 ROLLOUT_MODE="${ROLLOUT_MODE:-half_half}"
-KEEP_RATIO="${KEEP_RATIO:-0.00}"
+KEEP_RATIO="${KEEP_RATIO:-0.50}"
 case "$ROLLOUT_MODE" in
   pure_student)
     EXPERT_PROB_START=0.0
@@ -404,7 +405,7 @@ for ((worker_id = 0; worker_id < NUM_WORKERS; worker_id++)); do
   worker_target_summary+=" worker_$(printf '%02d' "$worker_id")=$worker_target"
 done
 echo "Per-worker epoch targets:${worker_target_summary} (global total=$STEPS_PER_EPOCH)"
-echo "Collection sanity filter: min_episode_len_to_save=$MIN_EPISODE_LEN_TO_SAVE (no reference-length ratio)"
+echo "Collection segment minimum: $MIN_EPISODE_LEN_TO_SAVE transition(s) (no full-episode requirement)"
 echo "Logging: $LOGGING_BACKEND (TensorBoard: $OUTPUT_DIR/tensorboard)"
 echo "Training video: every $VIDEO_INTERVAL_EPOCHS epoch(s), $VIDEO_STEPS steps (0 disables)"
 echo "Student eval: every $EVAL_INTERVAL_EPOCHS epoch(s), $EVAL_NUM_EPISODES episodes; eval video every $EVAL_VIDEO_INTERVAL_EPOCHS epoch(s)"

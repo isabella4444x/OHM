@@ -159,7 +159,7 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
     parser.add_argument("--buffer-capacity", type=int, default=200_000)
     parser.add_argument("--bc-prefill-steps", type=int, default=10_000)
     parser.add_argument("--min-buffer-size-before-training", type=int, default=1_000)
-    parser.add_argument("--min-episode-len-to-save", type=int, default=10)
+    parser.add_argument("--min-episode-len-to-save", type=int, default=1)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument(
         "--train-passes-per-collection",
@@ -764,7 +764,7 @@ def make_isolated_collection_round(
             "collection_student_rollout_episodes": 0,
             "collection_mixed_rollout_episodes": 0,
             "replay_source": (
-                "fresh_current_round_only"
+            "fresh_current_collection_only"
                 if dagger_cfg.data_mode == "fresh"
                 else "cumulative_buffer"
             ),

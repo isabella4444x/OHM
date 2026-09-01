@@ -1,4 +1,4 @@
-"""Episode-preserving replay buffer used by synchronous OHM DAgger."""
+"""Reset-boundary-preserving replay buffer used by OHM DAgger."""
 
 from __future__ import annotations
 
@@ -18,11 +18,12 @@ ROLLOUT_CONTROLLERS = ("offline", "expert", "student", "mixed")
 
 
 class DAggerReplayBuffer:
-    """A bounded replay of complete episodes.
+    """A bounded replay of contiguous per-environment segments.
 
-    Complete episodes are kept so DP3 temporal windows never cross reset
-    boundaries. Capacity is measured in transitions; the oldest whole episode
-    is evicted first.
+    A segment may end at ``done`` or at the collection transition budget. This
+    preserves DP3 temporal boundaries without requiring a complete episode.
+    Capacity is measured in transitions; the oldest whole segment is evicted
+    first.
     """
 
     def __init__(self, capacity: int, seed: int = 42) -> None:

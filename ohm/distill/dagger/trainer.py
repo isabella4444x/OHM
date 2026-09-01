@@ -274,6 +274,509 @@ class DAggerTrainer:
         return obs, stats
 
     def collect_epoch(self, epoch: int) -> dict[str, Any]:
+        """Collect a fixed transition budget without waiting for full episodes.
+
+        Controller assignment follows GR00T: ``half_half`` uses a fixed env
+        split, while ``teacher_mix`` keeps a fixed expert anchor and samples
+        the remaining envs at every policy decision. Storage follows the
+        temporal requirement of DP3/Vid2Dex: every env owns an independent
+        contiguous segment, a finished env is flushed immediately, and the
+        unfinished segments are flushed as soon as the transition budget is
+        available. No temporal window can cross an environment reset.
+        """
+        self.student_model.eval()
+        env = self.env
+        num_envs = int(env.num_envs)
+        all_env_ids = torch.arange(num_envs, device=self.device, dtype=torch.long)
+
+        half_half_expert_mask = torch.zeros(
+            num_envs, device=self.device, dtype=torch.bool
+        )
+        teacher_mix_clean_mask = torch.zeros_like(half_half_expert_mask)
+        if self.cfg.rollout_mode == "half_half":
+            expert_count = min(
+                max(int(num_envs * float(self.cfg.keep_ratio)), 0), num_envs
+            )
+            half_half_expert_mask[:expert_count] = True
+        elif self.cfg.rollout_mode == "teacher_mix":
+            clean_count = min(
+                max(int(num_envs * float(self.cfg.keep_ratio)), 0), num_envs
+            )
+            teacher_mix_clean_mask[:clean_count] = True
+
+        half_half_student_count = int((~half_half_expert_mask).sum().item())
+        teacher_mix_clean_env_count = int(teacher_mix_clean_mask.sum().item())
+        schedule_epoch = max(int(epoch), 0)
+        expert_probability = (
+            float(half_half_expert_mask.float().mean().item())
+            if self.cfg.rollout_mode == "half_half"
+            else self.cfg.expert_probability(schedule_epoch)
+        )
+        target_steps = int(
+            self.cfg.collect_steps_before_training
+            if epoch < 0 and self.cfg.collect_steps_before_training is not None
+            else self.cfg.steps_per_epoch
+        )
+
+        if self.cfg.rollout_mode == "half_half":
+            expert_target_steps = (
+                target_steps * int(half_half_expert_mask.sum().item())
+                // max(num_envs, 1)
+            )
+            student_target_steps = target_steps - expert_target_steps
+            controller_targets = {
+                "expert": expert_target_steps,
+                "student": student_target_steps,
+            }
+        elif self.cfg.rollout_mode == "teacher_mix":
+            clean_target_steps = (
+                target_steps * teacher_mix_clean_env_count // max(num_envs, 1)
+            )
+            mixed_target_steps = target_steps - clean_target_steps
+            controller_targets = {
+                "expert": clean_target_steps,
+                "mixed": mixed_target_steps,
+            }
+            expert_target_steps = 0
+            student_target_steps = 0
+        else:
+            controller_targets = {"student": target_steps}
+            expert_target_steps = 0
+            student_target_steps = target_steps
+            clean_target_steps = 0
+            mixed_target_steps = 0
+
+        if self.cfg.rollout_mode != "teacher_mix":
+            clean_target_steps = 0
+            mixed_target_steps = 0
+
+        def controller_for_env(env_id: int) -> str:
+            if self.cfg.rollout_mode == "half_half":
+                return (
+                    "expert"
+                    if bool(half_half_expert_mask[env_id].item())
+                    else "student"
+                )
+            if self.cfg.rollout_mode == "teacher_mix":
+                return (
+                    "expert"
+                    if bool(teacher_mix_clean_mask[env_id].item())
+                    else "mixed"
+                )
+            return "student"
+
+        def uses_actual_condition(env_id: int) -> bool:
+            return bool(self.cfg.use_actual_object_condition) and not bool(
+                teacher_mix_clean_mask[env_id].item()
+            )
+
+        saved_steps = 0
+        saved_episodes = 0
+        saved_controller_steps: dict[str, int] = defaultdict(int)
+        saved_controller_episodes: dict[str, int] = defaultdict(int)
+        discarded_episodes = 0
+        discarded_steps = 0
+        expert_exec_count = 0
+        executed_count = 0
+        sim_steps = 0
+
+        obs, trajectory_validation_stats = self._reset_round(evaluating=False)
+        episode_start_steps, initial_motion_starts, initial_motion_ends = (
+            self.state_builder.motion_bounds()
+        )
+        initial_obs, _, _ = self.state_builder.build(
+            episode_start_steps=episode_start_steps,
+            build_conditions=False,
+        )
+        obs_history = {
+            key: value.unsqueeze(1)
+            .expand(-1, self.n_obs_steps, *value.shape[1:])
+            .clone()
+            for key, value in initial_obs.items()
+        }
+        episode_buffers = [defaultdict(list) for _ in range(num_envs)]
+        episode_steps = torch.zeros(num_envs, device=self.device, dtype=torch.long)
+        takeover_steps = torch.zeros_like(episode_steps)
+        if self.cfg.use_student_prefix_expert_takeover:
+            takeover_steps = self._sample_takeover_steps(all_env_ids)
+
+        actual_offset = int(
+            self.state_builder.contract.object_condition_timestep_offset
+        )
+        min_segment_len = max(int(self.cfg.min_episode_len_to_save), 0)
+
+        def pending_aligned_length(env_id: int) -> int:
+            raw_length = len(episode_buffers[env_id].get("expert_action", []))
+            if uses_actual_condition(env_id):
+                raw_length = max(raw_length - actual_offset, 0)
+            return raw_length
+
+        def pending_usable_steps(controller: str) -> int:
+            total = 0
+            for env_id in range(num_envs):
+                if controller_for_env(env_id) != controller:
+                    continue
+                length = pending_aligned_length(env_id)
+                if length >= min_segment_len:
+                    total += length
+            return total
+
+        def controller_has_budget(controller: str) -> bool:
+            target = int(controller_targets[controller])
+            available = int(saved_controller_steps[controller]) + pending_usable_steps(
+                controller
+            )
+            return available < target
+
+        def collection_has_available_budget() -> bool:
+            return all(
+                int(saved_controller_steps[controller])
+                + pending_usable_steps(controller)
+                >= int(target)
+                for controller, target in controller_targets.items()
+            )
+
+        def collection_is_saved() -> bool:
+            return all(
+                int(saved_controller_steps[controller]) >= int(target)
+                for controller, target in controller_targets.items()
+            )
+
+        def flush_env_segment(env_id: int) -> None:
+            nonlocal saved_steps, saved_episodes
+            nonlocal discarded_episodes, discarded_steps
+
+            buffer = episode_buffers[env_id]
+            raw_length = len(buffer.get("expert_action", []))
+            if raw_length <= 0:
+                episode_buffers[env_id] = defaultdict(list)
+                return
+            raw_episode = {
+                field: np.stack(values) for field, values in buffer.items()
+            }
+            episode_buffers[env_id] = defaultdict(list)
+            episode = (
+                align_online_actual_object_condition(
+                    raw_episode,
+                    timestep_offset=actual_offset,
+                )
+                if uses_actual_condition(env_id)
+                else raw_episode
+            )
+            length = int(len(episode["expert_action"]))
+            if length < min_segment_len or length <= 0:
+                discarded_episodes += 1
+                discarded_steps += raw_length
+                return
+
+            controller = controller_for_env(env_id)
+            remaining = max(
+                int(controller_targets[controller])
+                - int(saved_controller_steps[controller]),
+                0,
+            )
+            if remaining <= 0:
+                return
+            if length > remaining:
+                episode = {
+                    field: values[:remaining].copy()
+                    for field, values in episode.items()
+                }
+                length = remaining
+            added_steps = self.replay.add_episode(
+                episode,
+                provenance="online",
+                rollout_controller=controller,
+            )
+            saved_steps += added_steps
+            saved_controller_steps[controller] += added_steps
+            saved_controller_episodes[controller] += 1
+            saved_episodes += 1
+
+        max_motion_length = int(
+            (initial_motion_ends - initial_motion_starts).max().item()
+        )
+        explicit_max_sim_steps = self.cfg.max_sim_steps_per_epoch
+        max_steps_limit = (
+            int(explicit_max_sim_steps)
+            if explicit_max_sim_steps is not None
+            else max(
+                max_motion_length,
+                3 * int(np.ceil(target_steps / max(num_envs, 1))) + actual_offset,
+            )
+        )
+        video_started = self._maybe_start_video(epoch)
+        if video_started:
+            max_steps_limit = max(max_steps_limit, int(self.cfg.video_steps))
+        pbar = tqdm(
+            total=max_steps_limit,
+            desc=f"DAgger collect epoch {epoch}",
+            leave=False,
+        )
+
+        while not collection_is_saved() and sim_steps < max_steps_limit:
+            pre_motion_steps, _, pre_motion_ends = self.state_builder.motion_bounds()
+            current_obs, policy_cond, future_cond = self.state_builder.build(
+                episode_start_steps=episode_start_steps,
+            )
+            actual_condition_pc = (
+                self.state_builder.build_actual_object_condition_pointcloud()
+                if self.cfg.use_actual_object_condition
+                else None
+            )
+            for key, value in current_obs.items():
+                obs_history[key] = torch.cat(
+                    [obs_history[key][:, 1:], value.unsqueeze(1)], dim=1
+                )
+
+            with torch.inference_mode():
+                expert_action = self._expert_action(obs)
+                student_result = self.student_model.predict_action(
+                    obs_history, policy_cond, future_cond
+                )
+                student_action = student_result["action"][:, 0].detach()
+
+            if self.cfg.use_student_prefix_expert_takeover:
+                use_expert = (episode_steps >= takeover_steps) | teacher_mix_clean_mask
+            elif self.cfg.rollout_mode == "half_half":
+                use_expert = half_half_expert_mask
+            elif self.cfg.rollout_mode == "pure_student":
+                use_expert = torch.zeros(
+                    num_envs, device=self.device, dtype=torch.bool
+                )
+            elif expert_action is not None:
+                use_expert = (
+                    torch.rand(num_envs, device=self.device) < expert_probability
+                )
+                use_expert |= teacher_mix_clean_mask
+            else:
+                use_expert = torch.zeros(
+                    num_envs, device=self.device, dtype=torch.bool
+                )
+
+            if expert_action is None:
+                executed_action = student_action
+            else:
+                executed_action = torch.where(
+                    use_expert.unsqueeze(-1), expert_action, student_action
+                )
+            label_action = (
+                executed_action
+                if self.cfg.use_actual_object_condition
+                else expert_action
+                if expert_action is not None
+                else executed_action
+            )
+
+            controller_record_flags = {
+                controller: controller_has_budget(controller)
+                for controller in controller_targets
+            }
+            record_mask = torch.as_tensor(
+                [
+                    controller_record_flags[controller_for_env(env_id)]
+                    for env_id in range(num_envs)
+                ],
+                device=self.device,
+                dtype=torch.bool,
+            )
+            condition_index = self.n_obs_steps - 1
+            for env_id in record_mask.nonzero(
+                as_tuple=False
+            ).flatten().detach().cpu().tolist():
+                buffer = episode_buffers[env_id]
+                for key, value in current_obs.items():
+                    buffer[key].append(value[env_id].detach().cpu().numpy())
+                for key, value in policy_cond.items():
+                    condition_value = value
+                    if (
+                        key == "condition_pointcloud"
+                        and actual_condition_pc is not None
+                        and not bool(teacher_mix_clean_mask[env_id].item())
+                    ):
+                        condition_value = actual_condition_pc.unsqueeze(1).expand(
+                            -1, policy_cond[key].shape[1], -1, -1
+                        )
+                    buffer[key].append(
+                        condition_value[env_id, condition_index]
+                        .detach()
+                        .cpu()
+                        .numpy()
+                    )
+                buffer["expert_action"].append(
+                    label_action[env_id].detach().cpu().numpy()
+                )
+                buffer["action_loss_mask"].append(
+                    np.ones((self.action_dim,), dtype=np.float32)
+                )
+
+            obs, _, dones, extras = env.step({"actions": executed_action})
+            del extras, future_cond
+            episode_steps += 1
+            expert_exec_count += int((use_expert & record_mask).sum().item())
+            executed_count += int(record_mask.sum().item())
+            motion_ended = pre_motion_steps + 1 >= pre_motion_ends
+            finished = dones.bool() | motion_ended.bool()
+            finished_ids = finished.nonzero(as_tuple=False).flatten()
+
+            for env_id in finished_ids.detach().cpu().tolist():
+                flush_env_segment(env_id)
+
+            manual_reset_ids = (motion_ended.bool() & ~dones.bool()).nonzero(
+                as_tuple=False
+            ).flatten()
+            if manual_reset_ids.numel() > 0:
+                obs = refresh_observations_after_manual_reset(env, manual_reset_ids)
+
+            if finished_ids.numel() > 0:
+                episode_steps[finished_ids] = 0
+                current_steps, _, _ = self.state_builder.motion_bounds()
+                episode_start_steps[finished_ids] = current_steps[finished_ids]
+                if self.cfg.use_student_prefix_expert_takeover:
+                    sampled = self._sample_takeover_steps(finished_ids)
+                    takeover_steps[finished_ids] = sampled[finished_ids]
+                reset_obs, _, _ = self.state_builder.build(
+                    episode_start_steps=episode_start_steps,
+                    build_conditions=False,
+                )
+                for key, value in reset_obs.items():
+                    obs_history[key][finished_ids] = value[finished_ids].unsqueeze(
+                        1
+                    ).expand(-1, self.n_obs_steps, *value.shape[1:])
+
+            sim_steps += 1
+            pbar.update(1)
+
+            if collection_has_available_budget():
+                for env_id in sorted(
+                    range(num_envs),
+                    key=lambda item: -pending_aligned_length(item),
+                ):
+                    flush_env_segment(env_id)
+
+            pbar.set_postfix(
+                saved=saved_steps,
+                pending=sum(pending_aligned_length(i) for i in range(num_envs)),
+            )
+
+        if not collection_is_saved():
+            for env_id in sorted(
+                range(num_envs),
+                key=lambda item: -pending_aligned_length(item),
+            ):
+                flush_env_segment(env_id)
+        pbar.close()
+
+        if not collection_is_saved():
+            raise RuntimeError(
+                "DAgger step-based collection hit max_sim_steps_per_epoch before "
+                "filling its transition budget: "
+                f"target={target_steps}, saved={saved_steps}, "
+                f"controller_steps={dict(saved_controller_steps)}, "
+                f"controller_targets={controller_targets}, "
+                f"max_sim_steps={max_steps_limit}."
+            )
+
+        video_path = self._finish_video(epoch, video_started)
+        validation_scalars = {
+            f"trajectory_validation_{key}": value
+            for key, value in trajectory_validation_stats.items()
+            if isinstance(value, (int, float))
+            and key
+            in {
+                "initial_valid",
+                "initial_invalid",
+                "replaced",
+                "recovered_by_resampling",
+                "final_valid",
+            }
+        }
+        return {
+            "collected_steps": saved_steps,
+            "saved_episodes": saved_episodes,
+            "discarded_episodes": discarded_episodes,
+            "discarded_steps": discarded_steps,
+            "collection_rounds_completed": 1,
+            "collection_round_summaries": [
+                {
+                    "round": 0,
+                    "saved_episodes": saved_episodes,
+                    "saved_steps": saved_steps,
+                    "discarded_episodes": discarded_episodes,
+                    "sim_step_end": sim_steps,
+                    "trajectory_validation_stats": trajectory_validation_stats,
+                }
+            ],
+            "collection_sim_steps": sim_steps,
+            "min_episode_len_to_save": min_segment_len,
+            "trajectory_validation_stats": trajectory_validation_stats,
+            **validation_scalars,
+            "expert_probability": expert_probability,
+            "keep_ratio": float(self.cfg.keep_ratio),
+            "teacher_mix_clean_reference_envs": teacher_mix_clean_env_count,
+            "teacher_mix_mixed_envs": (
+                num_envs - teacher_mix_clean_env_count
+                if self.cfg.rollout_mode == "teacher_mix"
+                else 0
+            ),
+            "training_action_target": (
+                "executed_action"
+                if self.cfg.use_actual_object_condition
+                else "expert_action"
+            ),
+            "training_condition_source": (
+                "reference_anchor_plus_actual_hindsight_condition"
+                if (
+                    self.cfg.use_actual_object_condition
+                    and self.cfg.rollout_mode == "teacher_mix"
+                    and teacher_mix_clean_env_count > 0
+                )
+                else "actual_hindsight_condition"
+                if self.cfg.use_actual_object_condition
+                else "reference_motion_condition"
+            ),
+            "controller_assignment": (
+                "env_split" if self.cfg.rollout_mode == "half_half" else None
+            ),
+            "expert_execution_fraction": (
+                expert_exec_count / executed_count if executed_count else 0.0
+            ),
+            "teacher_mix_expected_expert_execution_fraction": (
+                float(self.cfg.keep_ratio)
+                + (1.0 - float(self.cfg.keep_ratio)) * float(expert_probability)
+                if self.cfg.rollout_mode == "teacher_mix"
+                else float("nan")
+            ),
+            "expert_rollout_envs": int(half_half_expert_mask.sum().item()),
+            "student_rollout_envs": half_half_student_count,
+            "collection_expert_rollout_steps": int(
+                saved_controller_steps["expert"]
+            ),
+            "collection_student_rollout_steps": int(
+                saved_controller_steps["student"]
+            ),
+            "collection_mixed_rollout_steps": int(
+                saved_controller_steps["mixed"]
+            ),
+            "collection_expert_rollout_episodes": int(
+                saved_controller_episodes["expert"]
+            ),
+            "collection_student_rollout_episodes": int(
+                saved_controller_episodes["student"]
+            ),
+            "collection_mixed_rollout_episodes": int(
+                saved_controller_episodes["mixed"]
+            ),
+            "replay_source": (
+                "fresh_current_collection_only"
+                if self.cfg.data_mode == "fresh"
+                else "cumulative_buffer"
+            ),
+            "executed_actions": executed_count,
+            "video_path": video_path,
+        }
+
+    def _collect_epoch_synchronized_legacy(self, epoch: int) -> dict[str, Any]:
         """Collect synchronized vector rounds like play_collect_data_with_pc.py.
 
         Every environment contributes at most one completed rollout per round.

@@ -40,7 +40,7 @@ def main() -> None:
     half_cfg = DAggerConfig(rollout_mode="half_half", bc_prefill_steps=0)
     half_cfg.validate()
     assert half_cfg.needs_expert_execution(0)
-    assert half_cfg.min_episode_len_to_save == 10
+    assert half_cfg.min_episode_len_to_save == 1
     assert not half_cfg.use_actual_object_condition
     hindsight_cfg = DAggerConfig(
         rollout_mode="half_half",

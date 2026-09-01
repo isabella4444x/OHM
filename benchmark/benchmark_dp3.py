@@ -8,9 +8,12 @@ No shell script or external evaluator process is invoked.
 /root/.holosoma_deps/miniconda3/envs/hssim/bin/python \
   benchmark/benchmark_dp3.py run \
   --manifest benchmark/benchmark_manifest.json \
-  --output-dir benchmark/test_runs/manifest_full_20260831 \
+  --output-dir logs/benchmark/0901_pure_dagger \
   --gpus 0,1 \
-  --num-workers 2
+  --num-workers 2 \
+  --video \
+  --video-length 500 \
+  --video-interval 1
   
 /root/.holosoma_deps/miniconda3/envs/hssim/bin/python \
   benchmark/benchmark_dp3.py recompute \

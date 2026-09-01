@@ -72,9 +72,9 @@ class DAggerConfig:
     buffer_capacity: int = 200_000
     bc_prefill_steps: int = 10_000
     min_buffer_size_before_training: int = 1_000
-    # Small sanity filter only. This is deliberately independent of reference
-    # motion length so early student failures remain useful DAgger data.
-    min_episode_len_to_save: int = 10
+    # Preserve every non-empty contiguous segment. This is deliberately
+    # independent of reference-motion length so early failures remain useful.
+    min_episode_len_to_save: int = 1
     batch_size: int = 32
     # GR00T-style current-rollout training: shuffle all windows from the fresh
     # collection and consume each exactly once per pass, then discard them.
