@@ -7,11 +7,39 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import torch
 
-from benchmark_dp3 import Thresholds, build_jobs, build_parser, command_recompute, summarize_raw
+from benchmark_dp3 import (
+    Thresholds,
+    _reference_robot_tilt_error_rad,
+    _sequence_records_from_cases,
+    _validate_output_root,
+    build_jobs,
+    build_parser,
+    command_recompute,
+    summarize_raw,
+)
 
 
 class RecomputeTest(unittest.TestCase):
+    def test_reference_robot_tilt_error_ignores_pure_yaw(self) -> None:
+        identity = torch.tensor([[0.0, 0.0, 0.0, 1.0]])
+        yaw_180 = torch.tensor([[0.0, 0.0, 1.0, 0.0]])
+        pitch_90 = torch.tensor(
+            [[0.0, np.sin(np.pi / 4), 0.0, np.cos(np.pi / 4)]],
+            dtype=torch.float32,
+        )
+        self.assertAlmostEqual(
+            float(_reference_robot_tilt_error_rad(identity, yaw_180).item()),
+            0.0,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            float(_reference_robot_tilt_error_rad(identity, pitch_90).item()),
+            np.pi / 2,
+            places=6,
+        )
+
     def test_use_contact_mismatch_terminate_accepts_explicit_bool(self) -> None:
         parser = build_parser()
         enabled = parser.parse_args(
@@ -36,7 +64,13 @@ class RecomputeTest(unittest.TestCase):
         self.assertEqual(args.video_length, 120)
         self.assertEqual(args.video_interval, 5)
 
-    def _write_raw(self, path: Path) -> None:
+    def _write_raw(
+        self,
+        path: Path,
+        *,
+        robot_tilt: np.ndarray | None = None,
+        reference_robot_tilt_error: np.ndarray | None = None,
+    ) -> None:
         shape = (5, 1)
         zeros = np.zeros(shape, dtype=np.float32)
         arrays = {
@@ -44,17 +78,22 @@ class RecomputeTest(unittest.TestCase):
             "done": np.zeros(shape, dtype=bool),
             "motion_wrapped": np.asarray([[0], [0], [0], [0], [1]], dtype=bool),
             "motion_id": np.zeros(shape, dtype=np.int64),
-            "source_motion_id": np.full(shape, 7, dtype=np.int64),
+            "source_motion_id": np.zeros(shape, dtype=np.int64),
             "motion_timestep": np.arange(5, dtype=np.int64)[:, None],
             "reference_height_error_m": zeros,
             "reference_gravity_z_error": zeros,
             "reference_rotation_error_rad": zeros,
+            "reference_robot_tilt_error_rad": (
+                zeros
+                if reference_robot_tilt_error is None
+                else reference_robot_tilt_error
+            ),
             "key_body_height_error_max_m": zeros,
             "object_translation_error_m": np.asarray([[0.0], [0.1], [0.3], [0.1], [0.0]]),
             "object_rotation_error_rad": zeros,
             "nan_condition": np.zeros(shape, dtype=bool),
             "robot_root_height_m": np.ones(shape, dtype=np.float32),
-            "robot_tilt_rad": zeros,
+            "robot_tilt_rad": zeros if robot_tilt is None else robot_tilt,
             "contact_mismatch_fraction": np.asarray([[0.0], [0.2], [0.2], [0.2], [0.0]]),
             "contact_mismatch_any": np.asarray([[0], [1], [1], [1], [0]], dtype=bool),
             "action_delta_rms": np.full(shape, 0.05, dtype=np.float32),
@@ -65,6 +104,32 @@ class RecomputeTest(unittest.TestCase):
             "contact_mismatch_available": True,
         }
         np.savez_compressed(path, **arrays, metadata_json=np.asarray(json.dumps(metadata)))
+
+    def test_default_fall_orientation_is_reference_relative(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            absolute_only_path = Path(directory) / "absolute_only.npz"
+            self._write_raw(
+                absolute_only_path,
+                robot_tilt=np.full((5, 1), np.pi, dtype=np.float32),
+            )
+            absolute_only = summarize_raw(absolute_only_path, Thresholds(), False)
+
+            relative_path = Path(directory) / "relative.npz"
+            self._write_raw(
+                relative_path,
+                reference_robot_tilt_error=np.asarray(
+                    [[0.0], [0.0], [1.2], [1.2], [1.2]], dtype=np.float32
+                ),
+            )
+            relative = summarize_raw(relative_path, Thresholds(), False)
+
+        self.assertEqual(absolute_only["summary"]["success_rate"], 1.0)
+        episode = relative["episodes"][0]
+        self.assertEqual(episode["first_termination_step"], 4)
+        self.assertEqual(
+            episode["termination_reason"], "reference_robot_tilt_error_rad"
+        )
+        self.assertEqual(episode["pre_termination_length"], 4)
 
     def test_thresholds_are_recomputed_from_raw(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -104,7 +169,7 @@ class RecomputeTest(unittest.TestCase):
         self.assertAlmostEqual(strict["summary"]["mean_pre_termination_ratio"], 0.4)
         self.assertEqual(relaxed["summary"]["success_rate"], 1.0)
         self.assertEqual(consecutive["summary"]["success_rate"], 1.0)
-        self.assertEqual(relaxed["by_source"]["7"]["episodes"], 1)
+        self.assertEqual(relaxed["by_source"]["0"]["episodes"], 1)
         self.assertAlmostEqual(
             relaxed["summary"]["mean_action_delta_rms_before_termination"], 0.05
         )
@@ -166,6 +231,52 @@ class RecomputeTest(unittest.TestCase):
         self.assertTrue(all(job.options["video_length"] == 120 for job in jobs))
         self.assertTrue(all(job.options["video_interval"] == 5 for job in jobs))
 
+    def test_results_are_split_per_motion(self) -> None:
+        episodes = [
+            {
+                "source_motion_id": 0, "completed": True,
+                "pre_termination_length": 4, "pre_termination_ratio": 0.4,
+                "first_termination_step": 4, "termination_reason": "robot_tilt_rad",
+                "rollout_length": 10, "reward_sum": 2.0,
+            },
+            {
+                "source_motion_id": 1, "completed": True,
+                "pre_termination_length": 8, "pre_termination_ratio": 0.8,
+                "first_termination_step": 8, "termination_reason": "contact_mismatch",
+                "rollout_length": 10, "reward_sum": 6.0,
+            },
+        ]
+        records = _sequence_records_from_cases([
+            {
+                "status": "success", "key": "student/seen/case_a",
+                "method": "student", "group": "seen", "case": "case_a",
+                "motion_files": ["/motions/seq_a.npz", "/motions/seq_b.npz"],
+                "raw_trace_npz": "/raw/trace.npz",
+                "raw_summary": {"episodes": episodes},
+            }
+        ])
+        self.assertEqual([record["key"] for record in records], [
+            "student/seen/seq_a", "student/seen/seq_b",
+        ])
+        self.assertEqual(records[0]["motion_file"], "/motions/seq_a.npz")
+        self.assertEqual(records[1]["source_motion_id"], 1)
+        self.assertEqual(
+            records[0]["benchmark_metrics"]["benchmark/mean_pre_termination_length"], 4.0
+        )
+        self.assertEqual(
+            records[1]["benchmark_metrics"]["benchmark/mean_pre_termination_ratio"], 0.8
+        )
+
+    def test_nonempty_output_dir_requires_explicit_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output_root = Path(directory) / "run"
+            output_root.mkdir()
+            _validate_output_root(output_root, False)
+            (output_root / "old_result.json").write_text("{}", encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                _validate_output_root(output_root, False)
+            _validate_output_root(output_root, True)
+
     def test_recompute_command_writes_aggregate(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -183,6 +294,7 @@ class RecomputeTest(unittest.TestCase):
                                 "method": "student",
                                 "group": "seen",
                                 "case": "a",
+                                "motion_files": ["/tmp/a.npz"],
                                 "raw_trace_npz": str(raw_path),
                             }
                         ]
@@ -195,7 +307,8 @@ class RecomputeTest(unittest.TestCase):
                 output=str(output_path),
                 nan_terminate=True,
                 robot_root_height_min_m=0.30,
-                robot_tilt_max_rad=1.0471975512,
+                reference_robot_tilt_error_max_rad=1.0471975512,
+                robot_tilt_max_rad=None,
                 reference_height_m=0.5,
                 reference_gravity_z=0.8,
                 key_body_height_m=0.25,
@@ -214,7 +327,10 @@ class RecomputeTest(unittest.TestCase):
         self.assertAlmostEqual(recomputed["summary"]["mean_pre_termination_length"], 2.0)
         self.assertAlmostEqual(recomputed["summary"]["mean_pre_termination_ratio"], 0.4)
         self.assertIn("seen", recomputed["group_summaries"])
+        self.assertEqual(recomputed["summary"]["successful_sequences"], 1)
+        self.assertIn("student/seen/a", recomputed["case_results"])
         result = recomputed["results"]["student/seen/a"]
+        self.assertEqual(result["motion_file"], "/tmp/a.npz")
         self.assertAlmostEqual(
             result["benchmark_metrics"]["benchmark/mean_pre_termination_length"],
             2.0,

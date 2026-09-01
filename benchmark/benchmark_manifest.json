@@ -42,11 +42,13 @@
     ],
     "largebox_unseen": [
       {
-        "name": "sub3_003_004_005",
+        "name": "sub3_003_004_005_sub7_8_044",
         "motion_files": [
           "../data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz",
           "../data/retargeting/converted_res/object_interaction/sub3_largebox_004_mj_w_obj.npz",
-          "../data/retargeting/converted_res/object_interaction/sub3_largebox_005_mj_w_obj.npz"
+          "../data/retargeting/converted_res/object_interaction/sub3_largebox_005_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub7_largebox_044_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub8_largebox_044_mj_w_obj.npz"
         ]
       }
     ]

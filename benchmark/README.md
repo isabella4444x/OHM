@@ -16,9 +16,16 @@ comparison level:
   `summary.mean_pre_termination_ratio` aggregate all benchmark episodes;
 - `group_summaries.<group>` contains the same aggregate per manifest group;
 - `method_summaries.<method>` contains the same aggregate per method;
-- `results.<method/group/case>.benchmark_metrics` contains
+- `results.<method/group/motion>.benchmark_metrics` contains
   `benchmark/mean_pre_termination_length` and
-  `benchmark/mean_pre_termination_ratio` for one case.
+  `benchmark/mean_pre_termination_ratio` for one individual motion/sequence;
+- `case_results.<method/group/case>` retains the worker/case-level aggregate and
+  file locations for diagnostics.
+
+Thus `summary.successful_sequences` and each group summary count individual
+motions, not worker cases. Every motion record also carries `motion_file`,
+`source_motion_id`, its own episode count, termination counts/reasons, and its
+own pre-termination length/ratio.
 
 `pre_termination_length` is the number of valid rollout steps strictly before
 the first offline termination step. `pre_termination_ratio` is that value
@@ -26,8 +33,9 @@ divided by the corresponding rollout/reference length. Raw rollout length is
 kept separate and is never substituted for pre-termination length.
 
 The raw trace contains rewards and episode boundaries plus a compact core set:
-robot height/tilt, task-object pose error, desired-vs-actual contact mismatch,
-one action-smoothness signal, and optional reference-tracking diagnostics.
+robot height/reference-relative tilt, task-object pose error,
+desired-vs-actual contact mismatch, one action-smoothness signal, and optional
+reference-tracking diagnostics.
 Rotations are stored in radians. The simulator setup, student inference loop,
 and raw-trace capture all live in `benchmark_dp3.py`.
 
@@ -46,6 +54,12 @@ python benchmark/benchmark_dp3.py run \
   --gpus 0,1,2,3 \
   --num-workers 4
 ```
+
+`--output-dir` is the root for exactly one benchmark run. By default the command
+refuses a non-empty directory, so a new run cannot silently replace an older
+run's files. To intentionally resume/reuse the exact directory, pass
+`--overwrite-output-dir`. This flag never clears the directory; it only permits
+individual files at the benchmark's exact output paths to be replaced.
 
 To record videos in the same style as vid2dex, add the run-level video flags:
 
@@ -119,12 +133,17 @@ The default failure profile is task/interaction oriented rather than a copy of
 `BadTrackingZOnly`:
 
 - non-finite simulator/action state terminates immediately;
-- robot root height below 0.30 m or absolute robot tilt above 60 degrees is a
-  stability failure;
+- robot root height below 0.30 m or robot-root tilt error relative to the
+  per-environment reference above 60 degrees is a stability failure. The tilt
+  error is the angle between the reference and actual root up axes, so pure yaw
+  error does not count as a fall;
 - task-object translation above 0.25 m or rotation above 90 degrees from the
   final per-environment task reference is an interaction/task-state failure;
 - ordinary failures must persist for 3 steps and no termination is eligible
   before step 3;
+- absolute world-upright tilt remains recorded as `robot_tilt_rad` for
+  diagnostics and can be enabled with `--robot-tilt-max-rad`, but is disabled
+  by default;
 - reference root/key-body tracking thresholds are disabled by default, but can
   be enabled with `--reference-height-m`, `--reference-gravity-z`, and
   `--key-body-height-m` for a BadTracking-style ablation.

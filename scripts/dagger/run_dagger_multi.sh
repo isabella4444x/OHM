@@ -27,8 +27,8 @@ fi
 EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260824_063716-g1_29dof_wbt_largebox_multi_10seq_traj_dr-locomotion/model_08000.pt}"
 
 # Empty means initialize a new student. A non-empty path loads that student.
-STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-}"
-# STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-logs/dagger/2026.08.20/14.53.04_largebox_dp3_multi_dagger/checkpoints/epoch=0045.ckpt}"
+# STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-}"
+STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-logs/dp3/2026.08.31/11.56.39_train_ohm_dp3_with_dynamics_aug_ohm_processed_dynamics/checkpoints/best.ckpt}"
 [[ "${STUDENT_CHECKPOINT,,}" == "null" ]] && STUDENT_CHECKPOINT=""
 # Hydra student architecture/training config.  The augmented dynamics config
 # keeps the finalized 128-D proprio contract and applies condition augmentation
@@ -72,7 +72,7 @@ if [[ -z "${WORKER_DEVICES+x}" ]]; then
     WORKER_DEVICES="cuda:0,cuda:1"
   fi
 fi
-NUM_EPOCHS="${NUM_EPOCHS:-150}"
+NUM_EPOCHS="${NUM_EPOCHS:-200}"
 STEPS_PER_EPOCH="${STEPS_PER_EPOCH:-10000}"
 MAX_SIM_STEPS_PER_EPOCH="${MAX_SIM_STEPS_PER_EPOCH:-}"
 # Optional one-time online bootstrap before epoch 0. Empty disables it.
@@ -130,8 +130,8 @@ OVERALL_NOISE_SCALE="${OVERALL_NOISE_SCALE:-0.0}"
 # count, not a complete-episode count. Saved labels depend on the condition:
 # expert action for reference conditions, executed action for hindsight actual
 # conditions.
-ROLLOUT_MODE="${ROLLOUT_MODE:-half_half}"
-KEEP_RATIO="${KEEP_RATIO:-0.50}"
+ROLLOUT_MODE="${ROLLOUT_MODE:-teacher_mix}"
+KEEP_RATIO="${KEEP_RATIO:-0.10}"
 case "$ROLLOUT_MODE" in
   pure_student)
     EXPERT_PROB_START=0.0
@@ -139,7 +139,7 @@ case "$ROLLOUT_MODE" in
     EXPERT_PROB_DECAY=1.0
     ;;
   teacher_mix)
-    EXPERT_PROB_START="${EXPERT_PROB_START:-1.0}"
+    EXPERT_PROB_START="${EXPERT_PROB_START:-0.9}"
     EXPERT_PROB_END="${EXPERT_PROB_END:-0.2}"
     EXPERT_PROB_DECAY="${EXPERT_PROB_DECAY:-0.98}"
     ;;
@@ -171,7 +171,7 @@ OBJECT_CONDITION_TIMESTEP_OFFSET="${OBJECT_CONDITION_TIMESTEP_OFFSET:-1}"
 # True: Stage-2 Vid2Dex-style hindsight relabeling. Rollout inference still
 # uses the reference motion condition, while replay pairs actual
 # object(t+offset) with the action that was really executed at t.
-USE_ACTUAL_OBJECT_CONDITION="${USE_ACTUAL_OBJECT_CONDITION:-False}"
+USE_ACTUAL_OBJECT_CONDITION="${USE_ACTUAL_OBJECT_CONDITION:-True}"
 ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-2.5}"
 VIEWER_ENABLE_TRACKING="${VIEWER_ENABLE_TRACKING:-True}"
 OUTPUT_DIR="${OUTPUT_DIR:-logs/dagger/$(date +%Y.%m.%d/%H.%M.%S)_largebox_dp3_multi_dagger}"

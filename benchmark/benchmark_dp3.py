@@ -8,7 +8,7 @@ No shell script or external evaluator process is invoked.
 /root/.holosoma_deps/miniconda3/envs/hssim/bin/python \
   benchmark/benchmark_dp3.py run \
   --manifest benchmark/benchmark_manifest.json \
-  --output-dir logs/benchmark/0901_pure_dagger \
+  --output-dir results/benchmark/0901_pure_dagger_2 \
   --gpus 0,1 \
   --num-workers 2 \
   --video \
@@ -78,7 +78,11 @@ from ohm.rl.config_types.video import CartesianCameraConfig, FixedCameraConfig
 from ohm.rl.managers.observation.terms.wbt import gravity_vector
 from ohm.rl.managers.reward.terms.wbt import contact_mismatch as compute_contact_mismatch
 from ohm.rl.utils.eval_utils import init_eval_logging
-from ohm.rl.utils.rotations import quat_error_magnitude, quat_rotate_inverse
+from ohm.rl.utils.rotations import (
+    quat_apply_xyzw,
+    quat_error_magnitude,
+    quat_rotate_inverse,
+)
 from ohm.rl.utils.sim_utils import close_simulation_app, setup_simulation_environment
 from ohm.rl.utils.tyro_utils import TYRO_CONIFG
 
@@ -98,6 +102,29 @@ def _parse_bool(value: str | bool) -> bool:
     if normalized in {"0", "false", "no", "n", "off"}:
         return False
     raise argparse.ArgumentTypeError(f"Expected a boolean value, got {value!r}")
+
+
+def _reference_robot_tilt_error_rad(
+    reference_root_quat: torch.Tensor,
+    robot_root_quat: torch.Tensor,
+) -> torch.Tensor:
+    """Return the angle between reference and robot root up axes.
+
+    This is the swing/tilt part of root rotation error: a pure heading (yaw)
+    difference leaves both up axes unchanged and therefore does not look like a
+    fall.
+    """
+    root_up_b = torch.zeros_like(robot_root_quat[..., :3])
+    root_up_b[..., 2] = 1.0
+    reference_root_up_w = quat_apply_xyzw(reference_root_quat, root_up_b)
+    robot_root_up_w = quat_apply_xyzw(robot_root_quat, root_up_b)
+    return torch.acos(
+        torch.clamp(
+            torch.sum(reference_root_up_w * robot_root_up_w, dim=-1),
+            -1.0,
+            1.0,
+        )
+    )
 
 
 def _set_all_seed(seed: int | None) -> None:
@@ -1668,6 +1695,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
         benchmark_extra_error_names = (
             "object_translation_error_m",
             "object_rotation_error_rad",
+            "reference_robot_tilt_error_rad",
             "reference_height_error_m",
             "reference_gravity_z_error",
             "key_body_height_error_max_m",
@@ -1786,6 +1814,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
 
                 robot_root_pos = eval_motion.robot_root_pos_w
                 robot_root_quat = eval_motion.robot_root_quat_w
+                reference_root_quat = eval_motion.root_quat_w
                 origins = _env_origins(env)
                 root_height = robot_root_pos[:, 2]
                 if origins is not None:
@@ -1796,6 +1825,17 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                 )
                 benchmark_step_metrics["robot_tilt_rad"] = torch.acos(
                     torch.clamp(-robot_root_projected_gravity[:, 2], -1.0, 1.0)
+                )
+                # Fall orientation is measured relative to the root orientation
+                # actually used by this environment.  Comparing the two body-up
+                # axes ignores a pure yaw error, which is tracking error rather
+                # than a fall, while remaining valid for motions whose reference
+                # legitimately bends or rolls far from upright.
+                benchmark_step_metrics["reference_robot_tilt_error_rad"] = (
+                    _reference_robot_tilt_error_rad(
+                        reference_root_quat,
+                        robot_root_quat,
+                    )
                 )
 
                 finite_tensors = [
@@ -2393,7 +2433,8 @@ RESULTS_NAME = "benchmark_results.json"
 class Thresholds:
     nan_terminate: bool = True
     robot_root_height_min_m: float | None = 0.30
-    robot_tilt_max_rad: float | None = 1.0471975512
+    reference_robot_tilt_error_max_rad: float | None = 1.0471975512
+    robot_tilt_max_rad: float | None = None
     object_translation_m: float | None = 0.25
     object_rotation_rad: float | None = 1.5707963268
     reference_height_m: float | None = None
@@ -2728,6 +2769,10 @@ def summarize_raw(path: Path, thresholds: Thresholds, include_partial: bool = Fa
         raise KeyError(f"{path}: missing arrays {missing}")
     shape = arrays["reward"].shape
     maximum_fields = (
+        (
+            "reference_robot_tilt_error_rad",
+            thresholds.reference_robot_tilt_error_max_rad,
+        ),
         ("robot_tilt_rad", thresholds.robot_tilt_max_rad),
         ("object_translation_error_m", thresholds.object_translation_m),
         ("object_rotation_error_rad", thresholds.object_rotation_rad),
@@ -2865,12 +2910,24 @@ def summarize_raw(path: Path, thresholds: Thresholds, include_partial: bool = Fa
 
 
 def _benchmark_metrics(raw_summary: dict[str, Any]) -> dict[str, Any]:
-    summary = raw_summary["summary"]
-    completed = [episode for episode in raw_summary["episodes"] if episode["completed"]]
+    return _benchmark_metrics_from_episodes(raw_summary["episodes"])
+
+
+def _benchmark_metrics_from_episodes(episodes: list[dict[str, Any]]) -> dict[str, Any]:
+    completed = [episode for episode in episodes if episode["completed"]]
+    reasons: dict[str, int] = {}
+    for episode in completed:
+        reason = episode.get("termination_reason")
+        if reason:
+            reasons[str(reason)] = reasons.get(str(reason), 0) + 1
     return {
-        "benchmark/num_episodes": int(summary["completed_episodes"]),
-        "benchmark/mean_pre_termination_length": summary["mean_pre_termination_length"],
-        "benchmark/mean_pre_termination_ratio": summary["mean_pre_termination_ratio"],
+        "benchmark/num_episodes": len(completed),
+        "benchmark/mean_pre_termination_length": _nanmean(
+            [episode.get("pre_termination_length") for episode in completed]
+        ),
+        "benchmark/mean_pre_termination_ratio": _nanmean(
+            [episode.get("pre_termination_ratio") for episode in completed]
+        ),
         "benchmark/mean_object_translation_error_before_termination": _nanmean(
             [
                 episode.get("mean_object_translation_error_m_before_termination")
@@ -2886,7 +2943,7 @@ def _benchmark_metrics(raw_summary: dict[str, Any]) -> dict[str, Any]:
         "benchmark/terminated_episode_count": int(
             sum(episode["first_termination_step"] is not None for episode in completed)
         ),
-        "benchmark/termination_reason_counts": summary["termination_reason_counts"],
+        "benchmark/termination_reason_counts": reasons,
     }
 
 
@@ -2895,6 +2952,19 @@ def _eval_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
         "eval/mean_reward": float(metrics.get("mean_reward", 0.0)),
         "eval/mean_ep_length": float(metrics.get("mean_ep_length", 0.0)),
         "eval/num_episodes": int(metrics.get("finished_episodes", 0)),
+    }
+
+
+def _eval_metrics_from_episodes(episodes: list[dict[str, Any]]) -> dict[str, Any]:
+    completed = [episode for episode in episodes if episode["completed"]]
+    return {
+        "eval/mean_reward": _nanmean(
+            [episode.get("reward_sum") for episode in completed]
+        ),
+        "eval/mean_ep_length": _nanmean(
+            [episode.get("rollout_length") for episode in completed]
+        ),
+        "eval/num_episodes": len(completed),
     }
 
 
@@ -2978,12 +3048,75 @@ def _compact_result(record: dict[str, Any]) -> dict[str, Any]:
         "case": record.get("case"),
     }
     for name in (
-        "checkpoint", "gpu", "metrics_json", "raw_trace_npz", "video_dir",
+        "source_motion_id", "motion_file", "motion_files", "checkpoint", "gpu",
+        "metrics_json", "raw_trace_npz", "video_dir",
         "eval_metrics", "benchmark_metrics", "error",
     ):
         if record.get(name) is not None:
             result[name] = record[name]
     return result
+
+
+def _sequence_result_key(
+    case_record: dict[str, Any], motion_file: str | None, source_motion_id: int,
+) -> str:
+    motion_name = Path(motion_file).stem if motion_file else str(case_record.get("case") or source_motion_id)
+    return "/".join(
+        (
+            str(case_record.get("method")),
+            str(case_record.get("group")),
+            _slug(motion_name),
+        )
+    )
+
+
+def _sequence_records_from_cases(
+    case_records: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Split worker/case records into one independent record per motion."""
+    sequence_records: list[dict[str, Any]] = []
+    used_keys: set[str] = set()
+    for case_record in case_records:
+        motion_files = [str(path) for path in case_record.get("motion_files", [])]
+        raw_summary = case_record.get("raw_summary") or {}
+        episodes = list(raw_summary.get("episodes", []))
+        source_ids = sorted({int(episode["source_motion_id"]) for episode in episodes})
+        planned_sources = list(range(len(motion_files))) if motion_files else source_ids
+        for source_id in source_ids:
+            if source_id not in planned_sources:
+                planned_sources.append(source_id)
+        if not planned_sources:
+            planned_sources = [0]
+
+        for source_id in planned_sources:
+            motion_file = motion_files[source_id] if 0 <= source_id < len(motion_files) else None
+            selected = [
+                episode for episode in episodes
+                if int(episode["source_motion_id"]) == source_id
+            ]
+            key = _sequence_result_key(case_record, motion_file, source_id)
+            if key in used_keys:
+                key = f"{key}__{_slug(str(case_record.get('case')))}_{source_id}"
+            used_keys.add(key)
+            record = {
+                "status": case_record.get("status"),
+                "key": key,
+                "method": case_record.get("method"),
+                "group": case_record.get("group"),
+                "case": case_record.get("case"),
+                "source_motion_id": source_id,
+                "motion_file": motion_file,
+            }
+            for name in (
+                "checkpoint", "gpu", "metrics_json", "raw_trace_npz", "video_dir", "error",
+            ):
+                if case_record.get(name) is not None:
+                    record[name] = case_record[name]
+            if case_record.get("status") == "success":
+                record["eval_metrics"] = _eval_metrics_from_episodes(selected)
+                record["benchmark_metrics"] = _benchmark_metrics_from_episodes(selected)
+            sequence_records.append(record)
+    return sequence_records
 
 
 def _result_from_job_outputs(
@@ -3008,6 +3141,7 @@ def _result_from_job_outputs(
         "case": job.case,
         "gpu": job.gpu,
         "checkpoint": str(job.checkpoint),
+        "motion_files": [str(path) for path in job.motion_files],
         "output_dir": str(job.output_dir),
         "metrics_json": str(metrics_path),
         "raw_trace_npz": str(raw_path),
@@ -3048,6 +3182,7 @@ def benchmark_worker(job: Job, thresholds: Thresholds, include_partial: bool, re
             "method": job.method,
             "group": job.group,
             "case": job.case,
+            "motion_files": [str(path) for path in job.motion_files],
             "gpu": job.gpu,
             "error": f"{type(error).__name__}: {error}",
             "traceback": traceback.format_exc(),
@@ -3058,6 +3193,7 @@ def _thresholds_from_args(args: argparse.Namespace) -> Thresholds:
     return Thresholds(
         nan_terminate=args.nan_terminate,
         robot_root_height_min_m=args.robot_root_height_min_m,
+        reference_robot_tilt_error_max_rad=args.reference_robot_tilt_error_max_rad,
         robot_tilt_max_rad=args.robot_tilt_max_rad,
         object_translation_m=args.object_translation_m,
         object_rotation_rad=args.object_rotation_rad,
@@ -3072,13 +3208,26 @@ def _thresholds_from_args(args: argparse.Namespace) -> Thresholds:
     )
 
 
+def _validate_output_root(output_root: Path, allow_existing: bool) -> None:
+    if output_root.is_file():
+        raise FileExistsError(f"--output-dir is a file: {output_root}")
+    if output_root.is_dir() and any(output_root.iterdir()) and not allow_existing:
+        raise FileExistsError(
+            f"Refusing to reuse non-empty --output-dir: {output_root}. "
+            "Choose a new directory, or pass --overwrite-output-dir to allow "
+            "individual benchmark files to be replaced. The directory is never cleared."
+        )
+
+
 def command_run(args: argparse.Namespace) -> int:
     multiprocessing.set_start_method("spawn", force=True)
     manifest, jobs = build_jobs(args)
     for job in jobs:
         validate_job(job)
     thresholds = _thresholds_from_args(args)
-    output_path = Path(args.output_dir).expanduser().resolve() / RESULTS_NAME
+    output_root = Path(args.output_dir).expanduser().resolve()
+    _validate_output_root(output_root, args.overwrite_output_dir)
+    output_path = output_root / RESULTS_NAME
     if args.dry_run:
         payload = {
             "format": "ohm.dp3_benchmark.v3",
@@ -3153,6 +3302,7 @@ def command_run(args: argparse.Namespace) -> int:
             results.append({
                 "status": "failed", "key": key, "index": job.index,
                 "method": job.method, "group": job.group, "case": job.case,
+                "motion_files": [str(path) for path in job.motion_files],
                 "gpu": job.gpu,
                 "error": (
                     f"Worker exited with code {process.exitcode} without a result"
@@ -3161,36 +3311,66 @@ def command_run(args: argparse.Namespace) -> int:
             })
         time.sleep(0.1)
     results.sort(key=lambda record: int(record["index"]))
-    successful = [record for record in results if record["status"] == "success"]
+    successful_cases = [record for record in results if record["status"] == "success"]
+    sequence_records = _sequence_records_from_cases(results)
     group_summaries = {
         name: _aggregate_results(
-            [record for record in results if record.get("group") == name]
+            [record for record in sequence_records if record.get("group") == name]
         )
-        for name in sorted({record["group"] for record in results})
+        for name in sorted({record["group"] for record in sequence_records})
     }
     method_summaries = {
         name: _aggregate_results(
-            [record for record in results if record.get("method") == name]
+            [record for record in sequence_records if record.get("method") == name]
         )
-        for name in sorted({record["method"] for record in results})
+        for name in sorted({record["method"] for record in sequence_records})
     }
     payload = {
-        "format": "ohm.dp3_benchmark.v4",
+        "format": "ohm.dp3_benchmark.v5",
         "mode": "run",
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "manifest": str(Path(args.manifest).expanduser().resolve()),
         "manifest_data": manifest,
         "threshold_config": asdict(thresholds),
-        "summary": _aggregate_results(results),
+        "summary": _aggregate_results(sequence_records),
         "group_summaries": group_summaries,
         "method_summaries": method_summaries,
         "results": {
+            record["key"]: _compact_result(record) for record in sequence_records
+        },
+        "case_results": {
             record["key"]: _compact_result(record) for record in results
         },
     }
     _write_json_atomic(output_path, payload)
     print(f"Results: {output_path}")
-    return 1 if len(successful) != len(results) else 0
+    return 1 if len(successful_cases) != len(results) else 0
+
+
+def _recover_motion_files(
+    data: dict[str, Any], source_record: dict[str, Any], input_path: Path,
+) -> list[str]:
+    existing = source_record.get("motion_files")
+    if isinstance(existing, list) and existing:
+        return [str(Path(path).expanduser().resolve()) for path in existing]
+    manifest = data.get("manifest_data")
+    if not isinstance(manifest, dict):
+        return []
+    manifest_path_value = data.get("manifest")
+    manifest_dir = (
+        Path(manifest_path_value).expanduser().resolve().parent
+        if manifest_path_value else input_path.parent
+    )
+    for group, case_record in _iter_manifest_cases(manifest):
+        values = case_record.get("motion_files")
+        if not isinstance(values, list) or not values:
+            continue
+        case_name = str(case_record.get("name") or Path(values[0]).stem)
+        if group == str(source_record.get("group")) and case_name == str(source_record.get("case")):
+            return [
+                str(_resolve_manifest_path(value, manifest_dir)) for value in values
+            ]
+    return []
 
 
 def command_recompute(args: argparse.Namespace) -> int:
@@ -3198,7 +3378,11 @@ def command_recompute(args: argparse.Namespace) -> int:
     data = _load_json(input_path)
     if not isinstance(data, dict):
         raise ValueError("Input must be benchmark_results.json produced by run.")
-    if isinstance(data.get("jobs"), list):
+    if isinstance(data.get("case_results"), dict):
+        source_records = [
+            {"key": key, **value} for key, value in data["case_results"].items()
+        ]
+    elif isinstance(data.get("jobs"), list):
         source_records = list(data["jobs"])
     elif isinstance(data.get("results"), dict):
         source_records = [
@@ -3211,7 +3395,11 @@ def command_recompute(args: argparse.Namespace) -> int:
     errors: list[dict[str, Any]] = []
     for job in source_records:
         if job.get("status") != "success":
-            errors.append(dict(job))
+            failed_record = dict(job)
+            failed_record["motion_files"] = _recover_motion_files(
+                data, job, input_path
+            )
+            errors.append(failed_record)
             continue
         try:
             raw_summary = summarize_raw(
@@ -3226,6 +3414,7 @@ def command_recompute(args: argparse.Namespace) -> int:
                 "method": job["method"],
                 "group": job["group"],
                 "case": job["case"],
+                "motion_files": _recover_motion_files(data, job, input_path),
                 "checkpoint": job.get("checkpoint"),
                 "gpu": job.get("gpu"),
                 "metrics_json": job.get("metrics_json"),
@@ -3242,36 +3431,41 @@ def command_recompute(args: argparse.Namespace) -> int:
                 "method": job.get("method"),
                 "group": job.get("group"),
                 "case": job.get("case"),
+                "motion_files": _recover_motion_files(data, job, input_path),
                 "error": f"{type(error).__name__}: {error}",
             })
-    all_records = [*records, *errors]
+    case_records = [*records, *errors]
+    sequence_records = _sequence_records_from_cases(case_records)
     group_summaries = {
         name: _aggregate_results(
-            [record for record in all_records if record.get("group") == name]
+            [record for record in sequence_records if record.get("group") == name]
         )
         for name in sorted(
-            {record["group"] for record in all_records if record.get("group") is not None}
+            {record["group"] for record in sequence_records if record.get("group") is not None}
         )
     }
     method_summaries = {
         name: _aggregate_results(
-            [record for record in all_records if record.get("method") == name]
+            [record for record in sequence_records if record.get("method") == name]
         )
         for name in sorted(
-            {record["method"] for record in all_records if record.get("method") is not None}
+            {record["method"] for record in sequence_records if record.get("method") is not None}
         )
     }
     payload = {
-        "format": "ohm.dp3_benchmark_recomputed.v4",
+        "format": "ohm.dp3_benchmark_recomputed.v5",
         "mode": "recompute",
         "source_results": str(input_path),
         "recomputed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "threshold_config": asdict(thresholds),
-        "summary": _aggregate_results(all_records),
+        "summary": _aggregate_results(sequence_records),
         "group_summaries": group_summaries,
         "method_summaries": method_summaries,
         "results": {
-            record["key"]: _compact_result(record) for record in all_records
+            record["key"]: _compact_result(record) for record in sequence_records
+        },
+        "case_results": {
+            record["key"]: _compact_result(record) for record in case_records
         },
     }
     output = Path(args.output).expanduser().resolve() if args.output else input_path.with_name(f"{input_path.stem}_recomputed.json")
@@ -3292,7 +3486,22 @@ def _optional_float(value: str) -> float | None:
 def _add_threshold_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--nan-terminate", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--robot-root-height-min-m", type=_optional_float, default=0.30)
-    parser.add_argument("--robot-tilt-max-rad", type=_optional_float, default=1.0471975512)
+    parser.add_argument(
+        "--reference-robot-tilt-error-max-rad",
+        type=_optional_float,
+        default=1.0471975512,
+        help=(
+            "Maximum angle between the current robot-root up axis and the "
+            "per-environment reference-root up axis; default 60 degrees. "
+            "Pure yaw error is ignored."
+        ),
+    )
+    parser.add_argument(
+        "--robot-tilt-max-rad",
+        type=_optional_float,
+        default=None,
+        help="Optional absolute world-upright tilt threshold; disabled by default.",
+    )
     parser.add_argument("--object-translation-m", type=_optional_float, default=0.25)
     parser.add_argument("--object-rotation-rad", type=_optional_float, default=1.5707963268)
     parser.add_argument("--reference-height-m", type=_optional_float, default=None)
@@ -3321,6 +3530,14 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--num-workers", "--num_workers", type=int, default=None)
     run_parser.add_argument("--num-envs", "--num_envs", type=int, default=None)
     run_parser.add_argument("--num-eval-steps", "--num_eval_steps", type=int, default=None)
+    run_parser.add_argument(
+        "--overwrite-output-dir",
+        action="store_true",
+        help=(
+            "Allow reuse of a non-empty output directory. Existing directories "
+            "are never cleared; only benchmark files at exact target paths may be replaced."
+        ),
+    )
     run_parser.add_argument(
         "--video",
         action=argparse.BooleanOptionalAction,

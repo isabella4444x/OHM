@@ -17,6 +17,7 @@ logs/
 outputs/
 runs/
 wandb/
+results/
 
 # Local datasets
 assets/
