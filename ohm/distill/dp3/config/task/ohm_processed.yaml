@@ -2,14 +2,18 @@ name: ohm_processed
 task_name: ohm_processed
 use_synthetic_robot_pointcloud: true
 use_depth: false
+depth_source: noised
+depth_output_size: [18, 32]
+depth_crop: [2, 2, 2, 2]
 with_base: true
 relative_pose_to_base: true
+pc_frame: cam
 include_vel: false
 include_prev: false
-condition_pointcloud_coordinate_frame: pelvis_heading
+condition_pointcloud_coordinate_frame: "${eval:\"'pelvis_heading' if '${task.pc_frame}' == 'base' else 'ego_camera'\"}"
 actual_condition_timestep_offset: 1
 object_condition_frame_timestep_offset: 1
-motion_condition_remaining_coordinate_frame: pelvis_heading
+motion_condition_remaining_coordinate_frame: "${eval:\"'pelvis_heading' if ${task.relative_pose_to_base} else 'ego_camera'\"}"
 
 shape_meta:
   obs:
@@ -55,8 +59,12 @@ dataset:
   use_depth: ${task.use_depth}
   expected_use_delta_action: ${use_delta_action}
   expected_use_depth: ${task.use_depth}
+  expected_depth_source: ${task.depth_source}
+  expected_depth_shape: [1, 18, 32]
+  expected_depth_crop: ${task.depth_crop}
   expected_with_base: ${task.with_base}
   expected_relative_pose_to_base: ${task.relative_pose_to_base}
+  expected_pc_frame: ${task.pc_frame}
   expected_include_vel: ${task.include_vel}
   expected_include_prev: ${task.include_prev}
   expected_actual_condition_timestep_offset: ${task.actual_condition_timestep_offset}

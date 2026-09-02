@@ -19,6 +19,7 @@ INPUT_DIR="${INPUT_DIR:-data/collect/raw/$DATASET_NAME}"
 OUTPUT_DATASET_NAME="${OUTPUT_DATASET_NAME:-${DATASET_NAME/V3_/V5_}}"
 USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
 USE_DEPTH="${USE_DEPTH:-False}"
+DEPTH_SOURCE="${DEPTH_SOURCE:-noised}"
 case "${USE_DELTA_ACTION,,}" in
   true|1|yes|y)
     DELTA_ACTION_ENABLED=true
@@ -35,6 +36,10 @@ case "${USE_DEPTH,,}" in
   false|0|no|n|off) DEPTH_ENABLED=false; DEPTH_SUFFIX="" ;;
   *) echo "USE_DEPTH must be true/false or 1/0" >&2; exit 2 ;;
 esac
+case "${DEPTH_SOURCE,,}" in
+  raw|noised) DEPTH_SOURCE="${DEPTH_SOURCE,,}" ;;
+  *) echo "DEPTH_SOURCE must be raw or noised" >&2; exit 2 ;;
+esac
 DEFAULT_PROCESSED_DATASET_NAME="${OUTPUT_DATASET_NAME}${ACTION_SUFFIX}${DEPTH_SUFFIX}"
 OUTPUT="${OUTPUT:-${OUTPUT_DIR:-data/collect/processed/$DEFAULT_PROCESSED_DATASET_NAME/data.tar}}"
 NUM_CONDITION_POINTS="${NUM_CONDITION_POINTS:-1024}"
@@ -46,6 +51,7 @@ USE_ACTUAL_OBJECT_CONDITION="${USE_ACTUAL_OBJECT_CONDITION:-True}"
 USE_SYNTHETIC_ROBOT_POINTCLOUD="${USE_SYNTHETIC_ROBOT_POINTCLOUD:-True}"
 WITH_BASE="${WITH_BASE:-True}"
 RELATIVE_POSE_TO_BASE="${RELATIVE_POSE_TO_BASE:-True}"
+PC_FRAME="${PC_FRAME:-cam}"
 NUM_ROBOT_POINTS="${NUM_ROBOT_POINTS:-1024}"
 # ROBOT_POINTCLOUD_MODE="${ROBOT_POINTCLOUD_MODE:-both}"
 ROBOT_POINTCLOUD_MODE="${ROBOT_POINTCLOUD_MODE:-hands}"
@@ -73,10 +79,15 @@ if [[ "$RELATIVE_POSE_TO_BASE_ENABLED" == true && "$WITH_BASE_ENABLED" != true ]
   echo "RELATIVE_POSE_TO_BASE=True requires WITH_BASE=True" >&2
   exit 2
 fi
+case "${PC_FRAME,,}" in
+  cam) PC_FRAME=cam; POINTCLOUD_COORDINATE_FRAME=ego_camera ;;
+  base) PC_FRAME=base; POINTCLOUD_COORDINATE_FRAME=pelvis_heading ;;
+  *) echo "PC_FRAME must be cam or base" >&2; exit 2 ;;
+esac
 if [[ "$RELATIVE_POSE_TO_BASE_ENABLED" == true ]]; then
-  CONDITION_POINTCLOUD_FRAME=pelvis_heading
+  MOTION_CONDITION_FRAME=pelvis_heading
 else
-  CONDITION_POINTCLOUD_FRAME=ego_camera
+  MOTION_CONDITION_FRAME=ego_camera
 fi
 
 if ! [[ "$MIN_EPI_LEN" =~ ^[0-9]+$ ]]; then
@@ -88,6 +99,7 @@ extra_args=(--min-epi-len "$MIN_EPI_LEN")
 extra_args+=(
   --with-base "$WITH_BASE_ENABLED"
   --relative-pose-to-base "$RELATIVE_POSE_TO_BASE_ENABLED"
+  --pc-frame "$PC_FRAME"
 )
 if [[ -n "$NUM_CONDITION_POINTS" ]]; then
   extra_args+=(--num-condition-points "$NUM_CONDITION_POINTS")
@@ -138,7 +150,7 @@ if [[ "$INCLUDE_PREV_ENABLED" == "true" ]]; then
   extra_args+=(--include-prev)
 fi
 if [[ "$DEPTH_ENABLED" == "true" ]]; then
-  extra_args+=(--use-depth)
+  extra_args+=(--use-depth --depth-source "$DEPTH_SOURCE")
 else
   extra_args+=(--no-use-depth)
 fi
@@ -171,8 +183,8 @@ else
   echo "Motion condition: recorded final reference wrists/ankles + remaining tracked bodies (58D)"
 fi
 echo "With base / relative endpoint poses: $WITH_BASE_ENABLED / $RELATIVE_POSE_TO_BASE_ENABLED"
-echo "Condition object point-cloud frame: $CONDITION_POINTCLOUD_FRAME"
-echo "Remaining motion-condition position frame: $CONDITION_POINTCLOUD_FRAME"
+echo "Shared PC frame (observation/robot/condition): $PC_FRAME ($POINTCLOUD_COORDINATE_FRAME)"
+echo "Remaining motion-condition position frame: $MOTION_CONDITION_FRAME"
 echo "Condition points: total=$NUM_CONDITION_POINTS object=$NUM_OBJECT_CONDITION_POINTS terrain=${NUM_TERRAIN_CONDITION_POINTS:-0}"
 echo "Use actual object condition: $USE_ACTUAL_OBJECT_CONDITION"
 echo "Object condition point cloud: $OBJECT_POINTCLOUD_PATHS"
@@ -182,7 +194,7 @@ echo "Use delta action: $USE_DELTA_ACTION"
 echo "Minimum processed episode length: $MIN_EPI_LEN"
 echo "Trajectory identity: $([[ "$ANONYMIZE_SOURCE_ROUTING_ENABLED" == true ]] && echo traj_id-only || echo source-routing-preserved)"
 echo "Include dynamics / previous action: $INCLUDE_VEL_ENABLED / $INCLUDE_PREV_ENABLED"
-echo "Depth observation data: $DEPTH_ENABLED (1x18x32, normalized metric depth)"
+echo "Depth observation data: $DEPTH_ENABLED (source=$DEPTH_SOURCE, 1x18x32 normalized metric depth)"
 
 python -m ohm.collect.process \
   --input "$INPUT_DIR" \

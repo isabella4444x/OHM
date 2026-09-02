@@ -26,8 +26,12 @@ camera:
 
 use_delta_action: false
 use_depth: ${task.use_depth}
+depth_source: ${task.depth_source}
+depth_output_size: ${task.depth_output_size}
+depth_crop: ${task.depth_crop}
 with_base: ${task.with_base}
 relative_pose_to_base: ${task.relative_pose_to_base}
+pc_frame: ${task.pc_frame}
 include_vel: ${task.include_vel}
 include_prev: ${task.include_prev}
 condition_pointcloud_coordinate_frame: ${task.condition_pointcloud_coordinate_frame}
@@ -104,7 +108,7 @@ augmentation:
   cond_aug_prob: 0.75
   condition_temporally_consistent: true
 
-  # Object/reference condition PC in pelvis-heading coordinates.
+  # Object/reference condition PC in the shared task.pc_frame coordinates.
   augment_condition_pointcloud: true
   point_cloud_jitter_std: 0.003
   point_cloud_translation_std: 0.005

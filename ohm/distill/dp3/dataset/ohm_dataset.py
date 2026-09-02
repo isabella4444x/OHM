@@ -64,8 +64,12 @@ class OHMDP3Dataset(BaseDataset):
         use_depth: bool = False,
         expected_use_delta_action: bool | None = None,
         expected_use_depth: bool | None = None,
+        expected_depth_source: str | None = None,
+        expected_depth_shape: Sequence[int] | None = None,
+        expected_depth_crop: Sequence[int] | None = None,
         expected_with_base: bool | None = None,
         expected_relative_pose_to_base: bool | None = None,
+        expected_pc_frame: str | None = None,
         expected_include_vel: bool | None = None,
         expected_include_prev: bool | None = None,
         expected_actual_condition_timestep_offset: int | None = None,
@@ -127,6 +131,11 @@ class OHMDP3Dataset(BaseDataset):
             if expected_relative_pose_to_base is None
             else bool(expected_relative_pose_to_base)
         )
+        self.pc_frame = (
+            None if expected_pc_frame is None else str(expected_pc_frame).strip().lower()
+        )
+        if self.pc_frame not in {None, "cam", "base"}:
+            raise ValueError("expected_pc_frame must be 'cam', 'base', or None")
         self.include_vel = (
             None if expected_include_vel is None else bool(expected_include_vel)
         )
@@ -141,8 +150,12 @@ class OHMDP3Dataset(BaseDataset):
             shards,
             self.use_delta_action,
             expected_use_depth,
+            expected_depth_source,
+            expected_depth_shape,
+            expected_depth_crop,
             self.with_base,
             self.relative_pose_to_base,
+            self.pc_frame,
             self.include_vel,
             self.include_prev,
             expected_actual_condition_timestep_offset,
@@ -211,8 +224,12 @@ class OHMDP3Dataset(BaseDataset):
         shards: list[Path],
         expected_use_delta_action: bool | None,
         expected_use_depth: bool | None,
+        expected_depth_source: str | None,
+        expected_depth_shape: Sequence[int] | None,
+        expected_depth_crop: Sequence[int] | None,
         expected_with_base: bool | None,
         expected_relative_pose_to_base: bool | None,
+        expected_pc_frame: str | None,
         expected_include_vel: bool | None,
         expected_include_prev: bool | None,
         expected_actual_condition_timestep_offset: int | None,
@@ -221,8 +238,12 @@ class OHMDP3Dataset(BaseDataset):
         if (
             expected_use_delta_action is None
             and expected_use_depth is None
+            and expected_depth_source is None
+            and expected_depth_shape is None
+            and expected_depth_crop is None
             and expected_with_base is None
             and expected_relative_pose_to_base is None
+            and expected_pc_frame is None
             and expected_include_vel is None
             and expected_include_prev is None
             and expected_actual_condition_timestep_offset is None
@@ -267,6 +288,36 @@ class OHMDP3Dataset(BaseDataset):
                         f"use_depth={actual_use_depth}. Reprocess the data with matching "
                         "--use-depth/--no-use-depth."
                     )
+                if expected_use_depth:
+                    actual_depth_source = metadata.get("depth_source")
+                    actual_depth_shape = metadata.get("depth_shape")
+                    actual_depth_crop = metadata.get("depth_crop")
+                    if (
+                        expected_depth_source is not None
+                        and actual_depth_source != str(expected_depth_source)
+                    ):
+                        raise ValueError(
+                            "Training depth-source mismatch: "
+                            f"config={expected_depth_source!r}, data={actual_depth_source!r}."
+                        )
+                    if (
+                        expected_depth_shape is not None
+                        and list(actual_depth_shape or [])
+                        != [int(value) for value in expected_depth_shape]
+                    ):
+                        raise ValueError(
+                            "Training depth-shape mismatch: "
+                            f"config={list(expected_depth_shape)}, data={actual_depth_shape}."
+                        )
+                    if (
+                        expected_depth_crop is not None
+                        and list(actual_depth_crop or [])
+                        != [int(value) for value in expected_depth_crop]
+                    ):
+                        raise ValueError(
+                            "Training depth-crop mismatch: "
+                            f"config={list(expected_depth_crop)}, data={actual_depth_crop}."
+                        )
             if expected_use_delta_action:
                 delta_contract = (
                     metadata.get("action_units"),
@@ -288,6 +339,7 @@ class OHMDP3Dataset(BaseDataset):
                     )
             actual_with_base = bool(metadata.get("with_base", False))
             actual_relative = bool(metadata.get("relative_pose_to_base", False))
+            actual_pc_frame = metadata.get("pc_frame")
             actual_include_vel = bool(metadata.get("include_vel", False))
             actual_include_prev = bool(metadata.get("include_prev", False))
             actual_condition_pc_frame = metadata.get(
@@ -304,6 +356,47 @@ class OHMDP3Dataset(BaseDataset):
             actual_condition_frame_offset = int(
                 metadata.get("object_condition_frame_timestep_offset", 0)
             )
+            if expected_pc_frame is not None:
+                if actual_pc_frame is None:
+                    raise ValueError(
+                        f"{shard} predates the explicit shared PC_FRAME contract. "
+                        "Reprocess the raw data."
+                    )
+                actual_pc_frame = str(actual_pc_frame).strip().lower()
+                if actual_pc_frame != expected_pc_frame:
+                    raise ValueError(
+                        "Training point-cloud frame mismatch: "
+                        f"config pc_frame={expected_pc_frame!r}, but {shard} declares "
+                        f"pc_frame={actual_pc_frame!r}. Reprocess the data."
+                    )
+                expected_coordinate_frame = (
+                    "pelvis_heading" if expected_pc_frame == "base" else "ego_camera"
+                )
+                if actual_condition_pc_frame != expected_coordinate_frame:
+                    raise ValueError(
+                        "Training condition-pointcloud frame mismatch: "
+                        f"dataset declares {actual_condition_pc_frame!r}, expected "
+                        f"{expected_coordinate_frame!r} for pc_frame={expected_pc_frame!r}."
+                    )
+                frame_map = metadata.get("pointcloud_coordinate_frames", {})
+                for field in (
+                    "observation_pointcloud",
+                    "condition_pointcloud",
+                    "condition_object_pointcloud",
+                    "condition_terrain_pointcloud",
+                    "synthetic_robot_pointcloud",
+                ):
+                    actual_frame = (
+                        frame_map.get(field)
+                        if isinstance(frame_map, dict)
+                        else None
+                    )
+                    if actual_frame != expected_coordinate_frame:
+                        raise ValueError(
+                            "Training point-cloud fields do not share PC_FRAME: "
+                            f"{field}={actual_frame!r}, expected "
+                            f"{expected_coordinate_frame!r} in {shard}. Reprocess the data."
+                        )
             if (
                 expected_actual_condition_timestep_offset is not None
                 and actual_condition_offset
@@ -356,12 +449,6 @@ class OHMDP3Dataset(BaseDataset):
                     f"include_prev={actual_include_prev}. Reprocess the data."
                 )
             if expected_relative_pose_to_base:
-                if actual_condition_pc_frame != "pelvis_heading":
-                    raise ValueError(
-                        "Training condition-pointcloud frame mismatch: "
-                        "relative_pose_to_base=True requires pelvis_heading, but "
-                        f"{shard} declares {actual_condition_pc_frame!r}. Reprocess the data."
-                    )
                 if actual_motion_remaining_frame != "pelvis_heading":
                     raise ValueError(
                         "Training motion-condition frame mismatch: "

@@ -24,9 +24,11 @@ from ohm.distill.dp3.pointcloud_utils import (
     build_robot_pointcloud,
     matrix_to_quat_xyzw,
     quat_xyzw_to_matrix,
+    transform_camera_points_to_base_heading,
     transform_poses_to_base_heading,
     transform_poses_to_camera,
 )
+from ohm.distill.dp3.depth_utils import preprocess_depth_tensor
 
 
 @dataclass(frozen=True)
@@ -118,6 +120,37 @@ def _camera_pose_env_local(env: Any, camera_pose: torch.Tensor) -> torch.Tensor:
     """
     del env
     return camera_pose
+
+
+def _build_online_depth_image(
+    camera_obs: dict[str, Any],
+    *,
+    source: str,
+    max_depth_m: float,
+    output_size: Sequence[int],
+    crop: Sequence[int],
+) -> torch.Tensor:
+    """Build the exact compact depth tensor used during offline processing."""
+    source = str(source).strip().lower()
+    if source not in {"raw", "noised"}:
+        raise ValueError("Depth source must be 'raw' or 'noised'")
+    depth_key = "depth_noised" if source == "noised" else "depth"
+    selected_depth = camera_obs.get(depth_key)
+    if not isinstance(selected_depth, torch.Tensor):
+        raise RuntimeError(
+            f"Student use_depth=True requires camera observation {depth_key!r}"
+        )
+    return preprocess_depth_tensor(
+        selected_depth,
+        valid_mask=(
+            camera_obs.get("depth_valid", camera_obs.get("mask"))
+            if source == "noised"
+            else None
+        ),
+        max_depth_m=float(max_depth_m),
+        output_size=output_size,
+        crop=crop,
+    )
 
 
 def _reference_camera_pose_from_rigid_mount(
@@ -247,6 +280,36 @@ class PolicyStateBuilder:
             getattr(student_cfg, "relative_pose_to_base", False)
         )
         task_cfg = getattr(student_cfg, "task", None)
+        configured_pc_frame = getattr(
+            student_cfg, "pc_frame", getattr(task_cfg, "pc_frame", None)
+        )
+        if configured_pc_frame is None:
+            raise ValueError(
+                "Student checkpoint/config predates the explicit shared PC_FRAME "
+                "contract. Reprocess and retrain before DAgGER/evaluation."
+            )
+        self.pc_frame = str(configured_pc_frame).strip().lower()
+        if self.pc_frame not in {"cam", "base"}:
+            raise ValueError("Student pc_frame must be 'cam' or 'base'")
+        policy_cfg = getattr(student_cfg, "policy", None)
+        self.use_depth = bool(getattr(policy_cfg, "use_depth", False))
+        self.depth_source = str(
+            getattr(task_cfg, "depth_source", getattr(student_cfg, "depth_source", "noised"))
+        ).strip().lower()
+        if self.depth_source not in {"raw", "noised"}:
+            raise ValueError("Student depth_source must be 'raw' or 'noised'")
+        self.depth_output_size = tuple(
+            int(value)
+            for value in getattr(
+                task_cfg, "depth_output_size", getattr(student_cfg, "depth_output_size", (18, 32))
+            )
+        )
+        self.depth_crop = tuple(
+            int(value)
+            for value in getattr(
+                task_cfg, "depth_crop", getattr(student_cfg, "depth_crop", (2, 2, 2, 2))
+            )
+        )
         self.include_vel = bool(
             getattr(student_cfg, "include_vel", getattr(task_cfg, "include_vel", False))
         )
@@ -264,7 +327,7 @@ class PolicyStateBuilder:
         if configured_object_offset is None or configured_frame_offset is None:
             raise ValueError(
                 "Student checkpoint/config predates the explicit object(t+1) @ "
-                "pelvis(t+1) contract. Reprocess and retrain before DAgGER."
+                "frame(t+1) contract. Reprocess and retrain before DAgGER."
             )
         if int(configured_object_offset) != int(contract.object_condition_timestep_offset):
             raise ValueError(
@@ -391,6 +454,21 @@ class PolicyStateBuilder:
         }
         camera_pose_np = _numpy(camera_pose)
         metadata = _metadata(env, motion)
+        body_names = [str(name) for name in metadata["body_names"]]
+        actual_base_index = _find_body_index(body_names)
+        actual_base_position = channels["robot_body_pos_w"][:, actual_base_index]
+        actual_base_quaternion = channels["robot_body_quat_w"][:, actual_base_index]
+        if self.pc_frame == "base":
+            obs_pc = torch.as_tensor(
+                transform_camera_points_to_base_heading(
+                    _numpy(obs_pc),
+                    camera_pose_np,
+                    actual_base_position,
+                    actual_base_quaternion,
+                ),
+                device=device,
+                dtype=torch.float32,
+            )
         proprio, _ = _build_proprio(
             channels,
             metadata,
@@ -401,14 +479,24 @@ class PolicyStateBuilder:
             include_prev=self.include_prev,
         )
 
-        robot_pos_cam, robot_quat_cam = transform_poses_to_camera(
-            channels["robot_body_pos_w"], channels["robot_body_quat_w"], camera_pose_np
-        )
+        if self.pc_frame == "base":
+            robot_pos_pc, robot_quat_pc = transform_poses_to_base_heading(
+                channels["robot_body_pos_w"],
+                channels["robot_body_quat_w"],
+                actual_base_position,
+                actual_base_quaternion,
+            )
+        else:
+            robot_pos_pc, robot_quat_pc = transform_poses_to_camera(
+                channels["robot_body_pos_w"],
+                channels["robot_body_quat_w"],
+                camera_pose_np,
+            )
         robot_pc_count = int(
             self.cfg.policy.shape_meta.obs.synthetic_robot_pointcloud.shape[0]
         )
         robot_pc = build_robot_pointcloud(
-            _as_object_pose(robot_pos_cam, robot_quat_cam),
+            _as_object_pose(robot_pos_pc, robot_quat_pc),
             metadata["body_names"],
             self.contract.robot_pointcloud_path,
             self.templates,
@@ -422,6 +510,22 @@ class PolicyStateBuilder:
                 robot_pc, device=device, dtype=torch.float32
             ),
         }
+        if self.use_depth:
+            max_depth_m = getattr(simulator, "_ego_pointcloud_max_distance", None)
+            if max_depth_m is None:
+                camera_settings = getattr(env, "ego_camera_settings", None)
+                max_depth_m = getattr(camera_settings, "max_distance", None)
+            if max_depth_m is None:
+                raise RuntimeError(
+                    "Cannot determine the ego-camera max depth needed for online normalization"
+                )
+            policy_obs["depth_image"] = _build_online_depth_image(
+                camera_obs,
+                source=self.depth_source,
+                max_depth_m=float(max_depth_m),
+                output_size=self.depth_output_size,
+                crop=self.depth_crop,
+            ).to(device=device, dtype=torch.float32)
         if not build_conditions:
             return policy_obs, {}, None
 
@@ -434,7 +538,6 @@ class PolicyStateBuilder:
         )
         if not isinstance(camera_attachment_body_name, str):
             raise RuntimeError("Ego camera attachment body is unavailable in the simulator")
-        body_names = [str(name) for name in metadata["body_names"]]
         tracked_body_names = [str(name) for name in metadata["tracked_body_names"]]
         reference_base_index = _find_body_index(tracked_body_names)
         # ``d435_link`` is a camera-only fixed URDF link and therefore is not
@@ -464,7 +567,6 @@ class PolicyStateBuilder:
         )
         current_camera_parent_pos = channels["robot_body_pos_w"][:, current_camera_parent_index]
         current_camera_parent_quat = channels["robot_body_quat_w"][:, current_camera_parent_index]
-        actual_base_index = _find_body_index(body_names)
         actual_object_pos, actual_object_quat = (None, None)
         if use_actual_object_condition and self.contract.object_pointcloud_paths:
             actual_object_pos, actual_object_quat = _actual_object_pose_env_local(env, origins)
@@ -508,7 +610,7 @@ class PolicyStateBuilder:
                     object_quat = actual_object_quat[:, None, :]
                     object_base_pos = channels["robot_body_pos_w"][:, actual_base_index]
                     object_base_quat = channels["robot_body_quat_w"][:, actual_base_index]
-                    if self.relative_pose_to_base:
+                    if self.pc_frame == "base":
                         object_pos_condition, object_quat_condition = transform_poses_to_base_heading(
                             object_pos,
                             object_quat,
@@ -560,7 +662,7 @@ class PolicyStateBuilder:
                             object_pos = object_pos[:, None, :]
                         if object_quat.ndim == 2:
                             object_quat = object_quat[:, None, :]
-                        if self.relative_pose_to_base:
+                        if self.pc_frame == "base":
                             object_pos_condition, object_quat_condition = transform_poses_to_base_heading(
                                 object_pos,
                                 object_quat,
@@ -630,7 +732,7 @@ class PolicyStateBuilder:
         return policy_obs, policy_cond, future_cond
 
     def build_actual_object_condition_pointcloud(self) -> torch.Tensor:
-        """Build current actual object PC in the current actual body frame.
+        """Build current actual object PC in the current declared PC frame.
 
         The collector calls this once per pre-step state, stores it beside the
         transition, and later shifts the PC by ``object_condition_timestep_offset``.
@@ -654,7 +756,7 @@ class PolicyStateBuilder:
         object_pos = object_pos[:, None, :]
         object_quat = object_quat[:, None, :]
 
-        if self.relative_pose_to_base:
+        if self.pc_frame == "base":
             object_pos_condition, object_quat_condition = transform_poses_to_base_heading(
                 object_pos,
                 object_quat,

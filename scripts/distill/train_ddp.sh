@@ -25,8 +25,12 @@ WANDB_NAME="${WANDB_NAME:-}"
 WANDB_MESSAGE="${WANDB_MESSAGE:-}"
 USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
 USE_DEPTH="${USE_DEPTH:-False}"
+DEPTH_SOURCE="${DEPTH_SOURCE:-noised}"
 WITH_BASE="${WITH_BASE:-True}"
 RELATIVE_POSE_TO_BASE="${RELATIVE_POSE_TO_BASE:-True}"
+PC_FRAME="${PC_FRAME:-cam}"
+POINTCLOUD_ENCODER="${POINTCLOUD_ENCODER:-dp3}"
+SHARE_ENCODER="${SHARE_ENCODER:-False}"
 USE_D435_CAMERA="${USE_D435_CAMERA:-False}"
 
 case "${USE_DELTA_ACTION,,}" in
@@ -45,6 +49,10 @@ case "${USE_DEPTH,,}" in
   false|0|no|n|off) USE_DEPTH_HYDRA=false; DEPTH_SUFFIX= ;;
   *) echo "USE_DEPTH must be true/false or 1/0" >&2; exit 2 ;;
 esac
+case "${DEPTH_SOURCE,,}" in
+  raw|noised) DEPTH_SOURCE_HYDRA="${DEPTH_SOURCE,,}" ;;
+  *) echo "DEPTH_SOURCE must be raw or noised" >&2; exit 2 ;;
+esac
 
 case "${WITH_BASE,,}" in
   true|1|yes|y|on) WITH_BASE_HYDRA=true ;;
@@ -55,6 +63,25 @@ case "${RELATIVE_POSE_TO_BASE,,}" in
   true|1|yes|y|on) RELATIVE_POSE_TO_BASE_HYDRA=true ;;
   false|0|no|n|off) RELATIVE_POSE_TO_BASE_HYDRA=false ;;
   *) echo "RELATIVE_POSE_TO_BASE must be true/false or 1/0" >&2; exit 2 ;;
+esac
+case "${PC_FRAME,,}" in
+  cam) PC_FRAME_HYDRA=cam ;;
+  base) PC_FRAME_HYDRA=base ;;
+  *) echo "PC_FRAME must be cam or base" >&2; exit 2 ;;
+esac
+case "${POINTCLOUD_ENCODER,,}" in
+  dp3|dp3_large|dgcnn|pointnet2|pointnet2_ssg_cuda)
+    POINTCLOUD_ENCODER_HYDRA="${POINTCLOUD_ENCODER,,}"
+    ;;
+  *)
+    echo "POINTCLOUD_ENCODER must be dp3, dp3_large, dgcnn, pointnet2, or pointnet2_ssg_cuda" >&2
+    exit 2
+    ;;
+esac
+case "${SHARE_ENCODER,,}" in
+  true|1|yes|y|on) SHARE_ENCODER_HYDRA=true ;;
+  false|0|no|n|off) SHARE_ENCODER_HYDRA=false ;;
+  *) echo "SHARE_ENCODER must be true/false or 1/0" >&2; exit 2 ;;
 esac
 case "${USE_D435_CAMERA,,}" in
   true|1|yes|y|on) USE_D435_CAMERA_HYDRA=true ;;
@@ -74,7 +101,10 @@ echo "Dataset name: $DATASET_NAME"
 echo "OHM DP3 data: $OHM_DP3_DATA"
 echo "Use delta action: $USE_DELTA_ACTION_HYDRA"
 echo "Use depth observation: $USE_DEPTH_HYDRA"
+echo "Depth source / compact input: $DEPTH_SOURCE_HYDRA / 1x18x32"
 echo "With base / relative endpoint poses: $WITH_BASE_HYDRA / $RELATIVE_POSE_TO_BASE_HYDRA"
+echo "Shared observation/synthetic/condition PC frame: $PC_FRAME_HYDRA"
+echo "Point-cloud encoder / shared weights: $POINTCLOUD_ENCODER_HYDRA / $SHARE_ENCODER_HYDRA"
 echo "D435 camera data/deployment profile: $USE_D435_CAMERA_HYDRA"
 echo "GPUs: $NUM_GPUS; mixed precision: $MIXED_PRECISION; config: $CONFIG_NAME"
 echo "W&B: mode=$WANDB_MODE project=$WANDB_PROJECT group=$WANDB_GROUP name=${WANDB_NAME:-<config-default>} message=${WANDB_MESSAGE:-<empty>}"
@@ -91,8 +121,12 @@ hydra_args=(
   "message=$WANDB_MESSAGE"
   "use_delta_action=$USE_DELTA_ACTION_HYDRA"
   "task.use_depth=$USE_DEPTH_HYDRA"
+  "task.depth_source=$DEPTH_SOURCE_HYDRA"
   "task.with_base=$WITH_BASE_HYDRA"
   "task.relative_pose_to_base=$RELATIVE_POSE_TO_BASE_HYDRA"
+  "task.pc_frame=$PC_FRAME_HYDRA"
+  "policy.encoder_type=$POINTCLOUD_ENCODER_HYDRA"
+  "policy.share_encoder=$SHARE_ENCODER_HYDRA"
   "camera.use_d435_camera=$USE_D435_CAMERA_HYDRA"
 )
 if [[ -n "$WANDB_NAME" ]]; then

@@ -21,7 +21,9 @@ from ohm.distill.dp3.pointcloud_utils import (
     build_condition_pointcloud,
     build_robot_pointcloud,
     build_terrain_pointcloud,
+    transform_camera_points_to_base_heading,
     transform_poses_to_base_heading,
+    transform_points_to_base_heading,
     transform_points_to_camera,
     transform_poses_to_camera,
     quat_xyzw_to_matrix,
@@ -743,6 +745,7 @@ def process_episode(
     use_synthetic_robot_pointcloud: bool = True,
     use_actual_object_condition: bool = False,
     actual_condition_timestep_offset: int = 1,
+    pc_frame: str = "cam",
     with_base: bool = False,
     relative_pose_to_base: bool = False,
     include_vel: bool = False,
@@ -755,6 +758,9 @@ def process_episode(
 ) -> tuple[dict[str, np.ndarray], dict[str, object]]:
     """Build one named-array distillation sample from a raw rollout."""
     _validate_base_pose_options(with_base, relative_pose_to_base)
+    pc_frame = str(pc_frame).strip().lower()
+    if pc_frame not in {"cam", "base"}:
+        raise ValueError("pc_frame must be 'cam' or 'base'")
     if int(actual_condition_timestep_offset) < 0:
         raise ValueError("actual_condition_timestep_offset must be non-negative")
     randomize_trajectory = _validate_trajectory_reference_contract(raw)
@@ -832,7 +838,7 @@ def process_episode(
         # Vid2Dex hindsight semantics: condition object(t+offset) is expressed
         # in the body/camera frame belonging to t+offset, even though the
         # observation, action, and motion condition remain transition row t.
-        if relative_pose_to_base:
+        if pc_frame == "base":
             actual_condition_base_positions = np.asarray(
                 raw.channels["robot_body_pos_w"][actual_offset:], dtype=np.float32
             )
@@ -860,7 +866,7 @@ def process_episode(
         # Keep only the actual pelvis pose used to express hindsight object PCs.
         # Saving all robot body poses at t+offset is unnecessary for training and
         # substantially larger than the single 7D pose needed by replay.
-        if relative_pose_to_base:
+        if pc_frame == "base":
             if (
                 actual_condition_base_positions is None
                 or actual_condition_base_quaternions is None
@@ -885,39 +891,51 @@ def process_episode(
     if camera_pose.shape != (length, 7):
         raise ValueError(f"ego_camera_pose must be (T,7) XYZW, got {camera_pose.shape}")
     templates = _TEMPLATES
+    condition_base_position: np.ndarray | None = None
+    condition_base_quaternion: np.ndarray | None = None
+    condition_camera_pose: np.ndarray | None = None
+    if pc_frame == "base":
+        if apply_actual_object_condition:
+            if (
+                actual_condition_base_positions is None
+                or actual_condition_base_quaternions is None
+            ):
+                raise RuntimeError("Missing t+offset actual pelvis pose")
+            base_positions = actual_condition_base_positions
+            base_quaternions = actual_condition_base_quaternions
+            base_names = [str(name) for name in raw.metadata.get("body_names", [])]
+        else:
+            base_positions = np.asarray(channels["reference_body_pos_w"], dtype=np.float32)
+            base_quaternions = np.asarray(channels["reference_body_quat_w"], dtype=np.float32)
+            base_names = [str(name) for name in raw.metadata.get("tracked_body_names", [])]
+        base_index = _find_body_index(base_names)
+        condition_base_position = base_positions[:, base_index]
+        condition_base_quaternion = base_quaternions[:, base_index]
+    else:
+        condition_camera_pose = (
+            actual_condition_camera_pose
+            if apply_actual_object_condition
+            else camera_pose
+        )
+        if condition_camera_pose is None:
+            raise RuntimeError("Missing t+offset actual camera pose")
+
     if object_point_count > 0 and object_mesh_paths:
-        if relative_pose_to_base:
-            if apply_actual_object_condition:
-                if (
-                    actual_condition_base_positions is None
-                    or actual_condition_base_quaternions is None
-                ):
-                    raise RuntimeError("Missing t+offset actual pelvis pose")
-                base_positions = actual_condition_base_positions
-                base_quaternions = actual_condition_base_quaternions
-                base_names = [str(name) for name in raw.metadata.get("body_names", [])]
-            else:
-                base_positions = np.asarray(channels["reference_body_pos_w"], dtype=np.float32)
-                base_quaternions = np.asarray(channels["reference_body_quat_w"], dtype=np.float32)
-                base_names = [str(name) for name in raw.metadata.get("tracked_body_names", [])]
-            base_index = _find_body_index(base_names)
+        if pc_frame == "base":
+            if condition_base_position is None or condition_base_quaternion is None:
+                raise RuntimeError("Missing condition pelvis pose")
             object_pos_condition, object_quat_condition = transform_poses_to_base_heading(
                 condition_pos,
                 condition_quat,
-                base_positions[:, base_index],
-                base_quaternions[:, base_index],
+                condition_base_position,
+                condition_base_quaternion,
             )
             condition_object_pointcloud_frame = "pelvis_heading"
         else:
-            object_camera_pose = (
-                actual_condition_camera_pose
-                if apply_actual_object_condition
-                else camera_pose
-            )
-            if object_camera_pose is None:
-                raise RuntimeError("Missing t+offset actual camera pose")
+            if condition_camera_pose is None:
+                raise RuntimeError("Missing condition camera pose")
             object_pos_condition, object_quat_condition = transform_poses_to_camera(
-                condition_pos, condition_quat, object_camera_pose
+                condition_pos, condition_quat, condition_camera_pose
             )
             condition_object_pointcloud_frame = "ego_camera"
         condition_object_pointcloud = build_condition_pointcloud(
@@ -929,9 +947,21 @@ def process_episode(
     else:
         condition_object_pointcloud = None
         condition_object_pointcloud_frame = (
-            "pelvis_heading" if relative_pose_to_base else "ego_camera"
+            "pelvis_heading" if pc_frame == "base" else "ego_camera"
         )
-    center_source = channels.get("reference_root_pos_w", channels.get("reference_object_pos_w"))
+    if apply_actual_object_condition:
+        center_source = next_reference_channels.get(
+            "next_reference_root_pos_w",
+            next_reference_channels.get("next_reference_object_pos_w"),
+        )
+    else:
+        center_source = channels.get(
+            "reference_root_pos_w", channels.get("reference_object_pos_w")
+        )
+    if center_source is None:
+        center_source = channels.get(
+            "reference_root_pos_w", channels.get("reference_object_pos_w")
+        )
     centers = (
         center_source[:, 0] if center_source is not None and center_source.ndim == 3
         else center_source if center_source is not None
@@ -950,12 +980,35 @@ def process_episode(
     if condition_terrain_pointcloud is None:
         condition_terrain_pointcloud = np.zeros((length, 0, 3), dtype=np.float32)
     elif condition_terrain_pointcloud.shape[1] > 0:
-        condition_terrain_pointcloud = transform_points_to_camera(
-            condition_terrain_pointcloud, camera_pose
-        )
+        if pc_frame == "base":
+            if condition_base_position is None or condition_base_quaternion is None:
+                raise RuntimeError("Missing condition pelvis pose")
+            condition_terrain_pointcloud = transform_points_to_base_heading(
+                condition_terrain_pointcloud,
+                condition_base_position,
+                condition_base_quaternion,
+            )
+        else:
+            if condition_camera_pose is None:
+                raise RuntimeError("Missing condition camera pose")
+            condition_terrain_pointcloud = transform_points_to_camera(
+                condition_terrain_pointcloud, condition_camera_pose
+            )
     condition_pointcloud = np.concatenate(
         [condition_object_pointcloud, condition_terrain_pointcloud], axis=1
     ).astype(np.float32)
+    if pc_frame == "base":
+        if condition_base_position is None or condition_base_quaternion is None:
+            raise RuntimeError("Missing condition pelvis pose")
+        condition_pointcloud_frame_pose = np.concatenate(
+            [condition_base_position, condition_base_quaternion], axis=-1
+        ).astype(np.float32)
+    else:
+        if condition_camera_pose is None:
+            raise RuntimeError("Missing condition camera pose")
+        condition_pointcloud_frame_pose = np.asarray(
+            condition_camera_pose, dtype=np.float32
+        )
 
     proprio, proprio_layout = _build_proprio(
         channels,
@@ -1044,6 +1097,21 @@ def process_episode(
     observation_pointcloud = np.asarray(
         channels.get("observation_pointcloud", np.zeros((length, 0, 3))), dtype=np.float32
     )
+    robot_pos = np.asarray(channels.get("robot_body_pos_w"), dtype=np.float32)
+    robot_quat = np.asarray(channels.get("robot_body_quat_w"), dtype=np.float32)
+    robot_names = [str(name) for name in raw.metadata.get("body_names", [])]
+    if robot_pos.shape[:2] != robot_quat.shape[:2] or robot_pos.shape[1] != len(robot_names):
+        raise ValueError("Robot body poses do not match metadata body_names")
+    actual_base_index = _find_body_index(robot_names)
+    actual_base_position = robot_pos[:, actual_base_index]
+    actual_base_quaternion = robot_quat[:, actual_base_index]
+    if pc_frame == "base" and observation_pointcloud.shape[1] > 0:
+        observation_pointcloud = transform_camera_points_to_base_heading(
+            observation_pointcloud,
+            camera_pose,
+            actual_base_position,
+            actual_base_quaternion,
+        )
     depth_image: np.ndarray | None = None
     resolved_depth_source = "disabled"
     resolved_depth_max_distance_m: float | None = None
@@ -1059,6 +1127,25 @@ def process_episode(
             # Current compact collection format already stores the exact
             # normalized/cropped/resized student input. Convert float16 storage
             # back to float32 without repeating preprocessing.
+            stored_depth_source = str(
+                raw.metadata.get("depth_storage_source", depth_source)
+            ).strip().lower()
+            if stored_depth_source != depth_source:
+                raise ValueError(
+                    "Collected compact depth source does not match processing: "
+                    f"stored={stored_depth_source!r}, requested={depth_source!r}. "
+                    "Recollect or use matching DEPTH_SOURCE."
+                )
+            stored_depth_crop = tuple(
+                int(value)
+                for value in raw.metadata.get("depth_crop", depth_crop)
+            )
+            if stored_depth_crop != tuple(int(value) for value in depth_crop):
+                raise ValueError(
+                    "Collected compact depth crop does not match processing: "
+                    f"stored={stored_depth_crop}, requested={tuple(depth_crop)}. "
+                    "Compact depth cannot be recropped after collection."
+                )
             depth_image = np.asarray(
                 channels["ego_camera_depth_image"], dtype=np.float32
             )
@@ -1069,9 +1156,7 @@ def process_episode(
                     f"stored={depth_image.shape}, requested={expected_shape}. "
                     "Recollect to change depth crop/resolution."
                 )
-            resolved_depth_source = str(
-                raw.metadata.get("depth_storage_source", depth_source)
-            )
+            resolved_depth_source = stored_depth_source
         else:
             # Backward compatibility for older rollouts that saved metric depth.
             preferred_key = (
@@ -1102,18 +1187,21 @@ def process_episode(
                 crop=depth_crop,
             )
     if use_synthetic_robot_pointcloud:
-        robot_pos = np.asarray(channels.get("robot_body_pos_w"), dtype=np.float32)
-        robot_quat = np.asarray(channels.get("robot_body_quat_w"), dtype=np.float32)
-        robot_names = [str(name) for name in raw.metadata.get("body_names", [])]
         if not robot_pointcloud_path:
             raise ValueError("use_synthetic_robot_pointcloud requires --robot-pointcloud-path")
-        if robot_pos.shape[:2] != robot_quat.shape[:2] or robot_pos.shape[1] != len(robot_names):
-            raise ValueError("Robot body poses do not match metadata body_names")
-        robot_pos_cam, robot_quat_cam = transform_poses_to_camera(
-            robot_pos, robot_quat, camera_pose
-        )
+        if pc_frame == "base":
+            robot_pos_pc, robot_quat_pc = transform_poses_to_base_heading(
+                robot_pos,
+                robot_quat,
+                actual_base_position,
+                actual_base_quaternion,
+            )
+        else:
+            robot_pos_pc, robot_quat_pc = transform_poses_to_camera(
+                robot_pos, robot_quat, camera_pose
+            )
         synthetic_robot_pointcloud = build_robot_pointcloud(
-            _as_object_pose(robot_pos_cam, robot_quat_cam),
+            _as_object_pose(robot_pos_pc, robot_quat_pc),
             robot_names,
             robot_pointcloud_path,
             templates,
@@ -1138,6 +1226,7 @@ def process_episode(
         "condition_pointcloud": condition_pointcloud,
         "condition_object_pointcloud": condition_object_pointcloud,
         "condition_terrain_pointcloud": condition_terrain_pointcloud,
+        "condition_pointcloud_frame_pose": condition_pointcloud_frame_pose,
         "synthetic_robot_pointcloud": synthetic_robot_pointcloud,
         **next_reference_channels,
     }
@@ -1177,6 +1266,12 @@ def process_episode(
         if name in channels:
             arrays[name] = np.asarray(channels[name])
 
+    pc_coordinate_frame = "pelvis_heading" if pc_frame == "base" else "ego_camera"
+    if condition_object_pointcloud_frame != pc_coordinate_frame:
+        raise RuntimeError(
+            "Condition point-cloud frame diverged from the shared PC_FRAME contract: "
+            f"condition={condition_object_pointcloud_frame}, shared={pc_coordinate_frame}"
+        )
     metadata = {
         **raw.metadata,
         "format": "ohm.distill_episode.v12",
@@ -1198,12 +1293,14 @@ def process_episode(
         ),
         "coordinate_frame": "mixed" if (with_base or include_vel) else "ego_camera",
         "camera_pose_quaternion_convention": "xyzw",
+        "pc_frame": pc_frame,
+        "condition_pointcloud_frame_pose_field": "condition_pointcloud_frame_pose",
         "pointcloud_coordinate_frames": {
-            "observation_pointcloud": "ego_camera",
-            "condition_pointcloud": condition_object_pointcloud_frame,
-            "condition_object_pointcloud": condition_object_pointcloud_frame,
-            "condition_terrain_pointcloud": "ego_camera",
-            "synthetic_robot_pointcloud": "ego_camera",
+            "observation_pointcloud": pc_coordinate_frame,
+            "condition_pointcloud": pc_coordinate_frame,
+            "condition_object_pointcloud": pc_coordinate_frame,
+            "condition_terrain_pointcloud": pc_coordinate_frame,
+            "synthetic_robot_pointcloud": pc_coordinate_frame,
         },
         "with_base": bool(with_base),
         "relative_pose_to_base": bool(relative_pose_to_base),
@@ -1217,7 +1314,11 @@ def process_episode(
         "depth_normalization": "[0,max_depth_m]_to_[0,1]" if use_depth else None,
         "base_body_name": proprio_layout.get("base_body_name"),
         "base_pose_coordinate_frame": "env_local" if with_base else None,
-        "base_heading_definition": "world_up_yaw_only" if relative_pose_to_base else None,
+        "base_heading_definition": (
+            "world_up_yaw_only"
+            if relative_pose_to_base or pc_frame == "base"
+            else None
+        ),
         "motion_condition_remaining_coordinate_frame": (
             motion_condition_layout["remaining_position_coordinate_frame"]
         ),
@@ -1267,7 +1368,9 @@ def process_episode(
         "robot_pointcloud_path": robot_pointcloud_path,
         "robot_pointcloud_mode": robot_pointcloud_mode,
         "num_robot_points": num_robot_points if use_synthetic_robot_pointcloud else 0,
-        "synthetic_robot_pointcloud_source": "actual_robot_link_meshes_camera_frame",
+        "synthetic_robot_pointcloud_source": (
+            f"actual_robot_link_meshes_{pc_coordinate_frame}_frame"
+        ),
         "grasp_frame_mask_source": "contact" if "contact" in channels else "unavailable_zeros",
     }
     return arrays, metadata
@@ -1317,6 +1420,15 @@ def main() -> None:
         dest="relative_pose_to_base",
         action="store_false",
         default=False,
+    )
+    parser.add_argument(
+        "--pc-frame",
+        choices=("cam", "base"),
+        default="cam",
+        help=(
+            "Shared coordinate frame for observation, synthetic-robot, and condition "
+            "point clouds. 'base' means the current pelvis yaw-only heading frame."
+        ),
     )
     parser.add_argument(
         "--include-vel",
@@ -1507,6 +1619,7 @@ def main() -> None:
                 use_synthetic_robot_pointcloud=args.use_synthetic_robot_pointcloud,
                 use_actual_object_condition=args.use_actual_object_condition,
                 actual_condition_timestep_offset=args.actual_condition_timestep_offset,
+                pc_frame=args.pc_frame,
                 with_base=args.with_base,
                 relative_pose_to_base=args.relative_pose_to_base,
                 include_vel=args.include_vel,
@@ -1541,6 +1654,23 @@ def main() -> None:
                     )
                 if not np.isfinite(value).all():
                     raise ValueError(f"{field_name} contains non-finite values in trajectory {index}")
+            condition_frame_pose = arrays.get("condition_pointcloud_frame_pose")
+            expected_frame_pose_shape = (expected_processed_length, 7)
+            if (
+                condition_frame_pose is None
+                or condition_frame_pose.shape != expected_frame_pose_shape
+            ):
+                raise ValueError(
+                    "condition_pointcloud_frame_pose must be the same-time [xyz,xyzw] "
+                    f"pose for every processed condition row, expected "
+                    f"{expected_frame_pose_shape}, got "
+                    f"{None if condition_frame_pose is None else condition_frame_pose.shape}"
+                )
+            if not np.isfinite(condition_frame_pose).all():
+                raise ValueError(
+                    "condition_pointcloud_frame_pose contains non-finite values in "
+                    f"trajectory {index}"
+                )
             if args.use_depth:
                 depth_image = arrays.get("depth_image")
                 expected_depth_shape = (1, args.depth_height, args.depth_width)
@@ -1608,6 +1738,8 @@ def main() -> None:
                 ),
                 "with_base": args.with_base,
                 "relative_pose_to_base": args.relative_pose_to_base,
+                "pc_frame": args.pc_frame,
+                "condition_pointcloud_frame_pose_field": "condition_pointcloud_frame_pose",
                 "include_vel": args.include_vel,
                 "include_prev": args.include_prev,
                 "use_depth": args.use_depth,
@@ -1620,11 +1752,25 @@ def main() -> None:
                 "base_body_name": "pelvis" if args.with_base else None,
                 "base_pose_coordinate_frame": "env_local" if args.with_base else None,
                 "base_heading_definition": (
-                    "world_up_yaw_only" if args.relative_pose_to_base else None
+                    "world_up_yaw_only"
+                    if args.relative_pose_to_base or args.pc_frame == "base"
+                    else None
                 ),
                 "condition_pointcloud_coordinate_frame": (
-                    "pelvis_heading" if args.relative_pose_to_base else "ego_camera"
+                    "pelvis_heading" if args.pc_frame == "base" else "ego_camera"
                 ),
+                "pointcloud_coordinate_frames": {
+                    field: (
+                        "pelvis_heading" if args.pc_frame == "base" else "ego_camera"
+                    )
+                    for field in (
+                        "observation_pointcloud",
+                        "condition_pointcloud",
+                        "condition_object_pointcloud",
+                        "condition_terrain_pointcloud",
+                        "synthetic_robot_pointcloud",
+                    )
+                },
                 "motion_condition_remaining_coordinate_frame": (
                     "pelvis_heading" if args.relative_pose_to_base else "ego_camera"
                 ),

@@ -1155,27 +1155,32 @@ def main() -> None:
         cfg,
         student_metadata,
     )
-    checkpoint_condition_pointcloud_frame = OmegaConf.select(
-        cfg,
-        "condition_pointcloud_coordinate_frame",
+    checkpoint_pc_frame = OmegaConf.select(cfg, "pc_frame")
+    if checkpoint_pc_frame is None:
+        checkpoint_pc_frame = OmegaConf.select(cfg, "task.pc_frame")
+    if checkpoint_pc_frame not in {"cam", "base"}:
+        raise ValueError(
+            "Checkpoint predates the explicit shared PC_FRAME contract. "
+            "Reprocess and retrain before evaluation."
+        )
+    dataset_pc_frame = student_metadata.get("pc_frame")
+    if dataset_pc_frame != checkpoint_pc_frame:
+        raise ValueError(
+            "Checkpoint/data PC_FRAME mismatch: "
+            f"checkpoint={checkpoint_pc_frame!r}, processed_dataset={dataset_pc_frame!r}."
+        )
+    expected_pointcloud_frame = (
+        "pelvis_heading" if checkpoint_pc_frame == "base" else "ego_camera"
     )
-    if checkpoint_condition_pointcloud_frame is None:
-        checkpoint_condition_pointcloud_frame = "ego_camera"
     condition_pointcloud_frame = student_metadata.get(
         "condition_pointcloud_coordinate_frame",
         "ego_camera",
     )
-    if condition_pointcloud_frame != checkpoint_condition_pointcloud_frame:
+    if condition_pointcloud_frame != expected_pointcloud_frame:
         raise ValueError(
-            "Checkpoint/data condition-pointcloud frame mismatch: "
-            f"checkpoint={checkpoint_condition_pointcloud_frame!r}, "
+            "Processed condition-pointcloud frame does not match PC_FRAME: "
+            f"pc_frame={checkpoint_pc_frame!r} expects {expected_pointcloud_frame!r}, "
             f"processed_dataset={condition_pointcloud_frame!r}."
-        )
-    if relative_pose_to_base and condition_pointcloud_frame != "pelvis_heading":
-        raise ValueError(
-            "Checkpoint/data use relative_pose_to_base=True, but the processed "
-            f"condition point cloud is {condition_pointcloud_frame!r}, not "
-            "'pelvis_heading'. Reprocess and retrain before evaluation."
         )
     checkpoint_motion_remaining_frame = OmegaConf.select(
         cfg,

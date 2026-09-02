@@ -5,7 +5,7 @@ WebDataset-style tar files.
 
 ## Data contract
 
-- observation: `proprio` `(T,64)` and camera `observation_pointcloud` `(T,2048,3)`
+- observation: `proprio` and `observation_pointcloud` `(T,2048,3)`
 - reference condition: `motion_condition` `(T,62)` and `condition_pointcloud` `(T,1024,3)`
 - target: expert `actions` `(T,29)` with `action_loss_mask`
 
@@ -15,9 +15,21 @@ The default base-pose contract uses `WITH_BASE=True` and
 - `proprio`: pelvis pose 7, four wrist/ankle poses 28, joint positions 29.
 - `motion_condition`: pelvis pose 7, four wrist/ankle poses 28, and the
   positions of the nine remaining tracked bodies 27.
-- Pelvis poses are env-local XYZW poses. Wrist/ankle poses are relative to the
-  corresponding actual/reference pelvis yaw-only heading frame. Point clouds
-  and remaining tracked-body positions stay in the ego-camera frame.
+- Pelvis poses are env-local XYZW poses. Wrist/ankle poses and remaining
+  tracked-body positions follow `RELATIVE_POSE_TO_BASE`.
+
+Point-cloud coordinates are controlled independently by `PC_FRAME=cam|base`.
+All observation, synthetic-robot, object-condition, and terrain-condition
+clouds use that one frame family. `cam` means ego camera; `base` means the
+pelvis yaw-only heading frame. For hindsight actual conditions, transition row
+`t` stores `object(t+1) @ frame(t+1)`; it never combines a future object with
+`frame(t)`. Changing `RELATIVE_POSE_TO_BASE` does not change any point cloud.
+
+With `USE_DEPTH=True`, collection stores only the normalized, cropped, resized
+`1x18x32` float16 student input; processing converts it to float32 without
+storing a duplicate full-resolution depth stream. `DEPTH_SOURCE=noised|raw`
+must match in collect, process, and train. DAgGER/eval reads the setting from
+the checkpoint and applies the identical online preprocessing.
 
 Set both switches to `False` to retain the legacy `(57,58)` contract. Setting
 `RELATIVE_POSE_TO_BASE=True` without `WITH_BASE=True` is rejected.
@@ -64,11 +76,11 @@ decompressing the tar.
 ```bash
 INPUT_DIR=data/collect/raw/woodchair_002_w_hands \
 OUTPUT=data/collect/processed/woodchair_002_w_hands/data.tar \
-WITH_BASE=True RELATIVE_POSE_TO_BASE=True \
+WITH_BASE=True RELATIVE_POSE_TO_BASE=True PC_FRAME=cam \
 bash scripts/collect/run_process_distill_data.sh
 
 OHM_DP3_DATA=/home/salty/OHM/data/collect/processed/woodchair_002_w_hands/data.tar \
-WITH_BASE=True RELATIVE_POSE_TO_BASE=True \
+WITH_BASE=True RELATIVE_POSE_TO_BASE=True PC_FRAME=cam \
 NUM_GPUS=1 MIXED_PRECISION=no \
 bash scripts/distill/train_ddp.sh
 ```
@@ -82,6 +94,35 @@ bash scripts/distill/train_ddp.sh \
 ```
 
 Use `NUM_GPUS=2` (or more) to launch Accelerate DDP.
+
+## Point-cloud encoder ablations
+
+`train_ddp.sh` exposes the implemented backbones directly:
+
+```bash
+# Existing shared-MLP + global-max baseline.
+POINTCLOUD_ENCODER=dp3 SHARE_ENCODER=False \
+  bash scripts/distill/train_ddp.sh
+
+# Hierarchical PointNet++ using the installed pointnet2_ops CUDA extension.
+POINTCLOUD_ENCODER=pointnet2_ssg_cuda SHARE_ENCODER=False \
+  bash scripts/distill/train_ddp.sh
+
+# Pure-PyTorch hierarchical k-NN PointNet++ or dynamic-graph DGCNN.
+POINTCLOUD_ENCODER=pointnet2 SHARE_ENCODER=False \
+  bash scripts/distill/train_ddp.sh
+POINTCLOUD_ENCODER=dgcnn SHARE_ENCODER=False \
+  bash scripts/distill/train_ddp.sh
+```
+
+`pointnet2_ssg_cuda` is the recommended first local-neighborhood ablation on
+the training GPU. It uses FPS plus radius neighborhoods; `pointnet2` uses FPS
+plus k-NN. The installed `pointnet2_ops` supplies CUDA FPS, so PyTorch3D is not
+required on this machine. `SHARE_ENCODER=True` ties observation and condition
+point-cloud weights. That reduces encoder parameters, but both clouds still
+need separate forward activations, so it is not expected to halve step time or
+activation memory. Keep the source mask enabled when sharing so observation,
+synthetic-robot, and condition points remain distinguishable.
 
 ## Delta-action workflow
 

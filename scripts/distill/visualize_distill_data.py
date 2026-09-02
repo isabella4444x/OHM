@@ -612,6 +612,14 @@ class DistillVisualizer:
         actual_raw = _pose_blocks(arrays["proprio"], proprio_layout)
         target_raw = _pose_blocks(arrays["motion_condition"], motion_layout)
         base_pose = actual_raw.get("base")
+        condition_frame_pose = arrays.get("condition_pointcloud_frame_pose")
+        condition_camera_pose = camera
+        condition_base_pose = base_pose
+        if condition_frame_pose is not None:
+            if metadata.get("pc_frame") == "base":
+                condition_base_pose = condition_frame_pose
+            else:
+                condition_camera_pose = condition_frame_pose
         actual = _pose_blocks_for_display(
             actual_raw, proprio_layout, camera, world=self.world
         )
@@ -638,16 +646,16 @@ class DistillVisualizer:
             object_pc,
             "condition_object_pointcloud",
             metadata,
-            camera,
-            base_pose,
+            condition_camera_pose,
+            condition_base_pose,
             world=self.world,
         )
         terrain_pc = _pointcloud_for_display(
             terrain_pc,
             "condition_terrain_pointcloud",
             metadata,
-            camera,
-            base_pose,
+            condition_camera_pose,
+            condition_base_pose,
             world=self.world,
         )
         self.data = {

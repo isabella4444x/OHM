@@ -482,13 +482,22 @@ class RolloutReplay:
             self.camera_frame_pointcloud.points = np.zeros((0, 3), dtype=np.float32)
             self.observation_pointcloud.visible = False
 
+        condition_sensor_pose = sensor_pose
+        condition_base_pose = base_pose
+        condition_frame_pose = channels.get("condition_pointcloud_frame_pose")
+        if condition_frame_pose is not None:
+            if episode.metadata.get("pc_frame") == "base":
+                condition_base_pose = condition_frame_pose[frame]
+            else:
+                condition_sensor_pose = condition_frame_pose[frame]
+
         condition_object_pointcloud = channels.get("condition_object_pointcloud")
         if condition_object_pointcloud is not None:
             points = _valid_points(condition_object_pointcloud[frame])
             points = _visualize_pointcloud(
                 points,
-                sensor_pose,
-                base_pose,
+                condition_sensor_pose,
+                condition_base_pose,
                 xy_offset,
                 coordinate_frame=_pointcloud_coordinate_frame(
                     episode.metadata, "condition_object_pointcloud"
@@ -508,8 +517,8 @@ class RolloutReplay:
             points = _valid_points(condition_terrain_pointcloud[frame])
             points = _visualize_pointcloud(
                 points,
-                sensor_pose,
-                base_pose,
+                condition_sensor_pose,
+                condition_base_pose,
                 xy_offset,
                 coordinate_frame=_pointcloud_coordinate_frame(
                     episode.metadata, "condition_terrain_pointcloud"

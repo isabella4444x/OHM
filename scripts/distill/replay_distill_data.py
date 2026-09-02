@@ -146,9 +146,9 @@ def _prepare_condition_pointcloud_comparison(
     """Return actual hindsight and expected reference PCs in env-local space.
 
     Row ``t`` is the transition/action row.  The actual branch is the stored
-    object(t+1) expressed in actual pelvis(t+1); the reference branch is the
-    expected object(t+1) expressed in reference pelvis(t+1).  Both are mapped
-    back to the same env-local frame only for visualization.
+    object(t+1) expressed in its declared camera/base frame(t+1); the reference
+    branch is expected object(t+1). Both are mapped back to env-local only for
+    visualization and comparison.
     """
     actual_condition_applied = sample_metadata.get(
         "actual_object_condition_applied",
@@ -177,6 +177,7 @@ def _prepare_condition_pointcloud_comparison(
             "use_actual_object_condition=True."
         )
     actual_pc = arrays.get("condition_object_pointcloud")
+    condition_frame_pose = arrays.get("condition_pointcloud_frame_pose")
     actual_base_pose = arrays.get("actual_condition_base_pose")
     # Backward compatibility for processed archives that stored every body at
     # t+offset before the compact base-pose channel was introduced.
@@ -184,84 +185,80 @@ def _prepare_condition_pointcloud_comparison(
     next_base_quat = arrays.get("next_robot_body_quat_w")
     reference_obj_pos = arrays.get("next_reference_object_pos_w")
     reference_obj_quat = arrays.get("next_reference_object_quat_w")
-    reference_body_pos = arrays.get("next_reference_body_pos_w")
-    reference_body_quat = arrays.get("next_reference_body_quat_w")
-    has_actual_base = actual_base_pose is not None or (
+    pc_frame = str(
+        sample_metadata.get("pc_frame", dataset_metadata.get("pc_frame", ""))
+    ).lower()
+    if pc_frame not in {"cam", "base"}:
+        raise ValueError("Processed data has no valid shared PC_FRAME contract")
+    has_legacy_base = actual_base_pose is not None or (
         next_base_pos is not None and next_base_quat is not None
     )
-    if actual_pc is None or not has_actual_base or any(
+    if actual_pc is None or (condition_frame_pose is None and not has_legacy_base) or any(
         value is None
         for value in (
             reference_obj_pos,
             reference_obj_quat,
-            reference_body_pos,
-            reference_body_quat,
         )
     ):
         raise KeyError(
             "Condition-PC comparison requires condition_object_pointcloud plus "
-            "the actual condition base pose and next reference object/pelvis poses. "
+            "condition_pointcloud_frame_pose and next reference object poses. "
             "Reprocess with the current processor."
         )
     actual_pc = np.asarray(actual_pc, dtype=np.float32)
-    if actual_base_pose is not None:
-        actual_base_pose = np.asarray(actual_base_pose, dtype=np.float32)
-        actual_base_pos = actual_base_pose[:, :3]
-        actual_base_quat = actual_base_pose[:, 3:7]
+    if condition_frame_pose is not None:
+        condition_frame_pose = np.asarray(condition_frame_pose, dtype=np.float32)
     else:
-        next_base_pos = np.asarray(next_base_pos, dtype=np.float32)
-        next_base_quat = np.asarray(next_base_quat, dtype=np.float32)
-        body_names = [
-            str(v)
-            for v in sample_metadata.get(
-                "body_names", dataset_metadata.get("body_names", [])
+        if actual_base_pose is not None:
+            condition_frame_pose = np.asarray(actual_base_pose, dtype=np.float32)
+        else:
+            next_base_pos = np.asarray(next_base_pos, dtype=np.float32)
+            next_base_quat = np.asarray(next_base_quat, dtype=np.float32)
+            body_names = [
+                str(v)
+                for v in sample_metadata.get(
+                    "body_names", dataset_metadata.get("body_names", [])
+                )
+            ]
+            actual_base = _body_index(body_names)
+            condition_frame_pose = np.concatenate(
+                [next_base_pos[:, actual_base], next_base_quat[:, actual_base]],
+                axis=-1,
             )
-        ]
-        actual_base = _body_index(body_names)
-        actual_base_pos = next_base_pos[:, actual_base]
-        actual_base_quat = next_base_quat[:, actual_base]
     reference_obj_pos = np.asarray(reference_obj_pos, dtype=np.float32)
     reference_obj_quat = np.asarray(reference_obj_quat, dtype=np.float32)
-    reference_body_pos = np.asarray(reference_body_pos, dtype=np.float32)
-    reference_body_quat = np.asarray(reference_body_quat, dtype=np.float32)
     length = min(
-        actual_pc.shape[0], actual_base_pos.shape[0], actual_base_quat.shape[0],
+        actual_pc.shape[0], condition_frame_pose.shape[0],
         reference_obj_pos.shape[0], reference_obj_quat.shape[0],
-        reference_body_pos.shape[0], reference_body_quat.shape[0],
     )
     actual_pc = actual_pc[:length]
-    tracked_names = [str(v) for v in sample_metadata.get("tracked_body_names", dataset_metadata.get("tracked_body_names", []))]
-    reference_base = _body_index(tracked_names)
     actual_pc = actual_pc[:, :int(sample_metadata.get("num_object_condition_points", dataset_metadata.get("num_object_condition_points", actual_pc.shape[1])))]
-    actual_heading = heading_rotation_from_quat_xyzw(actual_base_quat[:length])
+    if pc_frame == "base":
+        actual_rotation = heading_rotation_from_quat_xyzw(
+            condition_frame_pose[:length, 3:7]
+        )
+    else:
+        actual_rotation = quat_xyzw_to_matrix(
+            condition_frame_pose[:length, 3:7]
+        )
     actual_world = (
-        np.einsum("tij,tnj->tni", actual_heading, actual_pc)
-        + actual_base_pos[:length, None, :]
+        np.einsum("tij,tnj->tni", actual_rotation, actual_pc)
+        + condition_frame_pose[:length, None, :3]
     )
 
     ref_object_pos = reference_obj_pos.reshape(length, -1, 3)[:, :1]
     ref_object_quat = reference_obj_quat.reshape(length, -1, 4)[:, :1]
-    ref_base_pos = reference_body_pos[:, reference_base]
-    ref_base_quat = reference_body_quat[:, reference_base]
-    ref_heading = heading_rotation_from_quat_xyzw(ref_base_quat)
     object_mesh_paths = tuple(
         sample_metadata.get("object_mesh_paths", dataset_metadata.get("object_mesh_paths", []))
     )
     if not object_mesh_paths:
         raise KeyError("Condition-PC comparison needs object_mesh_paths in processed metadata")
-    ref_local_pos = np.einsum("tij,tnj->tni", np.swapaxes(ref_heading, -1, -2), ref_object_pos - ref_base_pos[:, None, :])
-    ref_local_quat = np.einsum(
-        "tij,tnjk->tnik", np.swapaxes(ref_heading, -1, -2), quat_xyzw_to_matrix(ref_object_quat)
-    )
-    from ohm.distill.dp3.pointcloud_utils import matrix_to_quat_xyzw
-    ref_local_quat = matrix_to_quat_xyzw(ref_local_quat)
-    reference_local_pc = build_condition_pointcloud(
-        np.concatenate([ref_local_pos, ref_local_quat], axis=-1),
+    expected_world = build_condition_pointcloud(
+        np.concatenate([ref_object_pos, ref_object_quat], axis=-1),
         object_mesh_paths,
         TemplateLibrary(),
         sample_count=actual_pc.shape[1],
     )
-    expected_world = np.einsum("tij,tnj->tni", ref_heading, reference_local_pc) + ref_base_pos[:, None, :]
     centroid_error = np.linalg.norm(actual_world.mean(axis=1) - expected_world.mean(axis=1), axis=-1)
     point_error = np.linalg.norm(actual_world - expected_world, axis=-1)
     metrics = {

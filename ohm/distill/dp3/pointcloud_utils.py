@@ -130,6 +130,50 @@ def transform_points_to_camera(points_world: np.ndarray, camera_pose_world_xyzw:
     return np.einsum("...ij,...j->...i", camera_rot_inv, points_world - camera_pos).astype(np.float32)
 
 
+def transform_points_to_base_heading(
+    points_world: np.ndarray,
+    base_position_world: np.ndarray,
+    base_quaternion_world_xyzw: np.ndarray,
+) -> np.ndarray:
+    """Express world/env-local points in the yaw-only frame of the pelvis."""
+    points_world = np.asarray(points_world, dtype=np.float32)
+    base_position = np.asarray(base_position_world, dtype=np.float32)
+    heading_rotation_inv = np.swapaxes(
+        heading_rotation_from_quat_xyzw(base_quaternion_world_xyzw), -1, -2
+    )
+    while base_position.ndim < points_world.ndim:
+        base_position = base_position[..., None, :]
+        heading_rotation_inv = heading_rotation_inv[..., None, :, :]
+    return np.einsum(
+        "...ij,...j->...i", heading_rotation_inv, points_world - base_position
+    ).astype(np.float32)
+
+
+def transform_camera_points_to_base_heading(
+    points_camera: np.ndarray,
+    camera_pose_world_xyzw: np.ndarray,
+    base_position_world: np.ndarray,
+    base_quaternion_world_xyzw: np.ndarray,
+) -> np.ndarray:
+    """Express camera-frame points in the same-time pelvis heading frame."""
+    points_camera = np.asarray(points_camera, dtype=np.float32)
+    camera_pose = np.asarray(camera_pose_world_xyzw, dtype=np.float32)
+    camera_position = camera_pose[..., :3]
+    camera_rotation = quat_xyzw_to_matrix(camera_pose[..., 3:7])
+    while camera_position.ndim < points_camera.ndim:
+        camera_position = camera_position[..., None, :]
+        camera_rotation = camera_rotation[..., None, :, :]
+    points_world = (
+        np.einsum("...ij,...j->...i", camera_rotation, points_camera)
+        + camera_position
+    )
+    return transform_points_to_base_heading(
+        points_world,
+        base_position_world,
+        base_quaternion_world_xyzw,
+    )
+
+
 def farthest_point_sample(points: np.ndarray, count: int) -> np.ndarray:
     if count <= 0:
         return np.zeros((0, 3), dtype=np.float32)
