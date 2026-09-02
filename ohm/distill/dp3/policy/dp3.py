@@ -47,6 +47,8 @@ class DP3(BasePolicy):
             share_encoder: bool = False,
             use_pointcloud_source_mask: bool = True,
             use_synthetic_robot_pointcloud: bool = True,
+            use_depth: bool = False,
+            depth_encoder_cfg: dict | None = None,
             future_cond_offsets: Sequence[int] | None = None,
             temporal_stride: int = 1,
             apply_action_loss_mask: bool = False,
@@ -86,6 +88,8 @@ class DP3(BasePolicy):
             share_encoder=share_encoder,
             use_pointcloud_source_mask=use_pointcloud_source_mask,
             use_synthetic_robot_pointcloud=use_synthetic_robot_pointcloud,
+            use_depth=use_depth,
+            depth_encoder_cfg=depth_encoder_cfg,
         )
 
         # Compute dimensions
@@ -120,6 +124,7 @@ class DP3(BasePolicy):
         logger.info(f"[DP3] share_encoder: {share_encoder}")
         logger.info(f"[DP3] use_pointcloud_source_mask: {use_pointcloud_source_mask}")
         logger.info(f"[DP3] use_synthetic_robot_pointcloud: {use_synthetic_robot_pointcloud}")
+        logger.info(f"[DP3] use_depth: {use_depth}")
         logger.info(f"[DP3] obs_feature_dim: {obs_feature_dim}, cond_feature_dim: {cond_feature_dim}")
 
         model = ConditionalUnet1D(

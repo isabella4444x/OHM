@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Collect ray-caster point-cloud rollouts from one multi-sequence WBT expert.
-# All collection behavior remains in run_collect_with_pc_box.sh; this wrapper
+# All collection behavior remains in run_collect_with_pc.sh; this wrapper
 # supplies the fixed multi environment and aligned motion/contact lists.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
@@ -113,6 +113,7 @@ export NUM_ENVS="${NUM_ENVS:-50}"
 export HEADLESS="${HEADLESS:-True}"
 export COLLECT_OBSERVATION_POINTCLOUD="${COLLECT_OBSERVATION_POINTCLOUD:-True}"
 export COLLECT_CAMERA_TIMESERIES="${COLLECT_CAMERA_TIMESERIES:-False}"
+export USE_DEPTH="${USE_DEPTH:-False}"
 export COLLECT_DEBUG_CHANNELS="${COLLECT_DEBUG_CHANNELS:-False}"
 export ANONYMIZE_SOURCE_ROUTING=True
 export NUM_OBSERVATION_POINTS="${NUM_OBSERVATION_POINTS:-2048}"
@@ -134,10 +135,11 @@ echo "Template sequences: ${#motion_files[@]}"
 echo "Independent augmented references: $NUM_ENVS"
 echo "Saved identity: traj_id only"
 echo "D435 camera profile: $USE_D435_CAMERA"
+echo "Depth observation data: $USE_DEPTH"
 echo "Camera extrinsics randomization: $CAMERA_EXTRINSICS_RANDOMIZATION"
 echo "Output: $OUTPUT_DIR"
 
-exec bash "$SCRIPT_DIR/run_collect_with_pc_box.sh" \
+exec bash "$SCRIPT_DIR/run_collect_with_pc.sh" \
   --env-class ohm.rl.envs.wbt.wbt_pointcloud_manager_multi.WholeBodyTrackingPointCloudManagerMulti \
   --command.setup-terms.motion-command.params.motion-config.motion-files "$motion_files_literal" \
   --command.setup-terms.motion-command.params.motion-config.contact-files "$contact_files_literal" \

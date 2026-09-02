@@ -26,8 +26,8 @@ REQUIRED_FIELDS = (
     "observation_pointcloud",
     "condition_pointcloud",
 )
-OPTIONAL_FIELDS = ("action_loss_mask", "synthetic_robot_pointcloud")
-CACHE_VERSION = 5
+OPTIONAL_FIELDS = ("action_loss_mask", "synthetic_robot_pointcloud", "depth_image")
+CACHE_VERSION = 6
 
 
 def _resolve_shards(patterns: str | Sequence[str] | ListConfig) -> list[Path]:
@@ -61,7 +61,9 @@ class OHMDP3Dataset(BaseDataset):
         action_clip: Sequence[float] | None = None,
         cache_dir: str | None = None,
         use_synthetic_robot_pointcloud: bool = True,
+        use_depth: bool = False,
         expected_use_delta_action: bool | None = None,
+        expected_use_depth: bool | None = None,
         expected_with_base: bool | None = None,
         expected_relative_pose_to_base: bool | None = None,
         expected_include_vel: bool | None = None,
@@ -115,6 +117,7 @@ class OHMDP3Dataset(BaseDataset):
                 )
         self._action_clip = tuple(float(v) for v in action_clip) if action_clip is not None else None
         self.use_synthetic_robot_pointcloud = bool(use_synthetic_robot_pointcloud)
+        self.use_depth = bool(use_depth)
         self.use_delta_action = (
             None if expected_use_delta_action is None else bool(expected_use_delta_action)
         )
@@ -137,6 +140,7 @@ class OHMDP3Dataset(BaseDataset):
         self._validate_dataset_contract(
             shards,
             self.use_delta_action,
+            expected_use_depth,
             self.with_base,
             self.relative_pose_to_base,
             self.include_vel,
@@ -186,6 +190,8 @@ class OHMDP3Dataset(BaseDataset):
             )
         if self.use_synthetic_robot_pointcloud and "synthetic_robot_pointcloud" not in self.contract:
             raise KeyError("Dataset config enables synthetic robot PC, but the processed tar has none")
+        if self.use_depth and "depth_image" not in self.contract:
+            raise KeyError("Dataset config enables depth, but the processed tar has no depth_image")
 
         rng = np.random.default_rng(seed)
         episode_ids = np.arange(len(self.episodes))
@@ -204,6 +210,7 @@ class OHMDP3Dataset(BaseDataset):
     def _validate_dataset_contract(
         shards: list[Path],
         expected_use_delta_action: bool | None,
+        expected_use_depth: bool | None,
         expected_with_base: bool | None,
         expected_relative_pose_to_base: bool | None,
         expected_include_vel: bool | None,
@@ -213,6 +220,7 @@ class OHMDP3Dataset(BaseDataset):
     ) -> None:
         if (
             expected_use_delta_action is None
+            and expected_use_depth is None
             and expected_with_base is None
             and expected_relative_pose_to_base is None
             and expected_include_vel is None
@@ -249,6 +257,15 @@ class OHMDP3Dataset(BaseDataset):
                         "Training action contract mismatch: "
                         f"config use_delta_action={expected_use_delta_action}, but {shard} declares "
                         f"use_delta_action={actual_delta}, action_type={actual_type!r}."
+                    )
+            if expected_use_depth is not None:
+                actual_use_depth = bool(metadata.get("use_depth", False))
+                if actual_use_depth != expected_use_depth:
+                    raise ValueError(
+                        "Training depth contract mismatch: "
+                        f"config use_depth={expected_use_depth}, but {shard} declares "
+                        f"use_depth={actual_use_depth}. Reprocess the data with matching "
+                        "--use-depth/--no-use-depth."
                     )
             if expected_use_delta_action:
                 delta_contract = (
@@ -463,6 +480,10 @@ class OHMDP3Dataset(BaseDataset):
             data["obs"]["synthetic_robot_pointcloud"] = np.asarray(
                 episode["synthetic_robot_pointcloud"][obs_idx], dtype=np.float32
             )
+        if self.use_depth:
+            data["obs"]["depth_image"] = np.asarray(
+                episode["depth_image"][obs_idx], dtype=np.float32
+            )
         if self.future_cond_offsets:
             future_idx = np.clip(start + np.asarray(self.future_cond_offsets), 0, length - 1)
             data["future_cond"] = {
@@ -501,6 +522,8 @@ class OHMDP3Dataset(BaseDataset):
         normalizer["observation_pointcloud"] = SingleFieldLinearNormalizer.create_identity()
         if self.use_synthetic_robot_pointcloud:
             normalizer["synthetic_robot_pointcloud"] = SingleFieldLinearNormalizer.create_identity()
+        if self.use_depth:
+            normalizer["depth_image"] = SingleFieldLinearNormalizer.create_identity()
         normalizer["condition_pointcloud"] = SingleFieldLinearNormalizer.create_identity()
         return normalizer
 

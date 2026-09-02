@@ -18,17 +18,24 @@ DATASET_NAME="${DATASET_NAME:-sub3_largebox_003_w_hands_contact_traj_dr}"
 INPUT_DIR="${INPUT_DIR:-data/collect/raw/$DATASET_NAME}"
 OUTPUT_DATASET_NAME="${OUTPUT_DATASET_NAME:-${DATASET_NAME/V3_/V5_}}"
 USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
+USE_DEPTH="${USE_DEPTH:-False}"
 case "${USE_DELTA_ACTION,,}" in
   true|1|yes|y)
     DELTA_ACTION_ENABLED=true
-    DEFAULT_PROCESSED_DATASET_NAME="${OUTPUT_DATASET_NAME}_delta"
+    ACTION_SUFFIX="_delta"
     ;;
   false|0|no|n)
     DELTA_ACTION_ENABLED=false
-    DEFAULT_PROCESSED_DATASET_NAME="$OUTPUT_DATASET_NAME"
+    ACTION_SUFFIX=""
     ;;
   *) echo "USE_DELTA_ACTION must be true/false or 1/0" >&2; exit 2 ;;
 esac
+case "${USE_DEPTH,,}" in
+  true|1|yes|y|on) DEPTH_ENABLED=true; DEPTH_SUFFIX="_depth" ;;
+  false|0|no|n|off) DEPTH_ENABLED=false; DEPTH_SUFFIX="" ;;
+  *) echo "USE_DEPTH must be true/false or 1/0" >&2; exit 2 ;;
+esac
+DEFAULT_PROCESSED_DATASET_NAME="${OUTPUT_DATASET_NAME}${ACTION_SUFFIX}${DEPTH_SUFFIX}"
 OUTPUT="${OUTPUT:-${OUTPUT_DIR:-data/collect/processed/$DEFAULT_PROCESSED_DATASET_NAME/data.tar}}"
 NUM_CONDITION_POINTS="${NUM_CONDITION_POINTS:-1024}"
 NUM_OBJECT_CONDITION_POINTS="${NUM_OBJECT_CONDITION_POINTS:-1024}"
@@ -130,6 +137,11 @@ fi
 if [[ "$INCLUDE_PREV_ENABLED" == "true" ]]; then
   extra_args+=(--include-prev)
 fi
+if [[ "$DEPTH_ENABLED" == "true" ]]; then
+  extra_args+=(--use-depth)
+else
+  extra_args+=(--no-use-depth)
+fi
 
 echo "Processing distillation data..."
 echo "Dataset name: $DATASET_NAME"
@@ -170,6 +182,7 @@ echo "Use delta action: $USE_DELTA_ACTION"
 echo "Minimum processed episode length: $MIN_EPI_LEN"
 echo "Trajectory identity: $([[ "$ANONYMIZE_SOURCE_ROUTING_ENABLED" == true ]] && echo traj_id-only || echo source-routing-preserved)"
 echo "Include dynamics / previous action: $INCLUDE_VEL_ENABLED / $INCLUDE_PREV_ENABLED"
+echo "Depth observation data: $DEPTH_ENABLED (1x18x32, normalized metric depth)"
 
 python -m ohm.collect.process \
   --input "$INPUT_DIR" \

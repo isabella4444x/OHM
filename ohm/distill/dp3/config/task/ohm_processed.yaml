@@ -1,6 +1,7 @@
 name: ohm_processed
 task_name: ohm_processed
 use_synthetic_robot_pointcloud: true
+use_depth: false
 with_base: true
 relative_pose_to_base: true
 include_vel: false
@@ -21,6 +22,9 @@ shape_meta:
     synthetic_robot_pointcloud:
       shape: [1024, 3]
       type: point_cloud
+    depth_image:
+      shape: [1, 18, 32]
+      type: depth_image
   cond:
     motion_condition:
       shape: ["${eval:'62 if ${task.with_base} else 58'}"]
@@ -48,7 +52,9 @@ dataset:
   max_episodes: null
   action_clip: [-10.0, 10.0]
   use_synthetic_robot_pointcloud: ${task.use_synthetic_robot_pointcloud}
+  use_depth: ${task.use_depth}
   expected_use_delta_action: ${use_delta_action}
+  expected_use_depth: ${task.use_depth}
   expected_with_base: ${task.with_base}
   expected_relative_pose_to_base: ${task.relative_pose_to_base}
   expected_include_vel: ${task.include_vel}

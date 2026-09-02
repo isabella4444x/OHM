@@ -25,6 +25,11 @@ import ohm.rl.config_values.logger as logger_values
 from ohm.rl.agents.base_algo.base_algo import BaseAlgo
 from ohm.collect.play_collect_data import CollectionConfig
 from ohm.collect.schema import RawRolloutEpisode, RolloutTarWriter
+from ohm.distill.dp3.depth_utils import (
+    DEFAULT_DEPTH_CROP,
+    DEFAULT_DEPTH_SIZE,
+    preprocess_depth_tensor,
+)
 from ohm.rl.config_types.experiment import ExperimentConfig
 from ohm.rl.config_types.video import FixedCameraConfig
 from ohm.rl.utils.eval_utils import CheckpointConfig, init_eval_logging, load_checkpoint, load_saved_experiment_config
@@ -36,6 +41,13 @@ try:
     from pytorch3d.ops import sample_farthest_points
 except ImportError:
     sample_farthest_points = None
+
+try:
+    from pointnet2_ops import pointnet2_utils
+except ImportError:
+    pointnet2_utils = None
+
+_WARNED_MISSING_FPS_BACKEND = False
 
 
 _TRAJECTORY_TRANSFORM_FIELDS = (
@@ -62,6 +74,10 @@ class PointCloudCollectionConfig:
     ego_camera_sample_trajectory_index: int = 0
     collect_ego_camera_timeseries: bool = False
     collect_observation_pointcloud: bool = True
+    use_depth: bool = False
+    depth_storage_source: str = "noised"
+    depth_output_size: tuple[int, int] = DEFAULT_DEPTH_SIZE
+    depth_crop: tuple[int, int, int, int] = DEFAULT_DEPTH_CROP
     collect_debug_channels: bool = False
     anonymize_source_routing: bool = False
     use_noised_depth_for_observation_pointcloud: bool = False
@@ -224,6 +240,11 @@ def _collect_step_channels(
     actions: torch.Tensor,
     collect_camera: bool,
     collect_observation_pointcloud: bool,
+    use_depth: bool,
+    depth_storage_source: str,
+    depth_max_distance_m: float,
+    depth_output_size: tuple[int, int],
+    depth_crop: tuple[int, int, int, int],
     collect_debug_channels: bool,
     anonymize_source_routing: bool,
     use_noised_depth_for_observation_pointcloud: bool,
@@ -332,11 +353,17 @@ def _collect_step_channels(
             value = getattr(env, getter, lambda: None)()
             _add_tensor(channels, name, value, num_envs)
 
-    if collect_camera or collect_observation_pointcloud:
+    if collect_camera or collect_observation_pointcloud or use_depth:
         camera_obs = getattr(env, 'get_camera_observations', lambda: None)()
         if isinstance(camera_obs, dict):
-            camera_items = camera_obs.items() if collect_camera else (
-                (name, camera_obs.get(name)) for name in ('intrinsics', 'camera_pose')
+            # Persist only calibration/pose plus the process-ready depth input.
+            # ``mask`` duplicates ``depth_valid``; RGB is unavailable from the
+            # current raycaster; semantic labels are not consumed downstream.
+            # Avoid serializing the full-resolution camera_obs wholesale.
+            camera_names = ['intrinsics', 'camera_pose']
+            camera_items = (
+                (name, camera_obs.get(name))
+                for name in dict.fromkeys(camera_names)
             )
             for name, value in camera_items:
                 if name == 'depth_valid':
@@ -346,6 +373,31 @@ def _collect_step_channels(
                 else:
                     channel_name = f'ego_camera_{name}'
                 _add_tensor(channels, channel_name, value, num_envs)
+            if use_depth:
+                selected_depth = (
+                    camera_obs.get('depth_noised')
+                    if depth_storage_source == 'noised'
+                    else camera_obs.get('depth')
+                )
+                selected_valid = (
+                    camera_obs.get('depth_valid')
+                    if depth_storage_source == 'noised'
+                    else None
+                )
+                if isinstance(selected_depth, torch.Tensor):
+                    depth_image = preprocess_depth_tensor(
+                        selected_depth,
+                        valid_mask=selected_valid,
+                        max_depth_m=depth_max_distance_m,
+                        output_size=depth_output_size,
+                        crop=depth_crop,
+                    )
+                    _add_tensor(
+                        channels,
+                        'ego_camera_depth_image',
+                        depth_image.to(dtype=torch.float16),
+                        num_envs,
+                    )
             if collect_observation_pointcloud:
                 pointcloud_depth = camera_obs.get('depth')
                 if use_noised_depth_for_observation_pointcloud:
@@ -466,20 +518,57 @@ def _sample_masked_points(
     if max_length <= num_points:
         return _fallback_sample_points(points, valid_mask, num_points)
 
-    if sample_farthest_points is None:
+    if sample_farthest_points is None and pointnet2_utils is None:
+        global _WARNED_MISSING_FPS_BACKEND
+        if not _WARNED_MISSING_FPS_BACKEND:
+            logger.warning(
+                "Neither PyTorch3D nor pointnet2_ops is installed; observation point clouds "
+                "will use deterministic raster-order subsampling instead of FPS."
+            )
+            _WARNED_MISSING_FPS_BACKEND = True
         return _fallback_sample_points(points, valid_mask, num_points)
 
     compact_width = max(max_length, int(num_points))
     sort_idx = torch.argsort((~valid_mask).int(), dim=1, stable=True)[:, :compact_width]
     row_idx = torch.arange(points.shape[0], device=points.device)[:, None]
     padded_points = points[row_idx, sort_idx]
-    sampled_points, sampled_indices = sample_farthest_points(
-        padded_points,
-        lengths=torch.clamp(lengths, min=1),
-        K=int(num_points),
+    if sample_farthest_points is not None:
+        sampled_points, sampled_indices = sample_farthest_points(
+            padded_points,
+            lengths=torch.clamp(lengths, min=1),
+            K=int(num_points),
+        )
+        valid_sample_mask = (sampled_indices >= 0) & (sampled_indices < lengths[:, None])
+        return torch.where(valid_sample_mask.unsqueeze(-1), sampled_points, torch.zeros_like(sampled_points))
+
+    # pointnet2_ops does not accept per-cloud lengths. Run its CUDA FPS only on
+    # clouds with at least K valid points, replacing padded entries by a valid
+    # duplicate so padding can never introduce a new farthest location. Short
+    # clouds retain all valid points and are zero-padded.
+    if not padded_points.is_cuda:
+        raise RuntimeError("pointnet2_ops FPS requires CUDA point clouds")
+    sampled = torch.zeros(
+        (points.shape[0], num_points, 3), device=points.device, dtype=points.dtype
     )
-    valid_sample_mask = (sampled_indices >= 0) & (sampled_indices < lengths[:, None])
-    return torch.where(valid_sample_mask.unsqueeze(-1), sampled_points, torch.zeros_like(sampled_points))
+    long_mask = lengths >= num_points
+    if bool(long_mask.any()):
+        fps_input = padded_points[long_mask].contiguous()
+        fps_lengths = lengths[long_mask]
+        column_ids = torch.arange(compact_width, device=points.device).unsqueeze(0)
+        valid_columns = column_ids < fps_lengths.unsqueeze(1)
+        fps_input = torch.where(
+            valid_columns.unsqueeze(-1), fps_input, fps_input[:, :1].expand_as(fps_input)
+        ).contiguous()
+        fps_indices = pointnet2_utils.furthest_point_sample(fps_input, int(num_points))
+        sampled[long_mask] = pointnet2_utils.gather_operation(
+            fps_input.transpose(1, 2).contiguous(), fps_indices
+        ).transpose(1, 2)
+    short_mask = ~long_mask
+    if bool(short_mask.any()):
+        sampled[short_mask] = _fallback_sample_points(
+            points[short_mask], valid_mask[short_mask], num_points
+        )
+    return sampled
 
 
 def _unproject_depth_x_forward(depth: torch.Tensor, intrinsics: torch.Tensor) -> torch.Tensor:
@@ -545,6 +634,8 @@ def _save_sampled_depth_frames(
     interval: int,
     max_depth: float,
 ) -> None:
+    if depth.ndim == 4 and depth.shape[1] == 1:
+        depth = depth[:, 0]
     frame_indices = list(range(0, len(depth), interval))
     if frame_indices and frame_indices[-1] != len(depth) - 1:
         frame_indices.append(len(depth) - 1)
@@ -650,14 +741,13 @@ def _flush_episode(
         if (
             pc_cfg.save_ego_camera_sampled_frames
             and episode_index == pc_cfg.ego_camera_sample_trajectory_index
-            and 'ego_camera_depth' in channels
         ):
             _save_sampled_depth_frames(
                 output_dir,
                 episode_index,
-                channels['ego_camera_depth'],
+                channels['ego_camera_depth_image'],
                 pc_cfg.ego_camera_sample_interval,
-                max_depth,
+                1.0,
             )
         episode_metadata = {
             **metadata,
@@ -734,8 +824,10 @@ def main() -> None:
         raise ValueError('--collect.min-len-ratio must be in [0, 1].')
     if pc_cfg.ego_camera_sample_trajectory_index < 0:
         raise ValueError('Ego camera sample trajectory index must be non-negative.')
-    if pc_cfg.save_ego_camera_sampled_frames and not pc_cfg.collect_ego_camera_timeseries:
-        raise ValueError('Sampled depth-frame export requires collect_ego_camera_timeseries=True.')
+    if pc_cfg.depth_storage_source not in {'raw', 'noised'}:
+        raise ValueError('--collect.depth-storage-source must be raw or noised.')
+    if pc_cfg.save_ego_camera_sampled_frames and not pc_cfg.use_depth:
+        raise ValueError('Sampled depth-frame export requires use_depth=True.')
     logger_cfg = logger_values.disabled
     if pc_cfg.record_video:
         logger_cfg = replace(
@@ -821,6 +913,15 @@ def main() -> None:
             'dof_names': list(getattr(sim, 'dof_names', [])),
             'body_names': list(getattr(sim, 'body_names', getattr(sim, '_body_list', []))),
             'total_steps_target': collect_cfg.total_steps,
+            'use_depth': pc_cfg.use_depth,
+            'depth_max_distance_m': ego_depth_max_distance,
+            'depth_storage': (
+                f'process_ready_{pc_cfg.depth_storage_source}_depth_image_float16'
+                if pc_cfg.use_depth else 'disabled'
+            ),
+            'depth_storage_source': pc_cfg.depth_storage_source if pc_cfg.use_depth else 'disabled',
+            'depth_output_size': list(pc_cfg.depth_output_size) if pc_cfg.use_depth else None,
+            'depth_crop': list(pc_cfg.depth_crop) if pc_cfg.use_depth else None,
             'include_terrain': pc_cfg.include_terrain,
             'num_observation_points': num_observation_points,
             'observation_pointcloud_sampling': 'merged_valid_hits_fps',
@@ -848,7 +949,10 @@ def main() -> None:
                     if pc_cfg.anonymize_source_routing
                     else ['reward', 'done', 'motion_id', 'motion_timestep']
                 ),
-                'observation': ['observation_pointcloud'],
+                'observation': [
+                    'observation_pointcloud',
+                    *(['ego_camera_depth_image'] if pc_cfg.use_depth else []),
+                ],
                 'robot': ['robot_*'],
                 'reference': ['reference_*'],
                 'debug': (
@@ -860,12 +964,7 @@ def main() -> None:
                     'ego_camera_intrinsics',
                     'ego_camera_pose',
                     'observation_pointcloud',
-                    *(
-                        ['ego_camera_depth', 'ego_camera_depth_noised',
-                         'ego_camera_depth_valid', 'ego_camera_mask', 'ego_camera_rgb',
-                         'ego_camera_segmentation_labels']
-                        if pc_cfg.collect_ego_camera_timeseries else []
-                    ),
+                    *(['ego_camera_depth_image'] if pc_cfg.use_depth else []),
                 ],
                 'termination': ['done', 'terminated', 'time_out', 'motion_end', 'tracking_error_*'],
             },
@@ -990,6 +1089,11 @@ def main() -> None:
         missing_camera_channels = sorted(required_camera_channels - set(camera_obs_check))
         if missing_camera_channels:
             raise RuntimeError(f'PC camera is missing required channels: {missing_camera_channels}')
+        if pc_cfg.use_depth and pc_cfg.depth_storage_source == 'noised':
+            if not isinstance(camera_obs_check.get('depth_noised'), torch.Tensor):
+                raise RuntimeError(
+                    'depth_storage_source=noised requires the camera depth_noised channel.'
+                )
         depth_check = camera_obs_check['depth']
         if depth_check.shape[0] != env.num_envs:
             raise RuntimeError(
@@ -1095,6 +1199,11 @@ def main() -> None:
                     actor_state['actions'],
                     collect_camera=pc_cfg.collect_ego_camera_timeseries,
                     collect_observation_pointcloud=pc_cfg.collect_observation_pointcloud,
+                    use_depth=pc_cfg.use_depth,
+                    depth_storage_source=pc_cfg.depth_storage_source,
+                    depth_max_distance_m=ego_depth_max_distance,
+                    depth_output_size=pc_cfg.depth_output_size,
+                    depth_crop=pc_cfg.depth_crop,
                     collect_debug_channels=pc_cfg.collect_debug_channels,
                     anonymize_source_routing=pc_cfg.anonymize_source_routing,
                     use_noised_depth_for_observation_pointcloud=pc_cfg.use_noised_depth_for_observation_pointcloud,

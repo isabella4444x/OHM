@@ -24,6 +24,7 @@ WANDB_GROUP="${WANDB_GROUP:-ohm_dp3_distill}"
 WANDB_NAME="${WANDB_NAME:-}"
 WANDB_MESSAGE="${WANDB_MESSAGE:-}"
 USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
+USE_DEPTH="${USE_DEPTH:-False}"
 WITH_BASE="${WITH_BASE:-True}"
 RELATIVE_POSE_TO_BASE="${RELATIVE_POSE_TO_BASE:-True}"
 USE_D435_CAMERA="${USE_D435_CAMERA:-False}"
@@ -38,6 +39,11 @@ case "${USE_DELTA_ACTION,,}" in
     DEFAULT_DATASET_NAME=sub3_largebox_003_w_hands_contact_traj_dr
     ;;
   *) echo "USE_DELTA_ACTION must be true/false or 1/0" >&2; exit 2 ;;
+esac
+case "${USE_DEPTH,,}" in
+  true|1|yes|y|on) USE_DEPTH_HYDRA=true; DEPTH_SUFFIX=_depth ;;
+  false|0|no|n|off) USE_DEPTH_HYDRA=false; DEPTH_SUFFIX= ;;
+  *) echo "USE_DEPTH must be true/false or 1/0" >&2; exit 2 ;;
 esac
 
 case "${WITH_BASE,,}" in
@@ -59,6 +65,7 @@ if [[ "$RELATIVE_POSE_TO_BASE_HYDRA" == true && "$WITH_BASE_HYDRA" != true ]]; t
   echo "RELATIVE_POSE_TO_BASE=True requires WITH_BASE=True" >&2
   exit 2
 fi
+DEFAULT_DATASET_NAME="${DEFAULT_DATASET_NAME}${DEPTH_SUFFIX}"
 DATASET_NAME="${DATASET_NAME:-$DEFAULT_DATASET_NAME}"
 export OHM_DP3_DATA="${OHM_DP3_DATA:-$PROJECT_ROOT/data/collect/processed/$DATASET_NAME/data.tar}"
 export OHM_DP3_CACHE="${OHM_DP3_CACHE:-$PROJECT_ROOT/data/collect/processed/.ohm_dp3_cache_${DATASET_NAME}}"
@@ -66,6 +73,7 @@ export OHM_DP3_CACHE="${OHM_DP3_CACHE:-$PROJECT_ROOT/data/collect/processed/.ohm
 echo "Dataset name: $DATASET_NAME"
 echo "OHM DP3 data: $OHM_DP3_DATA"
 echo "Use delta action: $USE_DELTA_ACTION_HYDRA"
+echo "Use depth observation: $USE_DEPTH_HYDRA"
 echo "With base / relative endpoint poses: $WITH_BASE_HYDRA / $RELATIVE_POSE_TO_BASE_HYDRA"
 echo "D435 camera data/deployment profile: $USE_D435_CAMERA_HYDRA"
 echo "GPUs: $NUM_GPUS; mixed precision: $MIXED_PRECISION; config: $CONFIG_NAME"
@@ -82,6 +90,7 @@ hydra_args=(
   "logging.group=$WANDB_GROUP"
   "message=$WANDB_MESSAGE"
   "use_delta_action=$USE_DELTA_ACTION_HYDRA"
+  "task.use_depth=$USE_DEPTH_HYDRA"
   "task.with_base=$WITH_BASE_HYDRA"
   "task.relative_pose_to_base=$RELATIVE_POSE_TO_BASE_HYDRA"
   "camera.use_d435_camera=$USE_D435_CAMERA_HYDRA"

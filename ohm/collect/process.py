@@ -11,6 +11,11 @@ from pathlib import Path
 
 import numpy as np
 from ohm.collect.schema import RawRolloutEpisode, iter_rollout_tar
+from ohm.distill.dp3.depth_utils import (
+    DEFAULT_DEPTH_CROP,
+    DEFAULT_DEPTH_SIZE,
+    preprocess_depth_numpy,
+)
 from ohm.distill.dp3.pointcloud_utils import (
     TemplateLibrary,
     build_condition_pointcloud,
@@ -190,7 +195,7 @@ def _anonymize_source_routing(
             for group, values in channel_groups.items()
         }
 
-    metadata["format"] = "ohm.distill_episode.v11"
+    metadata["format"] = "ohm.distill_episode.v12"
     metadata["traj_id"] = int(traj_id)
     metadata["trajectory_identity"] = "traj_id"
     return arrays, metadata
@@ -742,6 +747,11 @@ def process_episode(
     relative_pose_to_base: bool = False,
     include_vel: bool = False,
     include_prev: bool = False,
+    use_depth: bool = False,
+    depth_source: str = "noised",
+    depth_max_distance_m: float | None = None,
+    depth_output_size: tuple[int, int] = DEFAULT_DEPTH_SIZE,
+    depth_crop: tuple[int, int, int, int] = DEFAULT_DEPTH_CROP,
 ) -> tuple[dict[str, np.ndarray], dict[str, object]]:
     """Build one named-array distillation sample from a raw rollout."""
     _validate_base_pose_options(with_base, relative_pose_to_base)
@@ -1034,6 +1044,63 @@ def process_episode(
     observation_pointcloud = np.asarray(
         channels.get("observation_pointcloud", np.zeros((length, 0, 3))), dtype=np.float32
     )
+    depth_image: np.ndarray | None = None
+    resolved_depth_source = "disabled"
+    resolved_depth_max_distance_m: float | None = None
+    if use_depth:
+        if depth_source not in {"raw", "noised"}:
+            raise ValueError("depth_source must be 'raw' or 'noised'")
+        resolved_depth_max_distance_m = float(
+            depth_max_distance_m
+            if depth_max_distance_m is not None
+            else raw.metadata.get("depth_max_distance_m", 5.0)
+        )
+        if "ego_camera_depth_image" in channels:
+            # Current compact collection format already stores the exact
+            # normalized/cropped/resized student input. Convert float16 storage
+            # back to float32 without repeating preprocessing.
+            depth_image = np.asarray(
+                channels["ego_camera_depth_image"], dtype=np.float32
+            )
+            expected_shape = (length, 1, int(depth_output_size[0]), int(depth_output_size[1]))
+            if depth_image.shape != expected_shape:
+                raise ValueError(
+                    "Collected depth_image shape does not match the requested process output: "
+                    f"stored={depth_image.shape}, requested={expected_shape}. "
+                    "Recollect to change depth crop/resolution."
+                )
+            resolved_depth_source = str(
+                raw.metadata.get("depth_storage_source", depth_source)
+            )
+        else:
+            # Backward compatibility for older rollouts that saved metric depth.
+            preferred_key = (
+                "ego_camera_depth_noised"
+                if depth_source == "noised"
+                else "ego_camera_depth"
+            )
+            depth_key = (
+                preferred_key
+                if preferred_key in channels
+                else "ego_camera_depth"
+                if "ego_camera_depth" in channels
+                else None
+            )
+            if depth_key is None:
+                raise KeyError(
+                    "use_depth=True requires ego_camera_depth_image, ego_camera_depth, or "
+                    "ego_camera_depth_noised in the raw rollout. Recollect with USE_DEPTH=True."
+                )
+            resolved_depth_source = (
+                "noised" if depth_key == "ego_camera_depth_noised" else "raw"
+            )
+            depth_image = preprocess_depth_numpy(
+                np.asarray(channels[depth_key]),
+                valid_mask=channels.get("ego_camera_depth_valid"),
+                max_depth_m=resolved_depth_max_distance_m,
+                output_size=depth_output_size,
+                crop=depth_crop,
+            )
     if use_synthetic_robot_pointcloud:
         robot_pos = np.asarray(channels.get("robot_body_pos_w"), dtype=np.float32)
         robot_quat = np.asarray(channels.get("robot_body_quat_w"), dtype=np.float32)
@@ -1074,6 +1141,8 @@ def process_episode(
         "synthetic_robot_pointcloud": synthetic_robot_pointcloud,
         **next_reference_channels,
     }
+    if depth_image is not None:
+        arrays["depth_image"] = depth_image
     for name in (
         "env_origin",
         "motion_id",
@@ -1110,7 +1179,7 @@ def process_episode(
 
     metadata = {
         **raw.metadata,
-        "format": "ohm.distill_episode.v11",
+        "format": "ohm.distill_episode.v12",
         "source_length": source_length,
         "proprio_source": (
             "actual_robot_base_endpoint_poses_and_joint_positions"
@@ -1140,6 +1209,12 @@ def process_episode(
         "relative_pose_to_base": bool(relative_pose_to_base),
         "include_vel": bool(include_vel),
         "include_prev": bool(include_prev),
+        "use_depth": bool(use_depth),
+        "depth_source": resolved_depth_source,
+        "depth_max_distance_m": resolved_depth_max_distance_m,
+        "depth_shape": list(depth_image.shape[1:]) if depth_image is not None else None,
+        "depth_crop": list(depth_crop) if use_depth else None,
+        "depth_normalization": "[0,max_depth_m]_to_[0,1]" if use_depth else None,
         "base_body_name": proprio_layout.get("base_body_name"),
         "base_pose_coordinate_frame": "env_local" if with_base else None,
         "base_heading_definition": "world_up_yaw_only" if relative_pose_to_base else None,
@@ -1258,6 +1333,29 @@ def main() -> None:
         help="Append the previous normalized joint-position action to proprio.",
     )
     parser.add_argument(
+        "--use-depth",
+        "--use_depth",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Process collected metric depth into an additional depth_image observation.",
+    )
+    parser.add_argument(
+        "--depth-source",
+        choices=("raw", "noised"),
+        default="noised",
+        help="Prefer raw or noised collected depth; noised falls back to raw when unavailable.",
+    )
+    parser.add_argument("--depth-max-distance-m", type=float, default=None)
+    parser.add_argument("--depth-height", type=int, default=DEFAULT_DEPTH_SIZE[0])
+    parser.add_argument("--depth-width", type=int, default=DEFAULT_DEPTH_SIZE[1])
+    parser.add_argument(
+        "--depth-crop",
+        type=int,
+        nargs=4,
+        default=DEFAULT_DEPTH_CROP,
+        metavar=("UP", "DOWN", "LEFT", "RIGHT"),
+    )
+    parser.add_argument(
         "--min-epi-len",
         type=int,
         default=20,
@@ -1323,6 +1421,10 @@ def main() -> None:
         parser.error("--relative-pose-to-base requires --with-base")
     if args.actual_condition_timestep_offset < 0:
         parser.error("--actual-condition-timestep-offset must be non-negative")
+    if args.depth_height <= 0 or args.depth_width <= 0:
+        parser.error("--depth-height and --depth-width must be positive")
+    if args.depth_max_distance_m is not None and args.depth_max_distance_m <= 0:
+        parser.error("--depth-max-distance-m must be positive")
 
     input_path = Path(args.input)
     input_tar_path = input_path / "data.tar" if input_path.is_dir() else input_path
@@ -1409,6 +1511,11 @@ def main() -> None:
                 relative_pose_to_base=args.relative_pose_to_base,
                 include_vel=args.include_vel,
                 include_prev=args.include_prev,
+                use_depth=args.use_depth,
+                depth_source=args.depth_source,
+                depth_max_distance_m=args.depth_max_distance_m,
+                depth_output_size=(args.depth_height, args.depth_width),
+                depth_crop=tuple(args.depth_crop),
             )
             if args.anonymize_source_routing:
                 arrays, metadata = _anonymize_source_routing(
@@ -1434,6 +1541,16 @@ def main() -> None:
                     )
                 if not np.isfinite(value).all():
                     raise ValueError(f"{field_name} contains non-finite values in trajectory {index}")
+            if args.use_depth:
+                depth_image = arrays.get("depth_image")
+                expected_depth_shape = (1, args.depth_height, args.depth_width)
+                if depth_image is None or depth_image.shape[1:] != expected_depth_shape:
+                    raise ValueError(
+                        f"depth_image must be [T,{expected_depth_shape}], got "
+                        f"{None if depth_image is None else depth_image.shape}"
+                    )
+                if not np.isfinite(depth_image).all():
+                    raise ValueError(f"depth_image contains non-finite values in trajectory {index}")
             source_key = f"trajectory_{index:06d}"
             output_key = f"trajectory_{episode_count:06d}"
             if not args.anonymize_source_routing:
@@ -1493,6 +1610,13 @@ def main() -> None:
                 "relative_pose_to_base": args.relative_pose_to_base,
                 "include_vel": args.include_vel,
                 "include_prev": args.include_prev,
+                "use_depth": args.use_depth,
+                "depth_source": args.depth_source if args.use_depth else "disabled",
+                "depth_shape": (
+                    [1, args.depth_height, args.depth_width]
+                    if args.use_depth
+                    else None
+                ),
                 "base_body_name": "pelvis" if args.with_base else None,
                 "base_pose_coordinate_frame": "env_local" if args.with_base else None,
                 "base_heading_definition": (
@@ -1523,7 +1647,7 @@ def main() -> None:
         if args.anonymize_source_routing:
             dataset_metadata.update(
                 {
-                    "format": "ohm.distill_tar.v11",
+                    "format": "ohm.distill_tar.v12",
                     "trajectory_identity": "traj_id",
                 }
             )

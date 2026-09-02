@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Collect WBT expert rollouts in a compact Vid2Dex-style format. Camera tensors
-# are consumed online to build observation_pointcloud but are not saved by default.
+# Canonical WBT expert collector. Point-cloud collection and optional compact,
+# process-ready depth storage are independent: USE_DEPTH does not change PC construction.
 
 SOURCE="${BASH_SOURCE[0]:-${(%):-%x}}"
 while [ -h "$SOURCE" ]; do
@@ -23,27 +23,76 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
 
-CHECKPOINT="${CHECKPOINT:-logs/experts/sub3_woodchair_002_mj_w_obj_w_c_random/model_16000.pt}"
+CHECKPOINT="${CHECKPOINT:-logs/rl/WholeBodyTracking/20260729_131502-g1_29dof_wbt_largebox_interaction_contact_traj_dr_consistent_both-locomotion/model_08000.pt}"
 MOTION_FILE="${MOTION_FILE:-}"
+CONTACT_FILE="${CONTACT_FILE:-}"
 OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-}"
-START_AT_TIMESTEP_ZERO_PROB="${START_AT_TIMESTEP_ZERO_PROB:-0.5}"
-MIN_LEN_RATIO="${MIN_LEN_RATIO:-0.4}"
+CONTACT_ENABLED="${CONTACT_ENABLED:-True}"
+RANDOMIZATION_MODE="${RANDOMIZATION_MODE:-both}"
+START_AT_TIMESTEP_ZERO_PROB="${START_AT_TIMESTEP_ZERO_PROB:-1.0}"
+MIN_LEN_RATIO="${MIN_LEN_RATIO:-0.3}"
 
-DATASET_NAME="${DATASET_NAME:-test_new_raycaster_woodchair_002_w_hands_contact_dr}"
+# This is intentionally explicit and defaults to the legacy collection mode.
+# Set RANDOMIZE_TRAJECTORY=True to collect diverse, fully validated references.
+RANDOMIZE_TRAJECTORY="${RANDOMIZE_TRAJECTORY:-False}"
+if [[ -z "${VALIDATE_TRAJECTORY+x}" ]]; then
+  VALIDATE_TRAJECTORY="$RANDOMIZE_TRAJECTORY"
+fi
+USE_VIS_TRAJ="${USE_VIS_TRAJ:-False}"
+TRAJECTORY_GLOBAL_ROTATION_RANGE="${TRAJECTORY_GLOBAL_ROTATION_RANGE:-0.05}"
+TRAJECTORY_GLOBAL_TRANSLATION_RANGE="${TRAJECTORY_GLOBAL_TRANSLATION_RANGE:-[0.02,0.02,0.0]}"
+TRAJECTORY_ROTATION_RANGE="${TRAJECTORY_ROTATION_RANGE:-0.1}"
+TRAJECTORY_TRANSLATION_RANGE="${TRAJECTORY_TRANSLATION_RANGE:-[0.04,0.04,0.0]}"
+TRAJECTORY_ROOT_ROTATION_RANGE="${TRAJECTORY_ROOT_ROTATION_RANGE:-0.015}"
+TRAJECTORY_ROOT_TRANSLATION_RANGE="${TRAJECTORY_ROOT_TRANSLATION_RANGE:-[0.005,0.005,0.0]}"
+TRAJECTORY_ANKLE_ROTATION_RANGE="${TRAJECTORY_ANKLE_ROTATION_RANGE:-0.015}"
+TRAJECTORY_ANKLE_TRANSLATION_RANGE="${TRAJECTORY_ANKLE_TRANSLATION_RANGE:-[0.005,0.005,0.0]}"
+TRAJECTORY_VALIDATION_THRESHOLD="${TRAJECTORY_VALIDATION_THRESHOLD:-0.08}"
+TRAJECTORY_VALIDATION_PROJECTION_THRESHOLD="${TRAJECTORY_VALIDATION_PROJECTION_THRESHOLD:-0.05}"
+TRAJECTORY_MAX_VALIDATION_ATTEMPTS="${TRAJECTORY_MAX_VALIDATION_ATTEMPTS:-3}"
+TRAJECTORY_VALIDATION_IK_ITERATIONS="${TRAJECTORY_VALIDATION_IK_ITERATIONS:-8}"
+TRAJECTORY_VALIDATION_IK_DAMPING="${TRAJECTORY_VALIDATION_IK_DAMPING:-0.05}"
+TRAJECTORY_VALIDATION_ORIENTATION_THRESHOLD="${TRAJECTORY_VALIDATION_ORIENTATION_THRESHOLD:-0.2}"
+TRAJECTORY_VALIDATION_PROJECTION_ORIENTATION_THRESHOLD="${TRAJECTORY_VALIDATION_PROJECTION_ORIENTATION_THRESHOLD:-0.15}"
+TRAJECTORY_VALIDATION_ORIENTATION_WEIGHT="${TRAJECTORY_VALIDATION_ORIENTATION_WEIGHT:-0.25}"
+TRAJECTORY_VALIDATION_POSTURE_GAIN="${TRAJECTORY_VALIDATION_POSTURE_GAIN:-0.1}"
+TRAJECTORY_ORIGINAL_REFERENCE_FRACTION="${TRAJECTORY_ORIGINAL_REFERENCE_FRACTION:-0.05}"
+
+OBJECT_SCALE_RANGE="${OBJECT_SCALE_RANGE:-(0.9,1.1)}"
+OBJECT_MASS_SCALE_RANGE="${OBJECT_MASS_SCALE_RANGE:-[0.9,1.1]}"
+OBJECT_FRICTION_SCALE_RANGE="${OBJECT_FRICTION_SCALE_RANGE:-[0.8,1.2]}"
+ROBOT_POSITION_NOISE="${ROBOT_POSITION_NOISE:-[0.01,0.01,0.01]}"
+ROBOT_POSITION_NOISE_LIMIT="${ROBOT_POSITION_NOISE_LIMIT:-[0.03,0.03,0.03]}"
+ROBOT_ROTATION_NOISE="${ROBOT_ROTATION_NOISE:-0.03}"
+ROBOT_ROTATION_NOISE_LIMIT="${ROBOT_ROTATION_NOISE_LIMIT:-0.1}"
+
+case "${RANDOMIZE_TRAJECTORY,,}" in
+  true|1|yes|y|on) DEFAULT_DATASET_NAME=V3_sub3_largebox_003_w_hands_contact_traj_dr ;;
+  false|0|no|n|off) DEFAULT_DATASET_NAME=V3_sub3_largebox_003_w_hands_contact_dr ;;
+  *) echo "RANDOMIZE_TRAJECTORY must be true/false or 1/0" >&2; exit 2 ;;
+esac
+DATASET_NAME="${DATASET_NAME:-$DEFAULT_DATASET_NAME}"
 OUTPUT_DIR="${OUTPUT_DIR:-data/collect/raw/$DATASET_NAME}"
-TOTAL_STEPS="${TOTAL_STEPS:-3000}"
+TOTAL_STEPS="${TOTAL_STEPS:-15000}"
 MAX_SIM_STEPS="${MAX_SIM_STEPS:-}"
-NUM_ENVS="${NUM_ENVS:-100}"
+NUM_ENVS="${NUM_ENVS:-200}"
 HEADLESS="${HEADLESS:-True}"
 ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-}"
 COLLECT_CAMERA_TIMESERIES="${COLLECT_CAMERA_TIMESERIES:-False}"
 COLLECT_OBSERVATION_POINTCLOUD="${COLLECT_OBSERVATION_POINTCLOUD:-True}"
+USE_DEPTH="${USE_DEPTH:-False}"
+DEPTH_STORAGE_SOURCE="${DEPTH_STORAGE_SOURCE:-noised}"
 COLLECT_DEBUG_CHANNELS="${COLLECT_DEBUG_CHANNELS:-False}"
+ANONYMIZE_SOURCE_ROUTING="${ANONYMIZE_SOURCE_ROUTING:-False}"
 USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
 SAVE_EGO_CAMERA_SAMPLED_FRAMES="${SAVE_EGO_CAMERA_SAMPLED_FRAMES:-False}"
 EGO_CAMERA_SAMPLE_INTERVAL="${EGO_CAMERA_SAMPLE_INTERVAL:-10}"
 EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX="${EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX:-0}"
 INCLUDE_TERRAIN="${INCLUDE_TERRAIN:-${USE_TERRAIN:-False}}"
+USE_D435_CAMERA="${USE_D435_CAMERA:-False}"
+CAMERA_EXTRINSICS_RANDOMIZATION="${CAMERA_EXTRINSICS_RANDOMIZATION:-False}"
+CAMERA_EXTRINSICS_POSITION_RANGE="${CAMERA_EXTRINSICS_POSITION_RANGE:-[0.01,0.05,0.01]}"
+CAMERA_EXTRINSICS_ROTATION_RANGE="${CAMERA_EXTRINSICS_ROTATION_RANGE:-[0.05,0.1,0.05]}"
 INCLUDE_HANDS="${INCLUDE_HANDS:-True}"
 INCLUDE_FOOTS="${INCLUDE_FOOTS:-False}"
 
@@ -77,6 +126,10 @@ if [[ -n "$MAX_SIM_STEPS" ]] && ! [[ "$MAX_SIM_STEPS" =~ ^[1-9][0-9]*$ ]]; then
   echo "MAX_SIM_STEPS must be empty or a positive integer" >&2
   exit 2
 fi
+case "${DEPTH_STORAGE_SOURCE,,}" in
+  raw|noised) DEPTH_STORAGE_SOURCE="${DEPTH_STORAGE_SOURCE,,}" ;;
+  *) echo "DEPTH_STORAGE_SOURCE must be raw or noised" >&2; exit 2 ;;
+esac
 if ! [[ "$EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX" =~ ^[0-9]+$ ]]; then
   echo "EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX must be a non-negative integer" >&2
   exit 2
@@ -105,10 +158,54 @@ bool_flag() {
   esac
 }
 
+normalize_bool_tyro() {
+  case "${1,,}" in
+    true|1|yes|y|on) echo True ;;
+    false|0|no|n|off) echo False ;;
+    *) echo "Expected a boolean value, got '$1'" >&2; return 2 ;;
+  esac
+}
+
+RANDOMIZE_TRAJECTORY_TYRO="$(normalize_bool_tyro "$RANDOMIZE_TRAJECTORY")"
+VALIDATE_TRAJECTORY_TYRO="$(normalize_bool_tyro "$VALIDATE_TRAJECTORY")"
+USE_VIS_TRAJ_TYRO="$(normalize_bool_tyro "$USE_VIS_TRAJ")"
+CONTACT_ENABLED_TYRO="$(normalize_bool_tyro "$CONTACT_ENABLED")"
+USE_D435_CAMERA_TYRO="$(normalize_bool_tyro "$USE_D435_CAMERA")"
+CAMERA_EXTRINSICS_RANDOMIZATION_TYRO="$(normalize_bool_tyro "$CAMERA_EXTRINSICS_RANDOMIZATION")"
+if [[ "$RANDOMIZE_TRAJECTORY_TYRO" == True && "$VALIDATE_TRAJECTORY_TYRO" != True ]]; then
+  echo "RANDOMIZE_TRAJECTORY=True collection requires VALIDATE_TRAJECTORY=True." >&2
+  exit 2
+fi
+
+case "${RANDOMIZATION_MODE,,}" in
+  none)
+    RANDOMIZATION_PRESET="randomization:g1-29dof-wbt-minimal"
+    RANDOMIZE_ROBOT_INITIAL_POSE=False
+    ;;
+  object|both)
+    RANDOMIZATION_PRESET="randomization:g1-29dof-wbt-simple-w-object"
+    if [[ "${RANDOMIZATION_MODE,,}" == both ]]; then
+      RANDOMIZE_ROBOT_INITIAL_POSE=True
+    else
+      RANDOMIZE_ROBOT_INITIAL_POSE=False
+    fi
+    ;;
+  robot_init)
+    RANDOMIZATION_PRESET="randomization:g1-29dof-wbt-minimal"
+    RANDOMIZE_ROBOT_INITIAL_POSE=True
+    ;;
+  *)
+    echo "RANDOMIZATION_MODE must be none, object, robot_init, or both" >&2
+    exit 2
+    ;;
+esac
+
 COLLECT_FLAGS=()
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$COLLECT_CAMERA_TIMESERIES" "--collect.collect-ego-camera-timeseries" "--collect.no-collect-ego-camera-timeseries")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$COLLECT_OBSERVATION_POINTCLOUD" "--collect.collect-observation-pointcloud" "--collect.no-collect-observation-pointcloud")
+while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$USE_DEPTH" "--collect.use-depth" "--collect.no-use-depth")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$COLLECT_DEBUG_CHANNELS" "--collect.collect-debug-channels" "--collect.no-collect-debug-channels")
+while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$ANONYMIZE_SOURCE_ROUTING" "--collect.anonymize-source-routing" "--collect.no-anonymize-source-routing")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$USE_DELTA_ACTION" "--collect.use-delta-action" "--collect.no-use-delta-action")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$SAVE_EGO_CAMERA_SAMPLED_FRAMES" "--collect.save-ego-camera-sampled-frames" "--collect.no-save-ego-camera-sampled-frames")
 while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "$VIDEO_ENABLED" "--collect.record-video" "--collect.no-record-video")
@@ -116,10 +213,77 @@ while IFS= read -r -d '' item; do COLLECT_FLAGS+=("$item"); done < <(bool_flag "
 
 ENV_OVERRIDE_ARGS=()
 [[ -n "$MOTION_FILE" ]] && ENV_OVERRIDE_ARGS+=(--command.setup-terms.motion-command.params.motion-config.motion-file "$MOTION_FILE")
+if [[ "$CONTACT_ENABLED_TYRO" == True ]]; then
+  ENV_OVERRIDE_ARGS+=(--simulator.config.use-contact-match True)
+  if [[ -z "$CONTACT_FILE" && -n "$MOTION_FILE" ]]; then
+    CONTACT_FILE="${MOTION_FILE/\/converted_res\//\/contact_res\/}"
+    if [[ "$CONTACT_FILE" == "$MOTION_FILE" ]]; then
+      echo "Cannot infer CONTACT_FILE because MOTION_FILE is not under converted_res." >&2
+      exit 2
+    fi
+  fi
+  [[ -n "$CONTACT_FILE" ]] && ENV_OVERRIDE_ARGS+=(--command.setup-terms.motion-command.params.motion-config.contact-file "$CONTACT_FILE")
+else
+  ENV_OVERRIDE_ARGS+=(--simulator.config.use-contact-match False)
+fi
 [[ -n "$OBJECT_URDF_FILE" ]] && ENV_OVERRIDE_ARGS+=(--robot.object.object_urdf_path "$OBJECT_URDF_FILE")
 ENV_OVERRIDE_ARGS+=(--command.setup-terms.motion-command.params.motion-config.start-at-timestep-zero-prob "$START_AT_TIMESTEP_ZERO_PROB")
+ENV_OVERRIDE_ARGS+=(
+  --simulator.config.scene.ego-pointcloud.use-d435-camera "$USE_D435_CAMERA_TYRO"
+  --simulator.config.scene.ego-pointcloud.extrinsics-randomization.enabled "$CAMERA_EXTRINSICS_RANDOMIZATION_TYRO"
+  --simulator.config.scene.ego-pointcloud.extrinsics-randomization.position-noise-range "$CAMERA_EXTRINSICS_POSITION_RANGE"
+  --simulator.config.scene.ego-pointcloud.extrinsics-randomization.rotation-noise-range "$CAMERA_EXTRINSICS_ROTATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.randomize-trajectory "$RANDOMIZE_TRAJECTORY_TYRO"
+  --command.setup-terms.motion-command.params.motion-config.validate-trajectory "$VALIDATE_TRAJECTORY_TYRO"
+  --command.setup-terms.motion-command.params.motion-config.use-vis-traj "$USE_VIS_TRAJ_TYRO"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-global-rotation-range "$TRAJECTORY_GLOBAL_ROTATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-global-translation-range "$TRAJECTORY_GLOBAL_TRANSLATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-rotation-range "$TRAJECTORY_ROTATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-translation-range "$TRAJECTORY_TRANSLATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-root-rotation-range "$TRAJECTORY_ROOT_ROTATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-root-translation-range "$TRAJECTORY_ROOT_TRANSLATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-ankle-rotation-range "$TRAJECTORY_ANKLE_ROTATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-ankle-translation-range "$TRAJECTORY_ANKLE_TRANSLATION_RANGE"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-threshold "$TRAJECTORY_VALIDATION_THRESHOLD"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-projection-threshold "$TRAJECTORY_VALIDATION_PROJECTION_THRESHOLD"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-max-validation-attempts "$TRAJECTORY_MAX_VALIDATION_ATTEMPTS"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-ik-iterations "$TRAJECTORY_VALIDATION_IK_ITERATIONS"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-ik-damping "$TRAJECTORY_VALIDATION_IK_DAMPING"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-orientation-threshold "$TRAJECTORY_VALIDATION_ORIENTATION_THRESHOLD"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-projection-orientation-threshold "$TRAJECTORY_VALIDATION_PROJECTION_ORIENTATION_THRESHOLD"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-orientation-weight "$TRAJECTORY_VALIDATION_ORIENTATION_WEIGHT"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-validation-posture-gain "$TRAJECTORY_VALIDATION_POSTURE_GAIN"
+  --command.setup-terms.motion-command.params.motion-config.trajectory-original-reference-fraction "$TRAJECTORY_ORIGINAL_REFERENCE_FRACTION"
+  --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.overall-noise-scale 0.0
+  --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.randomize-robot-initial-pose "$RANDOMIZE_ROBOT_INITIAL_POSE"
+  --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.robot-position-noise "$ROBOT_POSITION_NOISE"
+  --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.robot-position-noise-limit "$ROBOT_POSITION_NOISE_LIMIT"
+  --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.robot-rotation-noise "$ROBOT_ROTATION_NOISE"
+  --command.setup-terms.motion-command.params.motion-config.noise-to-initial-pose.robot-rotation-noise-limit "$ROBOT_ROTATION_NOISE_LIMIT"
+)
+if [[ "${RANDOMIZATION_MODE,,}" == object || "${RANDOMIZATION_MODE,,}" == both ]]; then
+  ENV_OVERRIDE_ARGS+=(
+    --randomization.setup-terms.scale-object-rigid-body-mass-startup.params.object-mass-scale-range "$OBJECT_MASS_SCALE_RANGE"
+    --randomization.setup-terms.scale-object-rigid-body-friction-startup.params.object-friction-scale-range "$OBJECT_FRICTION_SCALE_RANGE"
+    --simulator.config.randomize-object-scale True
+    --simulator.config.object-scale-range.x "$OBJECT_SCALE_RANGE"
+    --simulator.config.object-scale-range.y "$OBJECT_SCALE_RANGE"
+    --simulator.config.object-scale-range.z "$OBJECT_SCALE_RANGE"
+    --simulator.config.scene.replicate-physics False
+  )
+else
+  ENV_OVERRIDE_ARGS+=(--simulator.config.randomize-object-scale False)
+fi
 [[ -n "$ISAAC_ENV_SPACING" ]] && ENV_OVERRIDE_ARGS+=(--simulator.config.scene.env-spacing "$ISAAC_ENV_SPACING")
 [[ -n "$MAX_SIM_STEPS" ]] && ENV_OVERRIDE_ARGS+=(--collect.config.max-sim-steps "$MAX_SIM_STEPS")
+
+[[ -f "$CHECKPOINT" ]] || { echo "Missing checkpoint: $CHECKPOINT" >&2; exit 1; }
+[[ -z "$MOTION_FILE" || -f "$MOTION_FILE" ]] || { echo "Missing motion file: $MOTION_FILE" >&2; exit 1; }
+[[ -z "$CONTACT_FILE" || -f "$CONTACT_FILE" ]] || { echo "Missing contact file: $CONTACT_FILE" >&2; exit 1; }
+[[ -z "$OBJECT_URDF_FILE" || -f "$OBJECT_URDF_FILE" ]] || {
+  echo "Missing object URDF: $OBJECT_URDF_FILE" >&2
+  exit 1
+}
 
 echo "Collecting PC rollouts..."
 echo "Checkpoint: $CHECKPOINT"
@@ -127,6 +291,18 @@ echo "Environment/contact/randomization: restored from the expert checkpoint con
 echo "Dataset name: $DATASET_NAME"
 echo "Motion file: ${MOTION_FILE:-from checkpoint config}"
 echo "Object URDF: ${OBJECT_URDF_FILE:-from checkpoint config}"
+echo "Contact: $CONTACT_ENABLED_TYRO${CONTACT_FILE:+; file=$CONTACT_FILE}"
+echo "Basic randomization: $RANDOMIZATION_MODE"
+if [[ "${RANDOMIZATION_MODE,,}" == object || "${RANDOMIZATION_MODE,,}" == both ]]; then
+  echo "Object DR: xyz-scale=$OBJECT_SCALE_RANGE mass-scale=$OBJECT_MASS_SCALE_RANGE friction-scale=$OBJECT_FRICTION_SCALE_RANGE"
+fi
+if [[ "${RANDOMIZATION_MODE,,}" == robot_init || "${RANDOMIZATION_MODE,,}" == both ]]; then
+  echo "Robot initial-pose DR: position std/limit=$ROBOT_POSITION_NOISE/$ROBOT_POSITION_NOISE_LIMIT yaw std/limit=$ROBOT_ROTATION_NOISE/$ROBOT_ROTATION_NOISE_LIMIT"
+fi
+echo "Trajectory randomization / validation: $RANDOMIZE_TRAJECTORY_TYRO / $VALIDATE_TRAJECTORY_TYRO"
+echo "Trajectory ranges: global(rot=$TRAJECTORY_GLOBAL_ROTATION_RANGE, trans=$TRAJECTORY_GLOBAL_TRANSLATION_RANGE), interaction(rot=$TRAJECTORY_ROTATION_RANGE, trans=$TRAJECTORY_TRANSLATION_RANGE)"
+echo "Trajectory residual ranges: root(rot=$TRAJECTORY_ROOT_ROTATION_RANGE, trans=$TRAJECTORY_ROOT_TRANSLATION_RANGE), ankles(rot=$TRAJECTORY_ANKLE_ROTATION_RANGE, trans=$TRAJECTORY_ANKLE_TRANSLATION_RANGE)"
+echo "Trajectory validation: position=$TRAJECTORY_VALIDATION_THRESHOLD orientation=$TRAJECTORY_VALIDATION_ORIENTATION_THRESHOLD attempts=$TRAJECTORY_MAX_VALIDATION_ATTEMPTS"
 echo "Start at motion timestep zero probability: $START_AT_TIMESTEP_ZERO_PROB"
 echo "Minimum accepted rollout/motion length ratio: $MIN_LEN_RATIO"
 echo "Output dir: $OUTPUT_DIR"
@@ -134,12 +310,22 @@ echo "Total steps: $TOTAL_STEPS"
 echo "Max sim steps: ${MAX_SIM_STEPS:-auto from total target and motion lengths}"
 echo "Num envs: $NUM_ENVS"
 echo "Headless: $HEADLESS_TYRO"
-echo "Camera timeseries: $COLLECT_CAMERA_TIMESERIES"
+echo "Camera calibration/pose timeseries: $COLLECT_CAMERA_TIMESERIES"
 echo "Observation pointcloud: $COLLECT_OBSERVATION_POINTCLOUD"
+echo "Depth observation data: $USE_DEPTH (stored source: $DEPTH_STORAGE_SOURCE, compact 1x18x32 float16)"
 echo "Debug channels: $COLLECT_DEBUG_CHANNELS"
+echo "Trajectory identity: $([[ "${ANONYMIZE_SOURCE_ROUTING,,}" =~ ^(true|1|yes|y)$ ]] && echo traj_id-only || echo source-routing-preserved)"
 echo "Use delta action: $USE_DELTA_ACTION"
 echo "Sampled depth frames: enabled=$SAVE_EGO_CAMERA_SAMPLED_FRAMES trajectory=$EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX interval=$EGO_CAMERA_SAMPLE_INTERVAL"
 echo "Include terrain: $INCLUDE_TERRAIN"
+echo "D435 camera profile: $USE_D435_CAMERA_TYRO"
+if [[ "$USE_D435_CAMERA_TYRO" == True ]]; then
+  echo "Camera extrinsics randomization: $CAMERA_EXTRINSICS_RANDOMIZATION_TYRO (position=$CAMERA_EXTRINSICS_POSITION_RANGE rotation=$CAMERA_EXTRINSICS_ROTATION_RANGE)"
+elif [[ "$CAMERA_EXTRINSICS_RANDOMIZATION_TYRO" == True ]]; then
+  echo "Camera extrinsics randomization: ignored for the legacy camera profile"
+else
+  echo "Camera extrinsics randomization: False"
+fi
 echo "Include hands: $INCLUDE_HANDS"
 echo "Include foots: $INCLUDE_FOOTS"
 echo "Observation points: total=$NUM_OBSERVATION_POINTS (merged valid ray hits, global FPS)"
@@ -155,11 +341,13 @@ fi
 
 python -m ohm.collect.play_collect_data_with_pc \
   --checkpoint "$CHECKPOINT" \
+  "$RANDOMIZATION_PRESET" \
   --collect.config.output-dir "$OUTPUT_DIR" \
   --collect.config.total-steps "$TOTAL_STEPS" \
   --collect.min-len-ratio "$MIN_LEN_RATIO" \
   "${COLLECT_FLAGS[@]}" \
   --collect.num-observation-points "$NUM_OBSERVATION_POINTS" \
+  --collect.depth-storage-source "$DEPTH_STORAGE_SOURCE" \
   --collect.ego-camera-sample-interval "$EGO_CAMERA_SAMPLE_INTERVAL" \
   --collect.ego-camera-sample-trajectory-index "$EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX" \
   --collect.video-length "$VIDEO_LENGTH" \

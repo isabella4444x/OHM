@@ -27,6 +27,35 @@ def compose_student_config(
         return compose(config_name=config_name, overrides=list(overrides))
 
 
+def _effective_shape_meta(cfg: DictConfig) -> dict[str, Any]:
+    """Return only inputs enabled by this policy's runtime contract.
+
+    Task shape metadata declares optional modalities so Hydra can enable them
+    without replacing the whole mapping.  Disabled entries must not make an
+    otherwise compatible checkpoint fail the DAgger augmentation check.
+    """
+    shape_meta = copy.deepcopy(
+        OmegaConf.to_container(cfg.policy.shape_meta, resolve=True)
+    )
+    if not isinstance(shape_meta, dict):
+        raise TypeError("policy.shape_meta must resolve to a mapping")
+    obs_meta = shape_meta.get("obs")
+    if isinstance(obs_meta, dict):
+        use_depth = bool(OmegaConf.select(cfg, "policy.use_depth", default=False))
+        if not use_depth:
+            obs_meta.pop("depth_image", None)
+        use_robot_pc = bool(
+            OmegaConf.select(
+                cfg,
+                "policy.use_synthetic_robot_pointcloud",
+                default=True,
+            )
+        )
+        if not use_robot_pc:
+            obs_meta.pop("synthetic_robot_pointcloud", None)
+    return shape_meta
+
+
 def _apply_requested_training_augmentation(
     checkpoint_cfg: DictConfig,
     requested_cfg: DictConfig,
@@ -42,12 +71,8 @@ def _apply_requested_training_augmentation(
     augmentation block after verifying that the requested shape contract is
     identical.
     """
-    checkpoint_shapes = OmegaConf.to_container(
-        checkpoint_cfg.policy.shape_meta, resolve=True
-    )
-    requested_shapes = OmegaConf.to_container(
-        requested_cfg.policy.shape_meta, resolve=True
-    )
+    checkpoint_shapes = _effective_shape_meta(checkpoint_cfg)
+    requested_shapes = _effective_shape_meta(requested_cfg)
     if checkpoint_shapes != requested_shapes:
         raise ValueError(
             "Requested student config cannot be applied to this checkpoint: "

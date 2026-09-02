@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 
 from .pointcloud_encoders import create_pointcloud_encoder
+from .depth_encoder import DepthImageEncoder
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +96,8 @@ class ObsEncoder(nn.Module):
         shared_mask_dim: int = 0,
         use_pointcloud_source_mask: bool = True,
         use_synthetic_robot_pointcloud: bool = True,
+        use_depth: bool = False,
+        depth_encoder_cfg: Dict = None,
     ):
         """Initialize observation encoder.
         
@@ -116,6 +119,7 @@ class ObsEncoder(nn.Module):
         self.sequence_onehot_dim = int(self.sequence_onehot_shape[0]) if len(self.sequence_onehot_shape) > 0 else 0
         self.obs_pc_shape = obs_space["observation_pointcloud"]
         self.use_robot_pc = use_synthetic_robot_pointcloud and "synthetic_robot_pointcloud" in obs_space
+        self.use_depth = bool(use_depth)
         self.obs_pc_mask_idx = -1
         self.robot_pc_mask_idx = -1
         
@@ -129,6 +133,7 @@ class ObsEncoder(nn.Module):
         logger.info(f"[ObsEncoder] num_points: {self.num_points}")
         logger.info(f"[ObsEncoder] use_pointcloud_source_mask: {use_pointcloud_source_mask}")
         logger.info(f"[ObsEncoder] sequence_onehot_dim: {self.sequence_onehot_dim}")
+        logger.info(f"[ObsEncoder] use_depth: {self.use_depth}")
         
         # Point cloud encoder
         if shared_encoder is not None:
@@ -159,8 +164,32 @@ class ObsEncoder(nn.Module):
         self.state_mlp = nn.Sequential(*create_mlp(
             state_input_dim, state_out_dim, net_arch, state_mlp_activation_fn
         ))
+
+        depth_out_dim = 0
+        if self.use_depth:
+            if "depth_image" not in obs_space:
+                raise KeyError("use_depth=True requires shape_meta.obs.depth_image")
+            depth_shape = tuple(int(v) for v in obs_space["depth_image"])
+            if len(depth_shape) == 2:
+                depth_in_channels = 1
+                image_shape = depth_shape
+            elif len(depth_shape) == 3:
+                depth_in_channels = depth_shape[0]
+                image_shape = depth_shape[1:]
+            else:
+                raise ValueError(
+                    "depth_image shape must be [H,W] or [C,H,W], "
+                    f"got {depth_shape}"
+                )
+            depth_cfg = dict(depth_encoder_cfg) if depth_encoder_cfg else {}
+            depth_cfg.setdefault("in_channels", depth_in_channels)
+            depth_cfg.setdefault("image_shape", image_shape)
+            self.depth_encoder = DepthImageEncoder(**depth_cfg)
+            depth_out_dim = self.depth_encoder.out_channels
+        else:
+            self.depth_encoder = None
         
-        self.n_output_channels = out_channel + state_out_dim
+        self.n_output_channels = out_channel + state_out_dim + depth_out_dim
         logger.info(f"[ObsEncoder] output dim: {self.n_output_channels}")
     
     def forward(self, obs: Dict) -> torch.Tensor:
@@ -211,7 +240,12 @@ class ObsEncoder(nn.Module):
                 )
             state_input = torch.cat([state_input, sequence_onehot], dim=-1)
         state_feat = self.state_mlp(state_input)
-        return torch.cat([pc_feat, state_feat], dim=-1)
+        features = [pc_feat, state_feat]
+        if self.depth_encoder is not None:
+            if "depth_image" not in obs:
+                raise KeyError("use_depth=True but observation has no depth_image")
+            features.append(self.depth_encoder(obs["depth_image"]))
+        return torch.cat(features, dim=-1)
     
     def output_shape(self) -> int:
         return self.n_output_channels
@@ -330,6 +364,8 @@ def create_obs_cond_encoders(
     share_encoder: bool = False,
     use_pointcloud_source_mask: bool = True,
     use_synthetic_robot_pointcloud: bool = True,
+    use_depth: bool = False,
+    depth_encoder_cfg: Dict = None,
 ) -> Tuple[ObsEncoder, CondEncoder]:
     """Factory function to create ObsEncoder and CondEncoder.
     
@@ -408,6 +444,8 @@ def create_obs_cond_encoders(
         shared_mask_dim=shared_mask_dim,
         use_pointcloud_source_mask=use_pointcloud_source_mask,
         use_synthetic_robot_pointcloud=use_synthetic_robot_pointcloud,
+        use_depth=use_depth,
+        depth_encoder_cfg=depth_encoder_cfg,
     )
     
     cond_encoder = CondEncoder(
