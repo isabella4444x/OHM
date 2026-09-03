@@ -35,16 +35,16 @@ RELATIVE_POSE_TO_BASE="${RELATIVE_POSE_TO_BASE:-True}"
 PC_FRAME="${PC_FRAME:-cam}"
 POINTCLOUD_ENCODER="${POINTCLOUD_ENCODER:-dp3}"
 SHARE_ENCODER="${SHARE_ENCODER:-False}"
-USE_D435_CAMERA="${USE_D435_CAMERA:-False}"
+USE_D435_CAMERA="${USE_D435_CAMERA:-True}"
 
 case "${USE_DELTA_ACTION,,}" in
   true|1|yes|y)
     USE_DELTA_ACTION_HYDRA=true
-    DEFAULT_DATASET_NAME=sub3_largebox_003_w_hands_contact_traj_dr_delta
+    DEFAULT_DATASET_NAME=sub7_8_largebox_10trajs_multi_w_hands_contact_traj_dr_dynamics_d435_213x120_norm2m_depth_delta
     ;;
   false|0|no|n)
     USE_DELTA_ACTION_HYDRA=false
-    DEFAULT_DATASET_NAME=sub3_largebox_003_w_hands_contact_traj_dr
+    DEFAULT_DATASET_NAME=sub7_8_largebox_10trajs_multi_w_hands_contact_traj_dr_dynamics_d435_213x120_norm2m_depth
     ;;
   *) echo "USE_DELTA_ACTION must be true/false or 1/0" >&2; exit 2 ;;
 esac

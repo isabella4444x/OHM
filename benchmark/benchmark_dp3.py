@@ -69,6 +69,7 @@ from ohm.distill.dp3.pointcloud_utils import (
     build_robot_pointcloud,
     matrix_to_quat_xyzw,
     quat_xyzw_to_matrix,
+    transform_camera_points_to_base_heading,
     transform_poses_to_base_heading,
     transform_poses_to_camera,
 )
@@ -330,6 +331,45 @@ def _resolve_base_pose_contract(
     if relative_pose_to_base and not with_base:
         raise ValueError("relative_pose_to_base=True requires with_base=True")
     return with_base, relative_pose_to_base
+
+
+def _resolve_pc_frame_contract(
+    cfg: Any,
+    student_metadata: dict[str, Any],
+) -> tuple[str, str]:
+    """Resolve the shared point-cloud frame independently of pose features."""
+    checkpoint_pc_frame = OmegaConf.select(cfg, "pc_frame")
+    if checkpoint_pc_frame is None:
+        checkpoint_pc_frame = OmegaConf.select(cfg, "task.pc_frame")
+    if checkpoint_pc_frame not in {"cam", "base"}:
+        raise ValueError(
+            "Checkpoint predates the explicit shared PC_FRAME contract. "
+            "Reprocess and retrain before evaluation."
+        )
+
+    dataset_pc_frame = student_metadata.get("pc_frame")
+    if dataset_pc_frame != checkpoint_pc_frame:
+        raise ValueError(
+            "Checkpoint/data PC_FRAME mismatch: "
+            f"checkpoint={checkpoint_pc_frame!r}, "
+            f"processed_dataset={dataset_pc_frame!r}."
+        )
+
+    expected_coordinate_frame = (
+        "pelvis_heading" if checkpoint_pc_frame == "base" else "ego_camera"
+    )
+    condition_coordinate_frame = student_metadata.get(
+        "condition_pointcloud_coordinate_frame",
+        "ego_camera",
+    )
+    if condition_coordinate_frame != expected_coordinate_frame:
+        raise ValueError(
+            "Processed condition-pointcloud frame does not match PC_FRAME: "
+            f"pc_frame={checkpoint_pc_frame!r} expects "
+            f"{expected_coordinate_frame!r}, processed_dataset="
+            f"{condition_coordinate_frame!r}."
+        )
+    return str(checkpoint_pc_frame), str(condition_coordinate_frame)
 
 
 def _validate_action_controller(config: Any, use_delta_action: bool) -> None:
@@ -599,11 +639,14 @@ def _build_policy_state(
     object_condition_timestep_offset: int,
     with_base: bool,
     relative_pose_to_base: bool,
+    pc_frame: str,
     include_vel: bool,
     include_prev: bool,
     episode_start_steps: torch.Tensor | None = None,
     build_conditions: bool = True,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor] | None]:
+    if pc_frame not in {"cam", "base"}:
+        raise ValueError(f"pc_frame must be 'cam' or 'base', got {pc_frame!r}")
     device = env.device
     sim = env.simulator
     motion = _motion_command(env)
@@ -645,6 +688,21 @@ def _build_policy_state(
     }
     camera_pose_np = _tensor_to_numpy(camera_pose)
     metadata = _metadata(env, motion)
+    body_names = [str(name) for name in metadata["body_names"]]
+    actual_base_index = _find_body_index(body_names)
+    actual_base_position = channels["robot_body_pos_w"][:, actual_base_index]
+    actual_base_quaternion = channels["robot_body_quat_w"][:, actual_base_index]
+    if pc_frame == "base":
+        obs_pc = torch.as_tensor(
+            transform_camera_points_to_base_heading(
+                _tensor_to_numpy(obs_pc),
+                camera_pose_np,
+                actual_base_position,
+                actual_base_quaternion,
+            ),
+            device=device,
+            dtype=torch.float32,
+        )
     proprio, _ = _build_proprio(
         channels,
         metadata,
@@ -655,13 +713,21 @@ def _build_policy_state(
         include_prev=include_prev,
     )
 
-    robot_pos_cam, robot_quat_cam = transform_poses_to_camera(
-        channels["robot_body_pos_w"],
-        channels["robot_body_quat_w"],
-        camera_pose_np,
-    )
+    if pc_frame == "base":
+        robot_pos_pc, robot_quat_pc = transform_poses_to_base_heading(
+            channels["robot_body_pos_w"],
+            channels["robot_body_quat_w"],
+            actual_base_position,
+            actual_base_quaternion,
+        )
+    else:
+        robot_pos_pc, robot_quat_pc = transform_poses_to_camera(
+            channels["robot_body_pos_w"],
+            channels["robot_body_quat_w"],
+            camera_pose_np,
+        )
     robot_pc = build_robot_pointcloud(
-        _as_object_pose(robot_pos_cam, robot_quat_cam),
+        _as_object_pose(robot_pos_pc, robot_quat_pc),
         metadata["body_names"],
         robot_pointcloud_path,
         templates,
@@ -680,17 +746,31 @@ def _build_policy_state(
     camera_attachment_body_name = getattr(sim, "_ego_pointcloud_body_name", None)
     if not isinstance(camera_attachment_body_name, str):
         raise RuntimeError("Ego camera attachment body is unavailable in the simulator.")
-    body_names = [str(name) for name in metadata["body_names"]]
     tracked_body_names = [str(name) for name in metadata["tracked_body_names"]]
     reference_base_index = _find_body_index(tracked_body_names)
-    try:
-        current_camera_parent_index = body_names.index(camera_attachment_body_name)
-        reference_camera_parent_index = tracked_body_names.index(camera_attachment_body_name)
-    except ValueError as error:
-        raise RuntimeError(
-            f"Ego camera attachment body {camera_attachment_body_name!r} must be present in "
-            "both simulator body_names and motion tracked_body_names."
-        ) from error
+    # ``d435_link`` is a camera-only fixed URDF link and is intentionally not
+    # present in historical tracked-body arrays. Recover its live mount from
+    # the shared torso, matching collection, DAgger, and eval_distill.
+    camera_reference_body_name = camera_attachment_body_name
+    if (
+        camera_reference_body_name not in body_names
+        or camera_reference_body_name not in tracked_body_names
+    ):
+        if (
+            camera_attachment_body_name == "d435_link"
+            and "torso_link" in body_names
+            and "torso_link" in tracked_body_names
+        ):
+            camera_reference_body_name = "torso_link"
+        else:
+            raise RuntimeError(
+                f"Ego camera attachment body {camera_attachment_body_name!r} must be "
+                "present in both simulator body_names and motion tracked_body_names."
+            )
+    current_camera_parent_index = body_names.index(camera_reference_body_name)
+    reference_camera_parent_index = tracked_body_names.index(
+        camera_reference_body_name
+    )
     current_camera_parent_pos = channels["robot_body_pos_w"][:, current_camera_parent_index]
     current_camera_parent_quat = channels["robot_body_quat_w"][:, current_camera_parent_index]
 
@@ -748,7 +828,10 @@ def _build_policy_state(
                     ref_obj_pos_np = ref_obj_pos_np[:, None, :]
                 if ref_obj_quat_np.ndim == 2:
                     ref_obj_quat_np = ref_obj_quat_np[:, None, :]
-                if relative_pose_to_base:
+                # PC_FRAME alone selects point-cloud coordinates. The object
+                # pose and the expressing pelvis/camera are both sampled at
+                # object_steps, so every future slot is time-aligned.
+                if pc_frame == "base":
                     obj_pos_condition, obj_quat_condition = transform_poses_to_base_heading(
                         ref_obj_pos_np,
                         ref_obj_quat_np,
@@ -1238,28 +1321,10 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
         cfg,
         student_metadata,
     )
-    checkpoint_condition_pointcloud_frame = OmegaConf.select(
+    checkpoint_pc_frame, condition_pointcloud_frame = _resolve_pc_frame_contract(
         cfg,
-        "condition_pointcloud_coordinate_frame",
+        student_metadata,
     )
-    if checkpoint_condition_pointcloud_frame is None:
-        checkpoint_condition_pointcloud_frame = "ego_camera"
-    condition_pointcloud_frame = student_metadata.get(
-        "condition_pointcloud_coordinate_frame",
-        "ego_camera",
-    )
-    if condition_pointcloud_frame != checkpoint_condition_pointcloud_frame:
-        raise ValueError(
-            "Checkpoint/data condition-pointcloud frame mismatch: "
-            f"checkpoint={checkpoint_condition_pointcloud_frame!r}, "
-            f"processed_dataset={condition_pointcloud_frame!r}."
-        )
-    if relative_pose_to_base and condition_pointcloud_frame != "pelvis_heading":
-        raise ValueError(
-            "Checkpoint/data use relative_pose_to_base=True, but the processed "
-            f"condition point cloud is {condition_pointcloud_frame!r}, not "
-            "'pelvis_heading'. Reprocess and retrain before evaluation."
-        )
     checkpoint_motion_remaining_frame = OmegaConf.select(
         cfg,
         "motion_condition_remaining_coordinate_frame",
@@ -1351,6 +1416,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
         "[INFO] Student base-pose contract: "
         f"with_base={with_base}, relative_pose_to_base={relative_pose_to_base}, "
         f"proprio={expected_proprio_dim}D, motion_condition={expected_motion_condition_dim}D, "
+        f"pc_frame={checkpoint_pc_frame}, "
         f"condition_pc_frame={condition_pointcloud_frame}, "
         f"motion_remaining_frame={motion_remaining_frame}",
         "cyan",
@@ -1710,6 +1776,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
             object_condition_timestep_offset,
             with_base,
             relative_pose_to_base,
+            checkpoint_pc_frame,
             include_vel,
             include_prev,
             episode_start_steps=episode_start_steps,
@@ -1934,6 +2001,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                 object_condition_timestep_offset,
                 with_base,
                 relative_pose_to_base,
+                checkpoint_pc_frame,
                 include_vel,
                 include_prev,
                 episode_start_steps=episode_start_steps,
@@ -2255,6 +2323,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                     object_condition_timestep_offset,
                     with_base,
                     relative_pose_to_base,
+                    checkpoint_pc_frame,
                     include_vel,
                     include_prev,
                     episode_start_steps=episode_start_steps,
@@ -2302,6 +2371,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
             "proprio_dim": configured_proprio_dim,
             "with_base": with_base,
             "relative_pose_to_base": relative_pose_to_base,
+            "pc_frame": checkpoint_pc_frame,
             "condition_pointcloud_frame": condition_pointcloud_frame,
             "motion_condition_remaining_frame": motion_remaining_frame,
             "object_condition_source": "motion_reference",
@@ -2347,6 +2417,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                 "checkpoint_n_action_steps": checkpoint_n_action_steps,
                 "execution_n_action_steps": n_action_steps,
                 "temporal_stride": temporal_stride,
+                "pc_frame": checkpoint_pc_frame,
                 "observation_sample_indices": list(observation_sample_indices),
                 "action_start_index": observation_history_span,
                 "future_cond_offsets": [

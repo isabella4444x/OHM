@@ -1,8 +1,8 @@
 defaults:
-  - task: ohm_processed_dynamics
+  - task: ohm_processed
   - _self_
 
-name: train_ohm_dp3_with_dynamics
+name: train_ohm_dp3_legacy
 task_name: ${task.name}
 shape_meta: ${task.shape_meta}
 exp_name: ohm_dp3_distill
@@ -11,7 +11,7 @@ horizon: 8
 n_obs_steps: 2
 n_action_steps: 1
 future_cond_offsets: [10, 20]
-message: ""
+message: "" # optional suffix to distinguish runs in wandb
 
 # Stored in the checkpoint and consumed by the DAgGER/eval simulator launchers.
 # Offline BC itself does not create a camera.
@@ -24,7 +24,7 @@ camera:
     position_noise_range: [0.01, 0.05, 0.01]
     rotation_noise_range: [0.05, 0.10, 0.05]
 
-use_delta_action: false
+use_delta_action: false  # persisted in checkpoints; must match processed dataset/controller
 use_observation_pointcloud: ${task.use_observation_pointcloud}
 use_depth: ${task.use_depth}
 depth_source: ${task.depth_source}
@@ -145,7 +145,10 @@ logging:
   name: ${now:%Y.%m.%d-%H.%M.%S}_${name}_${task_name}_${message}
   project: ohm_dp3
   resume: true
-  tags: [dp3, ohm, dynamics]
+  tags:
+  - dp3
+  - ohm
+  - distill
 
 checkpoint:
   save_ckpt: true

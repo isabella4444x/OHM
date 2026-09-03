@@ -43,6 +43,7 @@ from ohm.distill.dp3.pointcloud_utils import (
     build_robot_pointcloud,
     matrix_to_quat_xyzw,
     quat_xyzw_to_matrix,
+    transform_camera_points_to_base_heading,
     transform_poses_to_base_heading,
     transform_poses_to_camera,
 )
@@ -500,11 +501,14 @@ def _build_policy_state(
     object_condition_timestep_offset: int,
     with_base: bool,
     relative_pose_to_base: bool,
+    pc_frame: str,
     include_vel: bool,
     include_prev: bool,
     episode_start_steps: torch.Tensor | None = None,
     build_conditions: bool = True,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor] | None]:
+    if pc_frame not in {"cam", "base"}:
+        raise ValueError(f"pc_frame must be 'cam' or 'base', got {pc_frame!r}")
     device = env.device
     sim = env.simulator
     motion = _motion_command(env)
@@ -546,6 +550,21 @@ def _build_policy_state(
     }
     camera_pose_np = _tensor_to_numpy(camera_pose)
     metadata = _metadata(env, motion)
+    body_names = [str(name) for name in metadata["body_names"]]
+    actual_base_index = _find_body_index(body_names)
+    actual_base_position = channels["robot_body_pos_w"][:, actual_base_index]
+    actual_base_quaternion = channels["robot_body_quat_w"][:, actual_base_index]
+    if pc_frame == "base":
+        obs_pc = torch.as_tensor(
+            transform_camera_points_to_base_heading(
+                _tensor_to_numpy(obs_pc),
+                camera_pose_np,
+                actual_base_position,
+                actual_base_quaternion,
+            ),
+            device=device,
+            dtype=torch.float32,
+        )
     proprio, _ = _build_proprio(
         channels,
         metadata,
@@ -556,13 +575,21 @@ def _build_policy_state(
         include_prev=include_prev,
     )
 
-    robot_pos_cam, robot_quat_cam = transform_poses_to_camera(
-        channels["robot_body_pos_w"],
-        channels["robot_body_quat_w"],
-        camera_pose_np,
-    )
+    if pc_frame == "base":
+        robot_pos_pc, robot_quat_pc = transform_poses_to_base_heading(
+            channels["robot_body_pos_w"],
+            channels["robot_body_quat_w"],
+            actual_base_position,
+            actual_base_quaternion,
+        )
+    else:
+        robot_pos_pc, robot_quat_pc = transform_poses_to_camera(
+            channels["robot_body_pos_w"],
+            channels["robot_body_quat_w"],
+            camera_pose_np,
+        )
     robot_pc = build_robot_pointcloud(
-        _as_object_pose(robot_pos_cam, robot_quat_cam),
+        _as_object_pose(robot_pos_pc, robot_quat_pc),
         metadata["body_names"],
         robot_pointcloud_path,
         templates,
@@ -581,7 +608,6 @@ def _build_policy_state(
     camera_attachment_body_name = getattr(sim, "_ego_pointcloud_body_name", None)
     if not isinstance(camera_attachment_body_name, str):
         raise RuntimeError("Ego camera attachment body is unavailable in the simulator.")
-    body_names = [str(name) for name in metadata["body_names"]]
     tracked_body_names = [str(name) for name in metadata["tracked_body_names"]]
     reference_base_index = _find_body_index(tracked_body_names)
     # ``d435_link`` is a camera-only fixed URDF link and is intentionally not
@@ -665,7 +691,12 @@ def _build_policy_state(
                     ref_obj_pos_np = ref_obj_pos_np[:, None, :]
                 if ref_obj_quat_np.ndim == 2:
                     ref_obj_quat_np = ref_obj_quat_np[:, None, :]
-                if relative_pose_to_base:
+                # Point-cloud coordinates are controlled only by PC_FRAME.
+                # RELATIVE_POSE_TO_BASE controls the low-dimensional pose
+                # features and must not silently move condition PCs into the
+                # pelvis frame.  The object and expressing frame are both
+                # sampled at object_steps, preserving t+k temporal alignment.
+                if pc_frame == "base":
                     obj_pos_condition, obj_quat_condition = transform_poses_to_base_heading(
                         ref_obj_pos_np,
                         ref_obj_quat_np,
@@ -1664,6 +1695,7 @@ def main() -> None:
             object_condition_timestep_offset,
             with_base,
             relative_pose_to_base,
+            checkpoint_pc_frame,
             include_vel,
             include_prev,
             episode_start_steps=episode_start_steps,
@@ -1875,6 +1907,7 @@ def main() -> None:
                 object_condition_timestep_offset,
                 with_base,
                 relative_pose_to_base,
+                checkpoint_pc_frame,
                 include_vel,
                 include_prev,
                 episode_start_steps=episode_start_steps,
@@ -2196,6 +2229,7 @@ def main() -> None:
                     object_condition_timestep_offset,
                     with_base,
                     relative_pose_to_base,
+                    checkpoint_pc_frame,
                     include_vel,
                     include_prev,
                     episode_start_steps=episode_start_steps,

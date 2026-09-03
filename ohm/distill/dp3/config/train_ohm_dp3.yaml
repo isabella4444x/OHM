@@ -1,5 +1,5 @@
 defaults:
-  - task: ohm_processed
+  - task: ohm_processed_dynamics
   - _self_
 
 name: train_ohm_dp3
@@ -7,12 +7,12 @@ task_name: ${task.name}
 shape_meta: ${task.shape_meta}
 exp_name: ohm_dp3_distill
 
-horizon: 8
-n_obs_steps: 2
+horizon: 12
+n_obs_steps: 6
 n_action_steps: 1
-future_cond_offsets: [10, 20]
-message: "" # optional suffix to distinguish runs in wandb
-
+future_cond_offsets: [12, 24]
+message: ""
+# future_cond_offsets: [12, 17, 22, 27]
 # Stored in the checkpoint and consumed by the DAgGER/eval simulator launchers.
 # Offline BC itself does not create a camera.
 camera:
@@ -24,7 +24,7 @@ camera:
     position_noise_range: [0.01, 0.05, 0.01]
     rotation_noise_range: [0.05, 0.10, 0.05]
 
-use_delta_action: false  # persisted in checkpoints; must match processed dataset/controller
+use_delta_action: false
 use_observation_pointcloud: ${task.use_observation_pointcloud}
 use_depth: ${task.use_depth}
 depth_source: ${task.depth_source}
@@ -77,7 +77,7 @@ policy:
     use_layernorm: true
     final_norm: layernorm
     hidden_channels: [64, 128, 256]
-  augmentation: {}
+  augmentation: ${augmentation}
   noise_scheduler:
     _target_: ohm.distill.dp3.model.diffusion.scheduler.SimpleDDIMScheduler
     num_train_timesteps: 100
@@ -89,6 +89,47 @@ policy:
     steps_offset: 0
     prediction_type: sample
   num_inference_steps: 10
+
+# Online, training-only condition augmentation.  The magnitudes follow the
+# Vid2Dex DP3 defaults, while the enabled fields are restricted to OHM's WBT
+# reference condition.  Humanoid proprioception, dynamics, previous_action,
+# actions, and observation point clouds remain untouched in this experiment.
+augmentation:
+  # Left/right mirroring in Vid2Dex assumes two symmetric dexterous hands.
+  # OHM has a 29-DoF whole-body action layout, so that transform is not valid.
+  augment_left_right_mirror: false
+
+  # Do not mask or perturb the actual closed-loop observation/dynamics.
+  mask_proprio: false
+  mask_motion_condition_fingers: false
+  mask_inactive_hand: false
+  augment_proprio: false
+  augment_obs_pointcloud: false
+
+  # Apply one augmentation decision per training sample.  Geometric bias is
+  # shared over its horizon and future offsets; point jitter/dropout remains
+  # point-wise noise.
+  cond_aug_prob: 0.75
+  condition_temporally_consistent: true
+
+  # Object/reference condition PC in the shared task.pc_frame coordinates.
+  augment_condition_pointcloud: true
+  point_cloud_jitter_std: 0.003
+  point_cloud_translation_std: 0.005
+  point_cloud_scale_range: [0.98, 1.02]
+  point_cloud_drop_rate: 0.05
+
+  # OHM motion_condition is not a two-hand vector.  With with_base=true its
+  # layout is base[7] + (left/right wrist + left/right ankle)[4x7] + tracked
+  # body positions[27].  Keep the env-local base pose clean and perturb only
+  # pelvis-heading-relative reference targets.
+  augment_motion_condition: true
+  motion_condition_with_base: ${with_base}
+  motion_condition_pos_jitter_std: 0.0075
+  motion_condition_quat_jitter_std: 0.03
+  motion_condition_remaining_pos_jitter_std: 0.0075
+  motion_condition_base_pos_jitter_std: 0.0
+  motion_condition_base_quat_jitter_std: 0.0
 
 ema:
   _target_: ohm.distill.dp3.model.diffusion.ema_model.EMAModel
@@ -145,10 +186,7 @@ logging:
   name: ${now:%Y.%m.%d-%H.%M.%S}_${name}_${task_name}_${message}
   project: ohm_dp3
   resume: true
-  tags:
-  - dp3
-  - ohm
-  - distill
+  tags: [dp3, ohm, dynamics, condition_augmentation]
 
 checkpoint:
   save_ckpt: true

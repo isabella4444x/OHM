@@ -8,10 +8,12 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
+from omegaconf import OmegaConf
 
 from benchmark_dp3 import (
     Thresholds,
     _reference_robot_tilt_error_rad,
+    _resolve_pc_frame_contract,
     _sequence_records_from_cases,
     _validate_output_root,
     build_jobs,
@@ -22,6 +24,39 @@ from benchmark_dp3 import (
 
 
 class RecomputeTest(unittest.TestCase):
+    def test_pc_frame_contract_is_independent_of_relative_pose(self) -> None:
+        cam_cfg = OmegaConf.create({"pc_frame": "cam"})
+        pc_frame, coordinate_frame = _resolve_pc_frame_contract(
+            cam_cfg,
+            {
+                "pc_frame": "cam",
+                "condition_pointcloud_coordinate_frame": "ego_camera",
+                "relative_pose_to_base": True,
+            },
+        )
+        self.assertEqual((pc_frame, coordinate_frame), ("cam", "ego_camera"))
+
+        base_cfg = OmegaConf.create({"pc_frame": "base"})
+        pc_frame, coordinate_frame = _resolve_pc_frame_contract(
+            base_cfg,
+            {
+                "pc_frame": "base",
+                "condition_pointcloud_coordinate_frame": "pelvis_heading",
+                "relative_pose_to_base": False,
+            },
+        )
+        self.assertEqual((pc_frame, coordinate_frame), ("base", "pelvis_heading"))
+
+    def test_pc_frame_contract_rejects_mismatched_dataset(self) -> None:
+        with self.assertRaisesRegex(ValueError, "PC_FRAME mismatch"):
+            _resolve_pc_frame_contract(
+                OmegaConf.create({"pc_frame": "cam"}),
+                {
+                    "pc_frame": "base",
+                    "condition_pointcloud_coordinate_frame": "pelvis_heading",
+                },
+            )
+
     def test_reference_robot_tilt_error_ignores_pure_yaw(self) -> None:
         identity = torch.tensor([[0.0, 0.0, 0.0, 1.0]])
         yaw_180 = torch.tensor([[0.0, 0.0, 1.0, 0.0]])
