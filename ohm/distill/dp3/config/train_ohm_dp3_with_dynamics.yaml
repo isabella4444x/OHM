@@ -25,10 +25,13 @@ camera:
     rotation_noise_range: [0.05, 0.10, 0.05]
 
 use_delta_action: false
+use_observation_pointcloud: ${task.use_observation_pointcloud}
 use_depth: ${task.use_depth}
 depth_source: ${task.depth_source}
 depth_output_size: ${task.depth_output_size}
 depth_crop: ${task.depth_crop}
+depth_normalization_max_m: ${task.depth_normalization_max_m}
+depth_coordinate_frame: ${task.depth_coordinate_frame}
 with_base: ${task.with_base}
 relative_pose_to_base: ${task.relative_pose_to_base}
 pc_frame: ${task.pc_frame}
@@ -59,6 +62,7 @@ policy:
   share_encoder: false
   use_pointcloud_source_mask: true
   use_synthetic_robot_pointcloud: ${task.use_synthetic_robot_pointcloud}
+  use_observation_pointcloud: ${use_observation_pointcloud}
   use_depth: ${use_depth}
   depth_encoder_cfg:
     channels: [32, 32]

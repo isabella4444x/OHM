@@ -61,12 +61,15 @@ class OHMDP3Dataset(BaseDataset):
         action_clip: Sequence[float] | None = None,
         cache_dir: str | None = None,
         use_synthetic_robot_pointcloud: bool = True,
+        use_observation_pointcloud: bool = True,
         use_depth: bool = False,
         expected_use_delta_action: bool | None = None,
         expected_use_depth: bool | None = None,
         expected_depth_source: str | None = None,
         expected_depth_shape: Sequence[int] | None = None,
         expected_depth_crop: Sequence[int] | None = None,
+        expected_depth_normalization_max_m: float | None = None,
+        expected_depth_coordinate_frame: str | None = None,
         expected_with_base: bool | None = None,
         expected_relative_pose_to_base: bool | None = None,
         expected_pc_frame: str | None = None,
@@ -121,7 +124,12 @@ class OHMDP3Dataset(BaseDataset):
                 )
         self._action_clip = tuple(float(v) for v in action_clip) if action_clip is not None else None
         self.use_synthetic_robot_pointcloud = bool(use_synthetic_robot_pointcloud)
+        self.use_observation_pointcloud = bool(use_observation_pointcloud)
         self.use_depth = bool(use_depth)
+        if self.use_synthetic_robot_pointcloud and not self.use_observation_pointcloud:
+            raise ValueError(
+                "Synthetic robot PC cannot be enabled when observation PC is disabled"
+            )
         self.use_delta_action = (
             None if expected_use_delta_action is None else bool(expected_use_delta_action)
         )
@@ -149,10 +157,12 @@ class OHMDP3Dataset(BaseDataset):
         self._validate_dataset_contract(
             shards,
             self.use_delta_action,
-            expected_use_depth,
+            True if self.use_depth else None,
             expected_depth_source,
             expected_depth_shape,
             expected_depth_crop,
+            expected_depth_normalization_max_m,
+            expected_depth_coordinate_frame,
             self.with_base,
             self.relative_pose_to_base,
             self.pc_frame,
@@ -227,6 +237,8 @@ class OHMDP3Dataset(BaseDataset):
         expected_depth_source: str | None,
         expected_depth_shape: Sequence[int] | None,
         expected_depth_crop: Sequence[int] | None,
+        expected_depth_normalization_max_m: float | None,
+        expected_depth_coordinate_frame: str | None,
         expected_with_base: bool | None,
         expected_relative_pose_to_base: bool | None,
         expected_pc_frame: str | None,
@@ -241,6 +253,8 @@ class OHMDP3Dataset(BaseDataset):
             and expected_depth_source is None
             and expected_depth_shape is None
             and expected_depth_crop is None
+            and expected_depth_normalization_max_m is None
+            and expected_depth_coordinate_frame is None
             and expected_with_base is None
             and expected_relative_pose_to_base is None
             and expected_pc_frame is None
@@ -292,6 +306,12 @@ class OHMDP3Dataset(BaseDataset):
                     actual_depth_source = metadata.get("depth_source")
                     actual_depth_shape = metadata.get("depth_shape")
                     actual_depth_crop = metadata.get("depth_crop")
+                    actual_depth_normalization_max_m = metadata.get(
+                        "depth_normalization_max_m"
+                    )
+                    actual_depth_coordinate_frame = metadata.get(
+                        "depth_coordinate_frame"
+                    )
                     if (
                         expected_depth_source is not None
                         and actual_depth_source != str(expected_depth_source)
@@ -317,6 +337,29 @@ class OHMDP3Dataset(BaseDataset):
                         raise ValueError(
                             "Training depth-crop mismatch: "
                             f"config={list(expected_depth_crop)}, data={actual_depth_crop}."
+                        )
+                    if expected_depth_normalization_max_m is not None:
+                        if (
+                            actual_depth_normalization_max_m is None
+                            or not np.isclose(
+                                float(actual_depth_normalization_max_m),
+                                float(expected_depth_normalization_max_m),
+                            )
+                        ):
+                            raise ValueError(
+                                "Training depth-normalization mismatch: "
+                                f"config={expected_depth_normalization_max_m}, "
+                                f"data={actual_depth_normalization_max_m}."
+                            )
+                    if (
+                        expected_depth_coordinate_frame is not None
+                        and actual_depth_coordinate_frame
+                        != str(expected_depth_coordinate_frame)
+                    ):
+                        raise ValueError(
+                            "Training depth-frame mismatch: "
+                            f"config={expected_depth_coordinate_frame!r}, "
+                            f"data={actual_depth_coordinate_frame!r}."
                         )
             if expected_use_delta_action:
                 delta_contract = (
@@ -551,9 +594,6 @@ class OHMDP3Dataset(BaseDataset):
         data: dict = {
             "obs": {
                 "proprio": np.asarray(episode["proprio"][obs_idx], dtype=np.float32),
-                "observation_pointcloud": np.asarray(
-                    episode["observation_pointcloud"][obs_idx], dtype=np.float32
-                ),
             },
             "cond": {
                 "motion_condition": np.asarray(episode["motion_condition"][seq_idx], dtype=np.float32),
@@ -563,6 +603,10 @@ class OHMDP3Dataset(BaseDataset):
             },
             "action": self._clip(np.asarray(episode["actions"][seq_idx], dtype=np.float32)),
         }
+        if self.use_observation_pointcloud:
+            data["obs"]["observation_pointcloud"] = np.asarray(
+                episode["observation_pointcloud"][obs_idx], dtype=np.float32
+            )
         if self.use_synthetic_robot_pointcloud:
             data["obs"]["synthetic_robot_pointcloud"] = np.asarray(
                 episode["synthetic_robot_pointcloud"][obs_idx], dtype=np.float32
@@ -606,7 +650,8 @@ class OHMDP3Dataset(BaseDataset):
         }
         normalizer = LinearNormalizer()
         normalizer.fit(data=data, last_n_dims=1, mode="limits", **kwargs)
-        normalizer["observation_pointcloud"] = SingleFieldLinearNormalizer.create_identity()
+        if self.use_observation_pointcloud:
+            normalizer["observation_pointcloud"] = SingleFieldLinearNormalizer.create_identity()
         if self.use_synthetic_robot_pointcloud:
             normalizer["synthetic_robot_pointcloud"] = SingleFieldLinearNormalizer.create_identity()
         if self.use_depth:

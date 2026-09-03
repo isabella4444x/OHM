@@ -27,6 +27,7 @@ from ohm.collect.play_collect_data import CollectionConfig
 from ohm.collect.schema import RawRolloutEpisode, RolloutTarWriter
 from ohm.distill.dp3.depth_utils import (
     DEFAULT_DEPTH_CROP,
+    DEFAULT_DEPTH_NORMALIZATION_MAX_M,
     DEFAULT_DEPTH_SIZE,
     preprocess_depth_tensor,
 )
@@ -76,6 +77,7 @@ class PointCloudCollectionConfig:
     collect_observation_pointcloud: bool = True
     use_depth: bool = False
     depth_storage_source: str = "noised"
+    depth_normalization_max_m: float = DEFAULT_DEPTH_NORMALIZATION_MAX_M
     depth_output_size: tuple[int, int] = DEFAULT_DEPTH_SIZE
     depth_crop: tuple[int, int, int, int] = DEFAULT_DEPTH_CROP
     collect_debug_channels: bool = False
@@ -241,8 +243,9 @@ def _collect_step_channels(
     collect_camera: bool,
     collect_observation_pointcloud: bool,
     use_depth: bool,
+    sample_camera_depth: bool,
     depth_storage_source: str,
-    depth_max_distance_m: float,
+    depth_normalization_max_m: float,
     depth_output_size: tuple[int, int],
     depth_crop: tuple[int, int, int, int],
     collect_debug_channels: bool,
@@ -353,7 +356,7 @@ def _collect_step_channels(
             value = getattr(env, getter, lambda: None)()
             _add_tensor(channels, name, value, num_envs)
 
-    if collect_camera or collect_observation_pointcloud or use_depth:
+    if collect_camera or collect_observation_pointcloud or use_depth or sample_camera_depth:
         camera_obs = getattr(env, 'get_camera_observations', lambda: None)()
         if isinstance(camera_obs, dict):
             # Persist only calibration/pose plus the process-ready depth input.
@@ -373,6 +376,35 @@ def _collect_step_channels(
                 else:
                     channel_name = f'ego_camera_{name}'
                 _add_tensor(channels, channel_name, value, num_envs)
+            if sample_camera_depth:
+                sampled_depth = (
+                    camera_obs.get('depth_noised')
+                    if depth_storage_source == 'noised'
+                    else camera_obs.get('depth')
+                )
+                sampled_valid = (
+                    camera_obs.get('depth_valid')
+                    if depth_storage_source == 'noised'
+                    else None
+                )
+                if isinstance(sampled_depth, torch.Tensor):
+                    # Match the student validity, clipping, and normalization,
+                    # while retaining the native camera raster.
+                    sampled_depth = preprocess_depth_tensor(
+                        sampled_depth,
+                        valid_mask=sampled_valid,
+                        normalization_max_m=depth_normalization_max_m,
+                        output_size=sampled_depth.shape[-2:],
+                        crop=(0, 0, 0, 0),
+                    )
+                    # Private transient channel: only interval samples reach
+                    # PNG export; this channel is excluded from data.tar.
+                    _add_tensor(
+                        channels,
+                        '_ego_camera_normalized_depth_sample',
+                        sampled_depth,
+                        num_envs,
+                    )
             if use_depth:
                 selected_depth = (
                     camera_obs.get('depth_noised')
@@ -388,7 +420,7 @@ def _collect_step_channels(
                     depth_image = preprocess_depth_tensor(
                         selected_depth,
                         valid_mask=selected_valid,
-                        max_depth_m=depth_max_distance_m,
+                        normalization_max_m=depth_normalization_max_m,
                         output_size=depth_output_size,
                         crop=depth_crop,
                     )
@@ -593,31 +625,16 @@ def _unproject_depth_x_forward(depth: torch.Tensor, intrinsics: torch.Tensor) ->
     return torch.stack((x, y, z), dim=-1)
 
 
-def _depth_image_frames(depth: np.ndarray, max_depth: float) -> np.ndarray:
-    valid = np.isfinite(depth) & (depth > 0.0)
-    frames = np.zeros((*depth.shape, 3), dtype=np.uint8)
-    if not valid.any():
-        return frames
-
-    for frame_id in range(depth.shape[0]):
-        frame_valid = valid[frame_id]
-        if not frame_valid.any():
-            continue
-        valid_depth = depth[frame_id][frame_valid]
-        near = float(np.percentile(valid_depth, 2.0))
-        far = float(np.percentile(valid_depth, 98.0))
-        if not np.isfinite(near) or not np.isfinite(far) or far <= near:
-            near = float(valid_depth.min())
-            far = float(min(max_depth, valid_depth.max()))
-        scale = max(far - near, 1e-6)
-        normalized = np.zeros_like(depth[frame_id], dtype=np.float32)
-        normalized[frame_valid] = np.clip((depth[frame_id][frame_valid] - near) / scale, 0.0, 1.0)
-        intensity = (255.0 - 175.0 * normalized).astype(np.uint8)
-        frames[frame_id, ..., 0] = intensity
-        frames[frame_id, ..., 1] = intensity
-        frames[frame_id, ..., 2] = intensity
-        frames[frame_id, ~frame_valid] = 0
-    return frames
+def _depth_normalized_uint16_frames(depth: np.ndarray) -> np.ndarray:
+    """Encode camera-resolution normalized depth as full-range uint16 PNGs."""
+    if depth.ndim == 4 and depth.shape[1] == 1:
+        depth = depth[:, 0]
+    elif depth.ndim == 4 and depth.shape[-1] == 1:
+        depth = depth[..., 0]
+    if depth.ndim != 3:
+        raise ValueError(f'Normalized sampled depth must be [T,H,W], got {depth.shape}')
+    normalized = np.nan_to_num(depth, nan=1.0, posinf=1.0, neginf=0.0)
+    return np.rint(np.clip(normalized, 0.0, 1.0) * 65535.0).astype(np.uint16)
 
 
 def _write_image(path: Path, frame: np.ndarray) -> None:
@@ -631,24 +648,21 @@ def _save_sampled_depth_frames(
     output_dir: Path,
     trajectory_index: int,
     depth: np.ndarray,
-    interval: int,
-    max_depth: float,
+    frame_indices: list[int],
+    episode_length: int,
 ) -> None:
-    if depth.ndim == 4 and depth.shape[1] == 1:
-        depth = depth[:, 0]
-    frame_indices = list(range(0, len(depth), interval))
-    if frame_indices and frame_indices[-1] != len(depth) - 1:
-        frame_indices.append(len(depth) - 1)
-    sampled_frames = _depth_image_frames(depth[frame_indices], max_depth)
+    sampled_frames = _depth_normalized_uint16_frames(depth)
     trajectory_dir = output_dir / 'ego_depth_sampled_frames' / f'trajectory_{trajectory_index:06d}'
     for source_frame_index, frame in zip(frame_indices, sampled_frames, strict=True):
-        _write_image(trajectory_dir / f'frame_{source_frame_index:06d}_depth.png', frame)
+        _write_image(
+            trajectory_dir / f'frame_{source_frame_index:06d}_depth_norm_u16.png', frame
+        )
     logger.info(
-        'Saved {} sampled depth frames from trajectory {} (length={}, interval={}) to {}',
+        'Saved {} camera-resolution normalized uint16 depth frames from trajectory {} '
+        '(episode_length={}) to {}',
         len(frame_indices),
         trajectory_index,
-        len(depth),
-        interval,
+        episode_length,
         trajectory_dir,
     )
 
@@ -708,7 +722,6 @@ def _flush_episode(
     reason: str,
     output_dir: Path,
     pc_cfg: PointCloudCollectionConfig,
-    max_depth: float,
     reference_motion_length: int | None = None,
     reference_motion_end: int | None = None,
     anonymize_source_routing: bool = False,
@@ -733,21 +746,24 @@ def _flush_episode(
     qualifies = length > 0 and required_length is not None and length >= required_length
 
     if qualifies:
+        sampled_depth = buffer.get('_ego_camera_normalized_depth_sample', [])
+        sampled_frame_indices = buffer.get('_ego_camera_normalized_depth_frame_index', [])
         channels = {
             name: np.stack(values[:length])
             for name, values in buffer.items()
-            if values and not name.startswith('_source_')
+            if values and not name.startswith('_')
         }
         if (
             pc_cfg.save_ego_camera_sampled_frames
             and episode_index == pc_cfg.ego_camera_sample_trajectory_index
+            and sampled_depth
         ):
             _save_sampled_depth_frames(
                 output_dir,
                 episode_index,
-                channels['ego_camera_depth_image'],
-                pc_cfg.ego_camera_sample_interval,
-                1.0,
+                np.stack(sampled_depth),
+                [int(np.asarray(index)) for index in sampled_frame_indices],
+                length,
             )
         episode_metadata = {
             **metadata,
@@ -826,8 +842,6 @@ def main() -> None:
         raise ValueError('Ego camera sample trajectory index must be non-negative.')
     if pc_cfg.depth_storage_source not in {'raw', 'noised'}:
         raise ValueError('--collect.depth-storage-source must be raw or noised.')
-    if pc_cfg.save_ego_camera_sampled_frames and not pc_cfg.use_depth:
-        raise ValueError('Sampled depth-frame export requires use_depth=True.')
     logger_cfg = logger_values.disabled
     if pc_cfg.record_video:
         logger_cfg = replace(
@@ -854,6 +868,8 @@ def main() -> None:
         raise ValueError('Set --collect.config.total-steps or --collect.config.max-episodes for finite collection.')
     if collect_cfg.max_sim_steps is not None and collect_cfg.max_sim_steps <= 0:
         raise ValueError('--collect.config.max-sim-steps must be positive when set.')
+    if pc_cfg.depth_normalization_max_m <= 0:
+        raise ValueError('--collect.depth-normalization-max-m must be positive.')
 
     object.__setattr__(config, 'use_pc', True)
     scene_cfg = config.simulator.config.scene
@@ -873,7 +889,8 @@ def main() -> None:
             ),
         ),
     )
-    ego_depth_max_distance = float(config.simulator.config.scene.ego_pointcloud.max_distance)
+    ego_pointcloud_cfg = config.simulator.config.scene.ego_pointcloud
+    ego_depth_max_distance = float(ego_pointcloud_cfg.max_distance)
 
     env, device, simulation_app = setup_simulation_environment(config, allow_pc=True)
     writer: RolloutTarWriter | None = None
@@ -915,6 +932,12 @@ def main() -> None:
             'total_steps_target': collect_cfg.total_steps,
             'use_depth': pc_cfg.use_depth,
             'depth_max_distance_m': ego_depth_max_distance,
+            'depth_normalization_max_m': (
+                float(pc_cfg.depth_normalization_max_m) if pc_cfg.use_depth else None
+            ),
+            'depth_coordinate_frame': (
+                'ego_camera_projective_x_forward' if pc_cfg.use_depth else None
+            ),
             'depth_storage': (
                 f'process_ready_{pc_cfg.depth_storage_source}_depth_image_float16'
                 if pc_cfg.use_depth else 'disabled'
@@ -922,7 +945,61 @@ def main() -> None:
             'depth_storage_source': pc_cfg.depth_storage_source if pc_cfg.use_depth else 'disabled',
             'depth_output_size': list(pc_cfg.depth_output_size) if pc_cfg.use_depth else None,
             'depth_crop': list(pc_cfg.depth_crop) if pc_cfg.use_depth else None,
+            'sampled_depth_storage': (
+                f'camera_resolution_{pc_cfg.depth_storage_source}_normalized_uint16_png'
+                if pc_cfg.save_ego_camera_sampled_frames
+                else 'disabled'
+            ),
+            'sampled_depth_normalization_max_m': (
+                float(pc_cfg.depth_normalization_max_m)
+                if pc_cfg.save_ego_camera_sampled_frames
+                else None
+            ),
+            'sampled_depth_resolution': (
+                'native_camera' if pc_cfg.save_ego_camera_sampled_frames else None
+            ),
             'include_terrain': pc_cfg.include_terrain,
+            'include_robot_all': bool(ego_pointcloud_cfg.include_robot_all),
+            'include_hands': bool(ego_pointcloud_cfg.include_hands),
+            'include_foots': bool(ego_pointcloud_cfg.include_foots),
+            'robot_mesh_mode': (
+                'all'
+                if ego_pointcloud_cfg.include_robot_all
+                else '+'.join(
+                    name
+                    for name, enabled in (
+                        ('hands', ego_pointcloud_cfg.include_hands),
+                        ('foots', ego_pointcloud_cfg.include_foots),
+                    )
+                    if enabled
+                ) or 'none'
+            ),
+            'robot_mesh_prim_paths': [
+                path
+                for path, _ in (
+                    ego_pointcloud_cfg.robot_mesh_prim_paths
+                    if ego_pointcloud_cfg.include_robot_all
+                    else [
+                        *(
+                            ego_pointcloud_cfg.hand_mesh_prim_paths
+                            if ego_pointcloud_cfg.include_hands
+                            else []
+                        ),
+                        *(
+                            ego_pointcloud_cfg.foot_mesh_prim_paths
+                            if ego_pointcloud_cfg.include_foots
+                            else []
+                        ),
+                    ]
+                )
+            ],
+            'raycaster_semantic_labels': {
+                'terrain': 1,
+                'robot_all': 2,
+                'object': 3,
+                'hands': 4,
+                'foots': 5,
+            },
             'num_observation_points': num_observation_points,
             'observation_pointcloud_sampling': 'merged_valid_hits_fps',
             'pointcloud_coordinate_frames': {
@@ -1192,6 +1269,16 @@ def main() -> None:
                 pre_step_motion = motion_snapshot()
                 actor_state['step'] = sim_steps
                 actor_state = algo._pre_eval_env_step(actor_state)
+                sample_camera_depth = (
+                    pc_cfg.save_ego_camera_sampled_frames
+                    and any(
+                        active_envs[env_id]
+                        and len(buffers[env_id].get('action', []))
+                        % pc_cfg.ego_camera_sample_interval
+                        == 0
+                        for env_id in range(env.num_envs)
+                    )
+                )
                 pending = _collect_step_channels(
                     env,
                     algo,
@@ -1200,8 +1287,9 @@ def main() -> None:
                     collect_camera=pc_cfg.collect_ego_camera_timeseries,
                     collect_observation_pointcloud=pc_cfg.collect_observation_pointcloud,
                     use_depth=pc_cfg.use_depth,
+                    sample_camera_depth=sample_camera_depth,
                     depth_storage_source=pc_cfg.depth_storage_source,
-                    depth_max_distance_m=ego_depth_max_distance,
+                    depth_normalization_max_m=pc_cfg.depth_normalization_max_m,
                     depth_output_size=pc_cfg.depth_output_size,
                     depth_crop=pc_cfg.depth_crop,
                     collect_debug_channels=pc_cfg.collect_debug_channels,
@@ -1210,6 +1298,22 @@ def main() -> None:
                     use_delta_action=pc_cfg.use_delta_action,
                     num_observation_points=num_observation_points,
                 )
+                normalized_depth_sample = pending.pop(
+                    '_ego_camera_normalized_depth_sample', None
+                )
+                if normalized_depth_sample is not None:
+                    for env_id in range(env.num_envs):
+                        if not active_envs[env_id]:
+                            continue
+                        frame_index = len(buffers[env_id].get('action', []))
+                        if frame_index % pc_cfg.ego_camera_sample_interval != 0:
+                            continue
+                        buffers[env_id]['_ego_camera_normalized_depth_sample'].append(
+                            normalized_depth_sample[env_id]
+                        )
+                        buffers[env_id]['_ego_camera_normalized_depth_frame_index'].append(
+                            np.asarray(frame_index, dtype=np.int64)
+                        )
                 actor_state = algo.env_step(actor_state)
                 actor_state = algo._post_eval_env_step(actor_state)
             except Exception:
@@ -1298,7 +1402,6 @@ def main() -> None:
                     reason=round_end_reasons[env_id] or 'done',
                     output_dir=output_dir,
                     pc_cfg=pc_cfg,
-                    max_depth=ego_depth_max_distance,
                     reference_motion_length=(
                         int(round_reference_lengths[env_id])
                         if round_reference_lengths[env_id] >= 0
@@ -1436,7 +1539,6 @@ def main() -> None:
                     reason=round_end_reasons[env_id] or 'partial',
                     output_dir=output_dir,
                     pc_cfg=pc_cfg,
-                    max_depth=ego_depth_max_distance,
                     reference_motion_length=(
                         int(round_reference_lengths[env_id])
                         if round_reference_lengths[env_id] >= 0

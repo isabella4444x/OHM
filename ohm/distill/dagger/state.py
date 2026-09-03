@@ -28,7 +28,10 @@ from ohm.distill.dp3.pointcloud_utils import (
     transform_poses_to_base_heading,
     transform_poses_to_camera,
 )
-from ohm.distill.dp3.depth_utils import preprocess_depth_tensor
+from ohm.distill.dp3.depth_utils import (
+    DEFAULT_DEPTH_NORMALIZATION_MAX_M,
+    preprocess_depth_tensor,
+)
 
 
 @dataclass(frozen=True)
@@ -126,7 +129,7 @@ def _build_online_depth_image(
     camera_obs: dict[str, Any],
     *,
     source: str,
-    max_depth_m: float,
+    normalization_max_m: float,
     output_size: Sequence[int],
     crop: Sequence[int],
 ) -> torch.Tensor:
@@ -147,7 +150,7 @@ def _build_online_depth_image(
             if source == "noised"
             else None
         ),
-        max_depth_m=float(max_depth_m),
+        normalization_max_m=float(normalization_max_m),
         output_size=output_size,
         crop=crop,
     )
@@ -310,6 +313,34 @@ class PolicyStateBuilder:
                 task_cfg, "depth_crop", getattr(student_cfg, "depth_crop", (2, 2, 2, 2))
             )
         )
+        self.depth_normalization_max_m = float(
+            getattr(
+                task_cfg,
+                "depth_normalization_max_m",
+                getattr(
+                    student_cfg,
+                    "depth_normalization_max_m",
+                    DEFAULT_DEPTH_NORMALIZATION_MAX_M,
+                ),
+            )
+        )
+        if self.depth_normalization_max_m <= 0:
+            raise ValueError("Student depth_normalization_max_m must be positive")
+        self.depth_coordinate_frame = str(
+            getattr(
+                task_cfg,
+                "depth_coordinate_frame",
+                getattr(
+                    student_cfg,
+                    "depth_coordinate_frame",
+                    "ego_camera_projective_x_forward",
+                ),
+            )
+        )
+        if self.depth_coordinate_frame != "ego_camera_projective_x_forward":
+            raise ValueError(
+                "Student depth must use ego_camera_projective_x_forward"
+            )
         self.include_vel = bool(
             getattr(student_cfg, "include_vel", getattr(task_cfg, "include_vel", False))
         )
@@ -511,18 +542,10 @@ class PolicyStateBuilder:
             ),
         }
         if self.use_depth:
-            max_depth_m = getattr(simulator, "_ego_pointcloud_max_distance", None)
-            if max_depth_m is None:
-                camera_settings = getattr(env, "ego_camera_settings", None)
-                max_depth_m = getattr(camera_settings, "max_distance", None)
-            if max_depth_m is None:
-                raise RuntimeError(
-                    "Cannot determine the ego-camera max depth needed for online normalization"
-                )
             policy_obs["depth_image"] = _build_online_depth_image(
                 camera_obs,
                 source=self.depth_source,
-                max_depth_m=float(max_depth_m),
+                normalization_max_m=self.depth_normalization_max_m,
                 output_size=self.depth_output_size,
                 crop=self.depth_crop,
             ).to(device=device, dtype=torch.float32)

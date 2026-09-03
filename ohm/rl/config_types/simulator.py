@@ -417,11 +417,22 @@ class EgoPointCloudConfig:
     include_terrain: bool = True
     """Whether to include terrain/ground geometry in the point cloud."""
 
+    include_robot_all: bool = True
+    """Whether camera depth and its derived observation point cloud include all G1 robot meshes.
+
+    When enabled, ``include_hands`` and ``include_foots`` are ignored. When
+    disabled, those two switches select the partial robot mesh groups instead.
+    Rigid objects remain independently controlled by ``include_rigid_objects``.
+    """
+
     include_hands: bool = True
-    """Whether camera depth includes the robot's left and right hand meshes."""
+    """Whether to include hand/arm meshes when ``include_robot_all`` is disabled."""
 
     include_foots: bool = True
-    """Whether camera depth includes the robot's left and right foot meshes."""
+    """Whether to include foot/leg meshes when ``include_robot_all`` is disabled."""
+
+    robot_mesh_prim_paths: Annotated[list[tuple[str, int | None]], tyro.conf.Suppress] = field(default_factory=list)
+    """Live G1 mesh prims included when ``include_robot_all`` is enabled."""
 
     hand_mesh_prim_paths: Annotated[list[tuple[str, int | None]], tyro.conf.Suppress] = field(default_factory=list)
     """Live robot mesh prims assigned the hand/arm segmentation label."""

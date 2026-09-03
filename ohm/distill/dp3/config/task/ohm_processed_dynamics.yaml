@@ -1,10 +1,13 @@
 name: ohm_processed_dynamics
 task_name: ohm_processed_dynamics
-use_synthetic_robot_pointcloud: true
+use_synthetic_robot_pointcloud: false
+use_observation_pointcloud: true
 use_depth: false
 depth_source: noised
 depth_output_size: [18, 32]
 depth_crop: [2, 2, 2, 2]
+depth_normalization_max_m: 2.0
+depth_coordinate_frame: ego_camera_projective_x_forward
 with_base: true
 relative_pose_to_base: true
 pc_frame: cam
@@ -56,12 +59,15 @@ dataset:
   max_episodes: null
   action_clip: [-10.0, 10.0]
   use_synthetic_robot_pointcloud: ${task.use_synthetic_robot_pointcloud}
+  use_observation_pointcloud: ${task.use_observation_pointcloud}
   use_depth: ${task.use_depth}
   expected_use_delta_action: ${use_delta_action}
   expected_use_depth: ${task.use_depth}
   expected_depth_source: ${task.depth_source}
   expected_depth_shape: [1, 18, 32]
   expected_depth_crop: ${task.depth_crop}
+  expected_depth_normalization_max_m: ${task.depth_normalization_max_m}
+  expected_depth_coordinate_frame: ${task.depth_coordinate_frame}
   expected_with_base: ${task.with_base}
   expected_relative_pose_to_base: ${task.relative_pose_to_base}
   expected_pc_frame: ${task.pc_frame}

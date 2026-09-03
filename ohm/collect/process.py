@@ -13,6 +13,7 @@ import numpy as np
 from ohm.collect.schema import RawRolloutEpisode, iter_rollout_tar
 from ohm.distill.dp3.depth_utils import (
     DEFAULT_DEPTH_CROP,
+    DEFAULT_DEPTH_NORMALIZATION_MAX_M,
     DEFAULT_DEPTH_SIZE,
     preprocess_depth_numpy,
 )
@@ -752,7 +753,7 @@ def process_episode(
     include_prev: bool = False,
     use_depth: bool = False,
     depth_source: str = "noised",
-    depth_max_distance_m: float | None = None,
+    depth_normalization_max_m: float = DEFAULT_DEPTH_NORMALIZATION_MAX_M,
     depth_output_size: tuple[int, int] = DEFAULT_DEPTH_SIZE,
     depth_crop: tuple[int, int, int, int] = DEFAULT_DEPTH_CROP,
 ) -> tuple[dict[str, np.ndarray], dict[str, object]]:
@@ -767,6 +768,13 @@ def process_episode(
     include_terrain = bool(
         raw.metadata.get("include_terrain", raw.metadata.get("use_terrain", False))
     )
+    include_robot_all = _parse_bool(raw.metadata.get("include_robot_all", False))
+    if include_robot_all and use_synthetic_robot_pointcloud:
+        raise ValueError(
+            "Raw observation_pointcloud already includes all configured robot meshes "
+            "(include_robot_all=True); disable --use-synthetic-robot-pointcloud to "
+            "avoid duplicating robot geometry."
+        )
     if num_condition_points is None:
         num_condition_points = int(raw.metadata.get("num_observation_points", 1024))
     requested_condition_points = num_condition_points
@@ -1114,15 +1122,13 @@ def process_episode(
         )
     depth_image: np.ndarray | None = None
     resolved_depth_source = "disabled"
-    resolved_depth_max_distance_m: float | None = None
+    resolved_depth_normalization_max_m: float | None = None
     if use_depth:
         if depth_source not in {"raw", "noised"}:
             raise ValueError("depth_source must be 'raw' or 'noised'")
-        resolved_depth_max_distance_m = float(
-            depth_max_distance_m
-            if depth_max_distance_m is not None
-            else raw.metadata.get("depth_max_distance_m", 5.0)
-        )
+        resolved_depth_normalization_max_m = float(depth_normalization_max_m)
+        if resolved_depth_normalization_max_m <= 0:
+            raise ValueError("depth_normalization_max_m must be positive")
         if "ego_camera_depth_image" in channels:
             # Current compact collection format already stores the exact
             # normalized/cropped/resized student input. Convert float16 storage
@@ -1135,6 +1141,25 @@ def process_episode(
                     "Collected compact depth source does not match processing: "
                     f"stored={stored_depth_source!r}, requested={depth_source!r}. "
                     "Recollect or use matching DEPTH_SOURCE."
+                )
+            stored_depth_normalization_max_m = float(
+                raw.metadata.get(
+                    "depth_normalization_max_m",
+                    raw.metadata.get("depth_max_distance_m", float("nan")),
+                )
+            )
+            if (
+                not np.isfinite(stored_depth_normalization_max_m)
+                or not np.isclose(
+                    stored_depth_normalization_max_m,
+                    resolved_depth_normalization_max_m,
+                )
+            ):
+                raise ValueError(
+                    "Collected compact depth normalization does not match processing: "
+                    f"stored={stored_depth_normalization_max_m}, "
+                    f"requested={resolved_depth_normalization_max_m}. Recollect or use "
+                    "matching DEPTH_NORMALIZATION_MAX_M."
                 )
             stored_depth_crop = tuple(
                 int(value)
@@ -1182,7 +1207,7 @@ def process_episode(
             depth_image = preprocess_depth_numpy(
                 np.asarray(channels[depth_key]),
                 valid_mask=channels.get("ego_camera_depth_valid"),
-                max_depth_m=resolved_depth_max_distance_m,
+                normalization_max_m=resolved_depth_normalization_max_m,
                 output_size=depth_output_size,
                 crop=depth_crop,
             )
@@ -1308,10 +1333,18 @@ def process_episode(
         "include_prev": bool(include_prev),
         "use_depth": bool(use_depth),
         "depth_source": resolved_depth_source,
-        "depth_max_distance_m": resolved_depth_max_distance_m,
+        "depth_max_distance_m": (
+            float(raw.metadata.get("depth_max_distance_m", 5.0)) if use_depth else None
+        ),
+        "depth_normalization_max_m": resolved_depth_normalization_max_m,
+        "depth_coordinate_frame": (
+            "ego_camera_projective_x_forward" if use_depth else None
+        ),
         "depth_shape": list(depth_image.shape[1:]) if depth_image is not None else None,
         "depth_crop": list(depth_crop) if use_depth else None,
-        "depth_normalization": "[0,max_depth_m]_to_[0,1]" if use_depth else None,
+        "depth_normalization": (
+            "[0,depth_normalization_max_m]_to_[0,1]" if use_depth else None
+        ),
         "base_body_name": proprio_layout.get("base_body_name"),
         "base_pose_coordinate_frame": "env_local" if with_base else None,
         "base_heading_definition": (
@@ -1457,7 +1490,17 @@ def main() -> None:
         default="noised",
         help="Prefer raw or noised collected depth; noised falls back to raw when unavailable.",
     )
-    parser.add_argument("--depth-max-distance-m", type=float, default=None)
+    parser.add_argument(
+        "--depth-normalization-max-m",
+        "--depth-max-distance-m",
+        dest="depth_normalization_max_m",
+        type=float,
+        default=DEFAULT_DEPTH_NORMALIZATION_MAX_M,
+        help=(
+            "Clip and normalize depth to this metric range before the student encoder. "
+            "This is independent of the camera raycast max distance."
+        ),
+    )
     parser.add_argument("--depth-height", type=int, default=DEFAULT_DEPTH_SIZE[0])
     parser.add_argument("--depth-width", type=int, default=DEFAULT_DEPTH_SIZE[1])
     parser.add_argument(
@@ -1535,8 +1578,8 @@ def main() -> None:
         parser.error("--actual-condition-timestep-offset must be non-negative")
     if args.depth_height <= 0 or args.depth_width <= 0:
         parser.error("--depth-height and --depth-width must be positive")
-    if args.depth_max_distance_m is not None and args.depth_max_distance_m <= 0:
-        parser.error("--depth-max-distance-m must be positive")
+    if args.depth_normalization_max_m <= 0:
+        parser.error("--depth-normalization-max-m must be positive")
 
     input_path = Path(args.input)
     input_tar_path = input_path / "data.tar" if input_path.is_dir() else input_path
@@ -1626,7 +1669,7 @@ def main() -> None:
                 include_prev=args.include_prev,
                 use_depth=args.use_depth,
                 depth_source=args.depth_source,
-                depth_max_distance_m=args.depth_max_distance_m,
+                depth_normalization_max_m=args.depth_normalization_max_m,
                 depth_output_size=(args.depth_height, args.depth_width),
                 depth_crop=tuple(args.depth_crop),
             )
@@ -1744,11 +1787,18 @@ def main() -> None:
                 "include_prev": args.include_prev,
                 "use_depth": args.use_depth,
                 "depth_source": args.depth_source if args.use_depth else "disabled",
+                "depth_normalization_max_m": (
+                    args.depth_normalization_max_m if args.use_depth else None
+                ),
+                "depth_coordinate_frame": (
+                    "ego_camera_projective_x_forward" if args.use_depth else None
+                ),
                 "depth_shape": (
                     [1, args.depth_height, args.depth_width]
                     if args.use_depth
                     else None
                 ),
+                "depth_crop": list(args.depth_crop) if args.use_depth else None,
                 "base_body_name": "pelvis" if args.with_base else None,
                 "base_pose_coordinate_frame": "env_local" if args.with_base else None,
                 "base_heading_definition": (

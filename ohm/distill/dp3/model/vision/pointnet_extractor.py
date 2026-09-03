@@ -96,6 +96,7 @@ class ObsEncoder(nn.Module):
         shared_mask_dim: int = 0,
         use_pointcloud_source_mask: bool = True,
         use_synthetic_robot_pointcloud: bool = True,
+        use_observation_pointcloud: bool = True,
         use_depth: bool = False,
         depth_encoder_cfg: Dict = None,
     ):
@@ -117,8 +118,18 @@ class ObsEncoder(nn.Module):
         self.proprio_shape = obs_space["proprio"]
         self.sequence_onehot_shape = obs_space.get("sequence_onehot", (0,))
         self.sequence_onehot_dim = int(self.sequence_onehot_shape[0]) if len(self.sequence_onehot_shape) > 0 else 0
-        self.obs_pc_shape = obs_space["observation_pointcloud"]
-        self.use_robot_pc = use_synthetic_robot_pointcloud and "synthetic_robot_pointcloud" in obs_space
+        self.use_observation_pointcloud = bool(use_observation_pointcloud)
+        self.obs_pc_shape = obs_space.get("observation_pointcloud")
+        if self.use_observation_pointcloud and self.obs_pc_shape is None:
+            raise KeyError(
+                "use_observation_pointcloud=True requires "
+                "shape_meta.obs.observation_pointcloud"
+            )
+        self.use_robot_pc = (
+            self.use_observation_pointcloud
+            and use_synthetic_robot_pointcloud
+            and "synthetic_robot_pointcloud" in obs_space
+        )
         self.use_depth = bool(use_depth)
         self.obs_pc_mask_idx = -1
         self.robot_pc_mask_idx = -1
@@ -127,6 +138,7 @@ class ObsEncoder(nn.Module):
         self.num_points = cfg.get("num_points", -1)
         
         logger.info(f"[ObsEncoder] proprio shape: {self.proprio_shape}")
+        logger.info(f"[ObsEncoder] use_observation_pointcloud: {self.use_observation_pointcloud}")
         logger.info(f"[ObsEncoder] obs_pc shape: {self.obs_pc_shape}")
         logger.info(f"[ObsEncoder] use_robot_pc: {self.use_robot_pc}")
         logger.info(f"[ObsEncoder] encoder_type: {encoder_type}")
@@ -135,8 +147,12 @@ class ObsEncoder(nn.Module):
         logger.info(f"[ObsEncoder] sequence_onehot_dim: {self.sequence_onehot_dim}")
         logger.info(f"[ObsEncoder] use_depth: {self.use_depth}")
         
-        # Point cloud encoder
-        if shared_encoder is not None:
+        # Observation PC is optional; condition_pointcloud remains active in
+        # CondEncoder for depth-only observation ablations.
+        if not self.use_observation_pointcloud:
+            self.pc_encoder = None
+            self.mask_dim = 0
+        elif shared_encoder is not None:
             self.pc_encoder = shared_encoder
             self.mask_dim = shared_mask_dim if use_pointcloud_source_mask else 0
             self.obs_pc_mask_idx = 0
@@ -189,7 +205,11 @@ class ObsEncoder(nn.Module):
         else:
             self.depth_encoder = None
         
-        self.n_output_channels = out_channel + state_out_dim + depth_out_dim
+        self.n_output_channels = (
+            (out_channel if self.use_observation_pointcloud else 0)
+            + state_out_dim
+            + depth_out_dim
+        )
         logger.info(f"[ObsEncoder] output dim: {self.n_output_channels}")
     
     def forward(self, obs: Dict) -> torch.Tensor:
@@ -202,31 +222,41 @@ class ObsEncoder(nn.Module):
         Returns:
             Feature tensor [B, n_output_channels]
         """
-        obs_pc = obs["observation_pointcloud"]  # [B, N, 3]
-        B, N, _ = obs_pc.shape
-        
-        if self.mask_dim > 0:
-            obs_mask = torch.zeros(B, N, self.mask_dim, device=obs_pc.device, dtype=obs_pc.dtype)
-            obs_mask[:, :, self.obs_pc_mask_idx] = 1.0
-            points = torch.cat([obs_pc, obs_mask], dim=-1)
-        else:
-            points = obs_pc
-        
-        if self.use_robot_pc and "synthetic_robot_pointcloud" in obs:
-            robot_pc = obs["synthetic_robot_pointcloud"]  # [B, M, 3]
+        features = []
+        if self.use_observation_pointcloud:
+            obs_pc = obs["observation_pointcloud"]  # [B, N, 3]
+            B, N, _ = obs_pc.shape
+
             if self.mask_dim > 0:
-                M = robot_pc.shape[1]
-                robot_mask = torch.zeros(B, M, self.mask_dim, device=robot_pc.device, dtype=robot_pc.dtype)
-                robot_mask[:, :, self.robot_pc_mask_idx] = 1.0
-                robot_with_mask = torch.cat([robot_pc, robot_mask], dim=-1)
-                points = torch.cat([points, robot_with_mask], dim=1)
+                obs_mask = torch.zeros(
+                    B, N, self.mask_dim, device=obs_pc.device, dtype=obs_pc.dtype
+                )
+                obs_mask[:, :, self.obs_pc_mask_idx] = 1.0
+                points = torch.cat([obs_pc, obs_mask], dim=-1)
             else:
-                points = torch.cat([points, robot_pc], dim=1)
-        
-        if self.num_points > 0:
-            points = random_downsample(points, self.num_points)
-        
-        pc_feat = self.pc_encoder(points)
+                points = obs_pc
+
+            if self.use_robot_pc and "synthetic_robot_pointcloud" in obs:
+                robot_pc = obs["synthetic_robot_pointcloud"]  # [B, M, 3]
+                if self.mask_dim > 0:
+                    M = robot_pc.shape[1]
+                    robot_mask = torch.zeros(
+                        B,
+                        M,
+                        self.mask_dim,
+                        device=robot_pc.device,
+                        dtype=robot_pc.dtype,
+                    )
+                    robot_mask[:, :, self.robot_pc_mask_idx] = 1.0
+                    robot_with_mask = torch.cat([robot_pc, robot_mask], dim=-1)
+                    points = torch.cat([points, robot_with_mask], dim=1)
+                else:
+                    points = torch.cat([points, robot_pc], dim=1)
+
+            if self.num_points > 0:
+                points = random_downsample(points, self.num_points)
+            features.append(self.pc_encoder(points))
+
         state_input = obs["proprio"]
         if self.sequence_onehot_dim > 0:
             if "sequence_onehot" in obs:
@@ -240,7 +270,7 @@ class ObsEncoder(nn.Module):
                 )
             state_input = torch.cat([state_input, sequence_onehot], dim=-1)
         state_feat = self.state_mlp(state_input)
-        features = [pc_feat, state_feat]
+        features.append(state_feat)
         if self.depth_encoder is not None:
             if "depth_image" not in obs:
                 raise KeyError("use_depth=True but observation has no depth_image")
@@ -364,6 +394,7 @@ def create_obs_cond_encoders(
     share_encoder: bool = False,
     use_pointcloud_source_mask: bool = True,
     use_synthetic_robot_pointcloud: bool = True,
+    use_observation_pointcloud: bool = True,
     use_depth: bool = False,
     depth_encoder_cfg: Dict = None,
 ) -> Tuple[ObsEncoder, CondEncoder]:
@@ -394,7 +425,18 @@ def create_obs_cond_encoders(
           - With robot_pc: [obs_pc, robot_pc, cond_pc] (mask_dim=3)
           - Without robot_pc: [obs_pc, cond_pc] (mask_dim=2)
     """
-    use_robot_pc = use_synthetic_robot_pointcloud and "synthetic_robot_pointcloud" in obs_space
+    use_observation_pointcloud = bool(use_observation_pointcloud)
+    use_robot_pc = (
+        use_observation_pointcloud
+        and use_synthetic_robot_pointcloud
+        and "synthetic_robot_pointcloud" in obs_space
+    )
+    if not use_observation_pointcloud and share_encoder:
+        logger.info(
+            "[create_obs_cond_encoders] observation PC disabled; "
+            "using an independent condition PC encoder"
+        )
+        share_encoder = False
     
     # Determine if we should use separate configs
     use_separate_configs = (obs_pointcloud_encoder_cfg is not None) or (cond_pointcloud_encoder_cfg is not None)
@@ -444,6 +486,7 @@ def create_obs_cond_encoders(
         shared_mask_dim=shared_mask_dim,
         use_pointcloud_source_mask=use_pointcloud_source_mask,
         use_synthetic_robot_pointcloud=use_synthetic_robot_pointcloud,
+        use_observation_pointcloud=use_observation_pointcloud,
         use_depth=use_depth,
         depth_encoder_cfg=depth_encoder_cfg,
     )

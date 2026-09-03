@@ -328,18 +328,28 @@ class IsaacSim(BaseIsaacSim):
     def _build_raycaster_mesh_paths(self) -> list[tuple[str, int | None, int]]:
         cfg = self.simulator_config.scene.ego_pointcloud
         mesh_entries = list(self._terrain_raycaster_mesh_entries())
-        if cfg.include_hands:
-            hand_paths = cfg.hand_mesh_prim_paths or [
-                ('/World/envs/env_.*/Robot/left_wrist_yaw_link', 1),
-                ('/World/envs/env_.*/Robot/right_wrist_yaw_link', 1),
-            ]
-            mesh_entries.extend((path, depth, 4) for path, depth in hand_paths)
-        if cfg.include_foots:
-            foot_paths = cfg.foot_mesh_prim_paths or [
-                ('/World/envs/env_.*/Robot/left_ankle_roll_link', 1),
-                ('/World/envs/env_.*/Robot/right_ankle_roll_link', 1),
-            ]
-            mesh_entries.extend((path, depth, 5) for path, depth in foot_paths)
+        if cfg.include_robot_all:
+            robot_paths = cfg.robot_mesh_prim_paths
+            if not robot_paths:
+                raise RuntimeError(
+                    'include_robot_all=True requires robot_mesh_prim_paths from the PC environment.'
+                )
+            # Label 2 is the complete robot. Partial mode retains the existing
+            # hand=4 and foot=5 labels for dataset inspection.
+            mesh_entries.extend((path, depth, 2) for path, depth in robot_paths)
+        else:
+            if cfg.include_hands:
+                hand_paths = cfg.hand_mesh_prim_paths or [
+                    ('/World/envs/env_.*/Robot/left_wrist_yaw_link', 1),
+                    ('/World/envs/env_.*/Robot/right_wrist_yaw_link', 1),
+                ]
+                mesh_entries.extend((path, depth, 4) for path, depth in hand_paths)
+            if cfg.include_foots:
+                foot_paths = cfg.foot_mesh_prim_paths or [
+                    ('/World/envs/env_.*/Robot/left_ankle_roll_link', 1),
+                    ('/World/envs/env_.*/Robot/right_ankle_roll_link', 1),
+                ]
+                mesh_entries.extend((path, depth, 5) for path, depth in foot_paths)
         if cfg.include_rigid_objects:
             mesh_entries.extend((str(path), depth, 3) for path, depth in self._object_mesh_entries())
         return mesh_entries

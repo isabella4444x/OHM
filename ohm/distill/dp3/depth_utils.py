@@ -11,13 +11,14 @@ import torch.nn.functional as F
 
 DEFAULT_DEPTH_SIZE = (18, 32)
 DEFAULT_DEPTH_CROP = (2, 2, 2, 2)
+DEFAULT_DEPTH_NORMALIZATION_MAX_M = 2.0
 
 
 def preprocess_depth_tensor(
     depth: torch.Tensor,
     *,
     valid_mask: torch.Tensor | None = None,
-    max_depth_m: float,
+    normalization_max_m: float = DEFAULT_DEPTH_NORMALIZATION_MAX_M,
     output_size: Sequence[int] = DEFAULT_DEPTH_SIZE,
     crop: Sequence[int] = DEFAULT_DEPTH_CROP,
 ) -> torch.Tensor:
@@ -29,8 +30,8 @@ def preprocess_depth_tensor(
     supplied, zero-valued stochastic dropout on otherwise valid rays remains
     zero instead of being mistaken for a ray miss.
     """
-    if max_depth_m <= 0:
-        raise ValueError("max_depth_m must be positive")
+    if normalization_max_m <= 0:
+        raise ValueError("normalization_max_m must be positive")
     if depth.ndim == 4 and depth.shape[-1] == 1:
         depth = depth.squeeze(-1)
     elif depth.ndim == 4 and depth.shape[1] == 1:
@@ -54,9 +55,9 @@ def preprocess_depth_tensor(
     else:
         valid = torch.isfinite(depth) & (depth > 0.0)
 
-    far = torch.full_like(depth, float(max_depth_m))
-    depth = torch.where(valid, depth, far).clamp(0.0, float(max_depth_m))
-    depth = depth / float(max_depth_m)
+    far = torch.full_like(depth, float(normalization_max_m))
+    depth = torch.where(valid, depth, far).clamp(0.0, float(normalization_max_m))
+    depth = depth / float(normalization_max_m)
 
     if len(crop) != 4:
         raise ValueError("crop must contain (up, down, left, right)")
@@ -80,7 +81,7 @@ def preprocess_depth_numpy(
     depth: np.ndarray,
     *,
     valid_mask: np.ndarray | None = None,
-    max_depth_m: float,
+    normalization_max_m: float = DEFAULT_DEPTH_NORMALIZATION_MAX_M,
     output_size: Sequence[int] = DEFAULT_DEPTH_SIZE,
     crop: Sequence[int] = DEFAULT_DEPTH_CROP,
 ) -> np.ndarray:
@@ -92,7 +93,7 @@ def preprocess_depth_numpy(
             if valid_mask is None
             else torch.from_numpy(np.asarray(valid_mask))
         ),
-        max_depth_m=max_depth_m,
+        normalization_max_m=normalization_max_m,
         output_size=output_size,
         crop=crop,
     )

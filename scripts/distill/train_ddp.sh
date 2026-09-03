@@ -12,6 +12,7 @@ ulimit -Sn "$OPEN_FILE_LIMIT"
 
 if [[ -f "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh" ]]; then
   source "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh"
+  export NVCC_PREPEND_FLAGS="${NVCC_PREPEND_FLAGS:-}"
   conda activate hssim
 fi
 
@@ -24,8 +25,11 @@ WANDB_GROUP="${WANDB_GROUP:-ohm_dp3_distill}"
 WANDB_NAME="${WANDB_NAME:-}"
 WANDB_MESSAGE="${WANDB_MESSAGE:-}"
 USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
+USE_PC="${USE_PC:-True}"
 USE_DEPTH="${USE_DEPTH:-False}"
+USE_SYNTHETIC_ROBOT_POINTCLOUD="${USE_SYNTHETIC_ROBOT_POINTCLOUD:-False}"
 DEPTH_SOURCE="${DEPTH_SOURCE:-noised}"
+DEPTH_NORMALIZATION_MAX_M="${DEPTH_NORMALIZATION_MAX_M:-2.0}"
 WITH_BASE="${WITH_BASE:-True}"
 RELATIVE_POSE_TO_BASE="${RELATIVE_POSE_TO_BASE:-True}"
 PC_FRAME="${PC_FRAME:-cam}"
@@ -49,10 +53,39 @@ case "${USE_DEPTH,,}" in
   false|0|no|n|off) USE_DEPTH_HYDRA=false; DEPTH_SUFFIX= ;;
   *) echo "USE_DEPTH must be true/false or 1/0" >&2; exit 2 ;;
 esac
+case "${USE_PC,,}" in
+  true|1|yes|y|on) USE_PC_HYDRA=true ;;
+  false|0|no|n|off) USE_PC_HYDRA=false ;;
+  *) echo "USE_PC must be true/false or 1/0" >&2; exit 2 ;;
+esac
+case "${USE_SYNTHETIC_ROBOT_POINTCLOUD,,}" in
+  true|1|yes|y|on) USE_SYNTHETIC_ROBOT_POINTCLOUD_HYDRA=true ;;
+  false|0|no|n|off) USE_SYNTHETIC_ROBOT_POINTCLOUD_HYDRA=false ;;
+  *) echo "USE_SYNTHETIC_ROBOT_POINTCLOUD must be true/false or 1/0" >&2; exit 2 ;;
+esac
+if [[ "$USE_PC_HYDRA" != true && "$USE_DEPTH_HYDRA" != true ]]; then
+  echo "At least one visual observation must be enabled: USE_PC=True and/or USE_DEPTH=True" >&2
+  exit 2
+fi
+if [[ "$USE_PC_HYDRA" != true && "$USE_SYNTHETIC_ROBOT_POINTCLOUD_HYDRA" == true ]]; then
+  echo "USE_SYNTHETIC_ROBOT_POINTCLOUD=True requires USE_PC=True" >&2
+  exit 2
+fi
 case "${DEPTH_SOURCE,,}" in
   raw|noised) DEPTH_SOURCE_HYDRA="${DEPTH_SOURCE,,}" ;;
   *) echo "DEPTH_SOURCE must be raw or noised" >&2; exit 2 ;;
 esac
+python - "$DEPTH_NORMALIZATION_MAX_M" <<'PY'
+import math
+import sys
+
+try:
+    value = float(sys.argv[1])
+except ValueError as exc:
+    raise SystemExit("DEPTH_NORMALIZATION_MAX_M must be a positive number") from exc
+if not math.isfinite(value) or value <= 0:
+    raise SystemExit("DEPTH_NORMALIZATION_MAX_M must be a positive number")
+PY
 
 case "${WITH_BASE,,}" in
   true|1|yes|y|on) WITH_BASE_HYDRA=true ;;
@@ -100,8 +133,10 @@ export OHM_DP3_CACHE="${OHM_DP3_CACHE:-$PROJECT_ROOT/data/collect/processed/.ohm
 echo "Dataset name: $DATASET_NAME"
 echo "OHM DP3 data: $OHM_DP3_DATA"
 echo "Use delta action: $USE_DELTA_ACTION_HYDRA"
+echo "Use observation PC / depth: $USE_PC_HYDRA / $USE_DEPTH_HYDRA"
+echo "Use synthetic robot PC: $USE_SYNTHETIC_ROBOT_POINTCLOUD_HYDRA"
 echo "Use depth observation: $USE_DEPTH_HYDRA"
-echo "Depth source / compact input: $DEPTH_SOURCE_HYDRA / 1x18x32"
+echo "Depth source / frame / normalization / compact input: $DEPTH_SOURCE_HYDRA / ego_camera_projective_x_forward / ${DEPTH_NORMALIZATION_MAX_M}m / 1x18x32"
 echo "With base / relative endpoint poses: $WITH_BASE_HYDRA / $RELATIVE_POSE_TO_BASE_HYDRA"
 echo "Shared observation/synthetic/condition PC frame: $PC_FRAME_HYDRA"
 echo "Point-cloud encoder / shared weights: $POINTCLOUD_ENCODER_HYDRA / $SHARE_ENCODER_HYDRA"
@@ -120,8 +155,11 @@ hydra_args=(
   "logging.group=$WANDB_GROUP"
   "message=$WANDB_MESSAGE"
   "use_delta_action=$USE_DELTA_ACTION_HYDRA"
+  "task.use_observation_pointcloud=$USE_PC_HYDRA"
   "task.use_depth=$USE_DEPTH_HYDRA"
+  "task.use_synthetic_robot_pointcloud=$USE_SYNTHETIC_ROBOT_POINTCLOUD_HYDRA"
   "task.depth_source=$DEPTH_SOURCE_HYDRA"
+  "task.depth_normalization_max_m=$DEPTH_NORMALIZATION_MAX_M"
   "task.with_base=$WITH_BASE_HYDRA"
   "task.relative_pose_to_base=$RELATIVE_POSE_TO_BASE_HYDRA"
   "task.pc_frame=$PC_FRAME_HYDRA"

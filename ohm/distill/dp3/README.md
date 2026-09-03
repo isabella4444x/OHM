@@ -25,11 +25,28 @@ pelvis yaw-only heading frame. For hindsight actual conditions, transition row
 `t` stores `object(t+1) @ frame(t+1)`; it never combines a future object with
 `frame(t)`. Changing `RELATIVE_POSE_TO_BASE` does not change any point cloud.
 
-With `USE_DEPTH=True`, collection stores only the normalized, cropped, resized
-`1x18x32` float16 student input; processing converts it to float32 without
-storing a duplicate full-resolution depth stream. `DEPTH_SOURCE=noised|raw`
-must match in collect, process, and train. DAgGER/eval reads the setting from
-the checkpoint and applies the identical online preprocessing.
+Collection uses `INCLUDE_ROBOT_ALL=True` by default. The camera raycaster then
+includes the manipulated object plus the same complete G1 link set used by
+InstinctLab, and both the saved depth image and online observation point cloud
+see those meshes. Set `INCLUDE_ROBOT_ALL=False` to restore partial robot mesh
+selection via `INCLUDE_HANDS` and `INCLUDE_FOOTS`; those two switches are
+ignored while the all-robot mode is enabled.
+
+With `USE_DEPTH=True`, collection starts from a `120x213` 16:9 camera raster and
+stores only the normalized, cropped, resized `1x18x32` float16 student input;
+processing converts it to float32 without storing a duplicate full-resolution
+depth stream. `DEPTH_NORMALIZATION_MAX_M=2.0` clips and normalizes the student
+input independently of the camera sensor's physical far-clipping distance.
+`DEPTH_SOURCE=noised|raw` and the normalization maximum must match in collect,
+process, and train. DAgGER/eval reads both settings from the checkpoint and
+applies the identical online preprocessing.
+
+`SAVE_EGO_CAMERA_SAMPLED_FRAMES=True` is visualization/debug output only. It
+writes interval samples using the configured `DEPTH_SOURCE`, with the same
+validity handling, clipping, and `DEPTH_NORMALIZATION_MAX_M` normalization as
+the student input. It retains the native `120x213` camera resolution (no crop
+or resize) and writes full-range uint16 PNGs. These samples are not placed in
+`data.tar`; the student depth channel remains the compact `1x18x32` tensor.
 
 Set both switches to `False` to retain the legacy `(57,58)` contract. Setting
 `RELATIVE_POSE_TO_BASE=True` without `WITH_BASE=True` is rejected.

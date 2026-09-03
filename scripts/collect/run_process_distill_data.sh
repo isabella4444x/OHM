@@ -20,6 +20,7 @@ OUTPUT_DATASET_NAME="${OUTPUT_DATASET_NAME:-${DATASET_NAME/V3_/V5_}}"
 USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
 USE_DEPTH="${USE_DEPTH:-False}"
 DEPTH_SOURCE="${DEPTH_SOURCE:-noised}"
+DEPTH_NORMALIZATION_MAX_M="${DEPTH_NORMALIZATION_MAX_M:-2.0}"
 case "${USE_DELTA_ACTION,,}" in
   true|1|yes|y)
     DELTA_ACTION_ENABLED=true
@@ -40,6 +41,17 @@ case "${DEPTH_SOURCE,,}" in
   raw|noised) DEPTH_SOURCE="${DEPTH_SOURCE,,}" ;;
   *) echo "DEPTH_SOURCE must be raw or noised" >&2; exit 2 ;;
 esac
+python - "$DEPTH_NORMALIZATION_MAX_M" <<'PY'
+import math
+import sys
+
+try:
+    value = float(sys.argv[1])
+except ValueError as exc:
+    raise SystemExit("DEPTH_NORMALIZATION_MAX_M must be a positive number") from exc
+if not math.isfinite(value) or value <= 0:
+    raise SystemExit("DEPTH_NORMALIZATION_MAX_M must be a positive number")
+PY
 DEFAULT_PROCESSED_DATASET_NAME="${OUTPUT_DATASET_NAME}${ACTION_SUFFIX}${DEPTH_SUFFIX}"
 OUTPUT="${OUTPUT:-${OUTPUT_DIR:-data/collect/processed/$DEFAULT_PROCESSED_DATASET_NAME/data.tar}}"
 NUM_CONDITION_POINTS="${NUM_CONDITION_POINTS:-1024}"
@@ -150,7 +162,11 @@ if [[ "$INCLUDE_PREV_ENABLED" == "true" ]]; then
   extra_args+=(--include-prev)
 fi
 if [[ "$DEPTH_ENABLED" == "true" ]]; then
-  extra_args+=(--use-depth --depth-source "$DEPTH_SOURCE")
+  extra_args+=(
+    --use-depth
+    --depth-source "$DEPTH_SOURCE"
+    --depth-normalization-max-m "$DEPTH_NORMALIZATION_MAX_M"
+  )
 else
   extra_args+=(--no-use-depth)
 fi
@@ -194,7 +210,7 @@ echo "Use delta action: $USE_DELTA_ACTION"
 echo "Minimum processed episode length: $MIN_EPI_LEN"
 echo "Trajectory identity: $([[ "$ANONYMIZE_SOURCE_ROUTING_ENABLED" == true ]] && echo traj_id-only || echo source-routing-preserved)"
 echo "Include dynamics / previous action: $INCLUDE_VEL_ENABLED / $INCLUDE_PREV_ENABLED"
-echo "Depth observation data: $DEPTH_ENABLED (source=$DEPTH_SOURCE, 1x18x32 normalized metric depth)"
+echo "Depth observation data: $DEPTH_ENABLED (source=$DEPTH_SOURCE, frame=ego_camera_projective_x_forward, normalization max=${DEPTH_NORMALIZATION_MAX_M}m, 1x18x32)"
 
 python -m ohm.collect.process \
   --input "$INPUT_DIR" \

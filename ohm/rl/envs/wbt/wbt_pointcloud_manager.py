@@ -18,6 +18,43 @@ class EgoRayCasterCameraSettings:
     mesh_prim_paths: list[tuple[str, int | None]] = field(
         default_factory=lambda: [('/World/envs/env_.*/Object/.*', 3)]
     )
+    # Keep this list aligned with InstinctLab's G1_29DOF_LINKS.  The depth=1
+    # traversal selects each link's visual mesh children without adding the
+    # D435 mount itself as camera-visible geometry.
+    robot_mesh_prim_paths: list[tuple[str, int | None]] = field(
+        default_factory=lambda: [
+            ('/World/envs/env_.*/Robot/torso_link', 1),
+            ('/World/envs/env_.*/Robot/left_shoulder_pitch_link', 1),
+            ('/World/envs/env_.*/Robot/left_shoulder_roll_link', 1),
+            ('/World/envs/env_.*/Robot/left_shoulder_yaw_link', 1),
+            ('/World/envs/env_.*/Robot/left_elbow_link', 1),
+            ('/World/envs/env_.*/Robot/left_wrist_roll_link', 1),
+            ('/World/envs/env_.*/Robot/left_wrist_pitch_link', 1),
+            ('/World/envs/env_.*/Robot/left_wrist_yaw_link', 1),
+            ('/World/envs/env_.*/Robot/right_shoulder_pitch_link', 1),
+            ('/World/envs/env_.*/Robot/right_shoulder_roll_link', 1),
+            ('/World/envs/env_.*/Robot/right_shoulder_yaw_link', 1),
+            ('/World/envs/env_.*/Robot/right_elbow_link', 1),
+            ('/World/envs/env_.*/Robot/right_wrist_roll_link', 1),
+            ('/World/envs/env_.*/Robot/right_wrist_pitch_link', 1),
+            ('/World/envs/env_.*/Robot/right_wrist_yaw_link', 1),
+            ('/World/envs/env_.*/Robot/waist_yaw_link', 1),
+            ('/World/envs/env_.*/Robot/waist_roll_link', 1),
+            ('/World/envs/env_.*/Robot/pelvis', 1),
+            ('/World/envs/env_.*/Robot/left_hip_pitch_link', 1),
+            ('/World/envs/env_.*/Robot/left_hip_roll_link', 1),
+            ('/World/envs/env_.*/Robot/left_hip_yaw_link', 1),
+            ('/World/envs/env_.*/Robot/left_knee_link', 1),
+            ('/World/envs/env_.*/Robot/left_ankle_pitch_link', 1),
+            ('/World/envs/env_.*/Robot/left_ankle_roll_link', 1),
+            ('/World/envs/env_.*/Robot/right_hip_pitch_link', 1),
+            ('/World/envs/env_.*/Robot/right_hip_roll_link', 1),
+            ('/World/envs/env_.*/Robot/right_hip_yaw_link', 1),
+            ('/World/envs/env_.*/Robot/right_knee_link', 1),
+            ('/World/envs/env_.*/Robot/right_ankle_pitch_link', 1),
+            ('/World/envs/env_.*/Robot/right_ankle_roll_link', 1),
+        ]
+    )
     hand_mesh_prim_paths: list[tuple[str, int | None]] = field(
         default_factory=lambda: [
             ('/World/envs/env_.*/Robot/left_elbow_link', 1),
@@ -50,8 +87,11 @@ class EgoRayCasterCameraSettings:
     attach_yaw_only: bool = False
     horizontal_fov_deg: float = 87.0
     vertical_fov_deg: float = 58.0
-    height: int = 640
-    width: int = 480
+    # Use a lightweight 16:9 raster for the 87 x 58 degree camera model. It
+    # retains enough candidates for 2048-point FPS while the depth branch is
+    # ultimately reduced to 18 x 32.
+    height: int = 120
+    width: int = 213
     depth_annotator: str = 'distance_to_image_plane'
     min_distance: float = 0.1
     max_distance: float = 2.5
@@ -67,8 +107,8 @@ class WholeBodyTrackingPointCloudManager(WholeBodyTrackingManager):
         prim_path='/World/envs/env_.*/Robot/d435_link',
         offset_pos=(0.0, 0.0, 0.0),
         offset_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
-        height=240,
-        width=320,
+        height=120,
+        width=213,
         max_distance=5.0,
     )
     # Compatibility alias for callers that inspect the original class setting.
@@ -102,10 +142,13 @@ class WholeBodyTrackingPointCloudManager(WholeBodyTrackingManager):
         if not self.use_d435_camera and extrinsics_cfg.enabled:
             extrinsics_cfg = replace(extrinsics_cfg, enabled=False)
         mesh_prim_paths = list(camera_cfg.mesh_prim_paths)
-        if existing_ego_cfg.include_hands:
-            mesh_prim_paths.extend(camera_cfg.hand_mesh_prim_paths)
-        if existing_ego_cfg.include_foots:
-            mesh_prim_paths.extend(camera_cfg.foot_mesh_prim_paths)
+        if existing_ego_cfg.include_robot_all:
+            mesh_prim_paths.extend(camera_cfg.robot_mesh_prim_paths)
+        else:
+            if existing_ego_cfg.include_hands:
+                mesh_prim_paths.extend(camera_cfg.hand_mesh_prim_paths)
+            if existing_ego_cfg.include_foots:
+                mesh_prim_paths.extend(camera_cfg.foot_mesh_prim_paths)
         self.ego_camera_prim_path = camera_cfg.prim_path
         self.ego_camera_mesh_prim_paths = mesh_prim_paths
         self.ego_camera_min_distance = camera_cfg.min_distance
@@ -124,6 +167,8 @@ class WholeBodyTrackingPointCloudManager(WholeBodyTrackingManager):
                 min_distance=camera_cfg.min_distance,
                 max_distance=camera_cfg.max_distance,
                 include_terrain=existing_ego_cfg.include_terrain,
+                include_robot_all=existing_ego_cfg.include_robot_all,
+                robot_mesh_prim_paths=list(camera_cfg.robot_mesh_prim_paths),
                 hand_mesh_prim_paths=list(camera_cfg.hand_mesh_prim_paths),
                 foot_mesh_prim_paths=list(camera_cfg.foot_mesh_prim_paths),
                 include_rigid_objects=True,

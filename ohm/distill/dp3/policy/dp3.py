@@ -47,6 +47,7 @@ class DP3(BasePolicy):
             share_encoder: bool = False,
             use_pointcloud_source_mask: bool = True,
             use_synthetic_robot_pointcloud: bool = True,
+            use_observation_pointcloud: bool = True,
             use_depth: bool = False,
             depth_encoder_cfg: dict | None = None,
             future_cond_offsets: Sequence[int] | None = None,
@@ -88,6 +89,7 @@ class DP3(BasePolicy):
             share_encoder=share_encoder,
             use_pointcloud_source_mask=use_pointcloud_source_mask,
             use_synthetic_robot_pointcloud=use_synthetic_robot_pointcloud,
+            use_observation_pointcloud=use_observation_pointcloud,
             use_depth=use_depth,
             depth_encoder_cfg=depth_encoder_cfg,
         )
@@ -124,6 +126,7 @@ class DP3(BasePolicy):
         logger.info(f"[DP3] share_encoder: {share_encoder}")
         logger.info(f"[DP3] use_pointcloud_source_mask: {use_pointcloud_source_mask}")
         logger.info(f"[DP3] use_synthetic_robot_pointcloud: {use_synthetic_robot_pointcloud}")
+        logger.info(f"[DP3] use_observation_pointcloud: {use_observation_pointcloud}")
         logger.info(f"[DP3] use_depth: {use_depth}")
         logger.info(f"[DP3] obs_feature_dim: {obs_feature_dim}, cond_feature_dim: {cond_feature_dim}")
 
@@ -664,7 +667,7 @@ class DP3(BasePolicy):
             )
 
         # Observation point clouds (shared switch for obs + synthetic robot)
-        if cfg.get('augment_obs_pointcloud', False):
+        if cfg.get('augment_obs_pointcloud', False) and 'observation_pointcloud' in obs:
             obs['observation_pointcloud'] = self._augment_pointcloud(
                 obs['observation_pointcloud'],
                 obs_aug_prob,

@@ -17,6 +17,9 @@ cd "$PROJECT_ROOT"
 if [[ -f "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh" ]]; then
   # shellcheck disable=SC1091
   source "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh"
+  # hssim's CUDA activation hook appends to this variable and is not safe
+  # under `set -u` when entered from a clean non-interactive shell.
+  export NVCC_PREPEND_FLAGS="${NVCC_PREPEND_FLAGS:-}"
   conda activate hssim
 elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   # shellcheck disable=SC1091
@@ -82,6 +85,7 @@ COLLECT_CAMERA_TIMESERIES="${COLLECT_CAMERA_TIMESERIES:-False}"
 COLLECT_OBSERVATION_POINTCLOUD="${COLLECT_OBSERVATION_POINTCLOUD:-True}"
 USE_DEPTH="${USE_DEPTH:-False}"
 DEPTH_STORAGE_SOURCE="${DEPTH_STORAGE_SOURCE:-${DEPTH_SOURCE:-noised}}"
+DEPTH_NORMALIZATION_MAX_M="${DEPTH_NORMALIZATION_MAX_M:-2.0}"
 COLLECT_DEBUG_CHANNELS="${COLLECT_DEBUG_CHANNELS:-False}"
 ANONYMIZE_SOURCE_ROUTING="${ANONYMIZE_SOURCE_ROUTING:-False}"
 USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
@@ -93,6 +97,7 @@ USE_D435_CAMERA="${USE_D435_CAMERA:-False}"
 CAMERA_EXTRINSICS_RANDOMIZATION="${CAMERA_EXTRINSICS_RANDOMIZATION:-False}"
 CAMERA_EXTRINSICS_POSITION_RANGE="${CAMERA_EXTRINSICS_POSITION_RANGE:-[0.01,0.05,0.01]}"
 CAMERA_EXTRINSICS_ROTATION_RANGE="${CAMERA_EXTRINSICS_ROTATION_RANGE:-[0.05,0.1,0.05]}"
+INCLUDE_ROBOT_ALL="${INCLUDE_ROBOT_ALL:-True}"
 INCLUDE_HANDS="${INCLUDE_HANDS:-True}"
 INCLUDE_FOOTS="${INCLUDE_FOOTS:-False}"
 
@@ -130,6 +135,17 @@ case "${DEPTH_STORAGE_SOURCE,,}" in
   raw|noised) DEPTH_STORAGE_SOURCE="${DEPTH_STORAGE_SOURCE,,}" ;;
   *) echo "DEPTH_STORAGE_SOURCE must be raw or noised" >&2; exit 2 ;;
 esac
+python - "$DEPTH_NORMALIZATION_MAX_M" <<'PY'
+import math
+import sys
+
+try:
+    value = float(sys.argv[1])
+except ValueError as exc:
+    raise SystemExit("DEPTH_NORMALIZATION_MAX_M must be a positive number") from exc
+if not math.isfinite(value) or value <= 0:
+    raise SystemExit("DEPTH_NORMALIZATION_MAX_M must be a positive number")
+PY
 if ! [[ "$EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX" =~ ^[0-9]+$ ]]; then
   echo "EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX must be a non-negative integer" >&2
   exit 2
@@ -172,6 +188,9 @@ USE_VIS_TRAJ_TYRO="$(normalize_bool_tyro "$USE_VIS_TRAJ")"
 CONTACT_ENABLED_TYRO="$(normalize_bool_tyro "$CONTACT_ENABLED")"
 USE_D435_CAMERA_TYRO="$(normalize_bool_tyro "$USE_D435_CAMERA")"
 CAMERA_EXTRINSICS_RANDOMIZATION_TYRO="$(normalize_bool_tyro "$CAMERA_EXTRINSICS_RANDOMIZATION")"
+INCLUDE_ROBOT_ALL_TYRO="$(normalize_bool_tyro "$INCLUDE_ROBOT_ALL")"
+INCLUDE_HANDS_TYRO="$(normalize_bool_tyro "$INCLUDE_HANDS")"
+INCLUDE_FOOTS_TYRO="$(normalize_bool_tyro "$INCLUDE_FOOTS")"
 if [[ "$RANDOMIZE_TRAJECTORY_TYRO" == True && "$VALIDATE_TRAJECTORY_TYRO" != True ]]; then
   echo "RANDOMIZE_TRAJECTORY=True collection requires VALIDATE_TRAJECTORY=True." >&2
   exit 2
@@ -312,11 +331,11 @@ echo "Num envs: $NUM_ENVS"
 echo "Headless: $HEADLESS_TYRO"
 echo "Camera calibration/pose timeseries: $COLLECT_CAMERA_TIMESERIES"
 echo "Observation pointcloud: $COLLECT_OBSERVATION_POINTCLOUD"
-echo "Depth observation data: $USE_DEPTH (stored source: $DEPTH_STORAGE_SOURCE, compact 1x18x32 float16)"
+echo "Depth observation data: $USE_DEPTH (stored source: $DEPTH_STORAGE_SOURCE, camera-frame compact 1x18x32 float16, normalization max=${DEPTH_NORMALIZATION_MAX_M}m)"
 echo "Debug channels: $COLLECT_DEBUG_CHANNELS"
 echo "Trajectory identity: $([[ "${ANONYMIZE_SOURCE_ROUTING,,}" =~ ^(true|1|yes|y)$ ]] && echo traj_id-only || echo source-routing-preserved)"
 echo "Use delta action: $USE_DELTA_ACTION"
-echo "Sampled depth frames: enabled=$SAVE_EGO_CAMERA_SAMPLED_FRAMES trajectory=$EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX interval=$EGO_CAMERA_SAMPLE_INTERVAL"
+echo "Sampled normalized depth frames: enabled=$SAVE_EGO_CAMERA_SAMPLED_FRAMES trajectory=$EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX interval=$EGO_CAMERA_SAMPLE_INTERVAL (source=$DEPTH_STORAGE_SOURCE, normalization max=${DEPTH_NORMALIZATION_MAX_M}m, camera-resolution uint16 PNG)"
 echo "Include terrain: $INCLUDE_TERRAIN"
 echo "D435 camera profile: $USE_D435_CAMERA_TYRO"
 if [[ "$USE_D435_CAMERA_TYRO" == True ]]; then
@@ -326,8 +345,13 @@ elif [[ "$CAMERA_EXTRINSICS_RANDOMIZATION_TYRO" == True ]]; then
 else
   echo "Camera extrinsics randomization: False"
 fi
-echo "Include hands: $INCLUDE_HANDS"
-echo "Include foots: $INCLUDE_FOOTS"
+echo "Include all InstinctLab G1 robot meshes: $INCLUDE_ROBOT_ALL_TYRO"
+if [[ "$INCLUDE_ROBOT_ALL_TYRO" == True ]]; then
+  echo "Include hands/foots: ignored because INCLUDE_ROBOT_ALL=True"
+else
+  echo "Include hands: $INCLUDE_HANDS_TYRO"
+  echo "Include foots: $INCLUDE_FOOTS_TYRO"
+fi
 echo "Observation points: total=$NUM_OBSERVATION_POINTS (merged valid ray hits, global FPS)"
 echo "Video enabled: $VIDEO_ENABLED"
 echo "Video length/interval: $VIDEO_LENGTH/$VIDEO_INTERVAL steps"
@@ -348,6 +372,7 @@ python -m ohm.collect.play_collect_data_with_pc \
   "${COLLECT_FLAGS[@]}" \
   --collect.num-observation-points "$NUM_OBSERVATION_POINTS" \
   --collect.depth-storage-source "$DEPTH_STORAGE_SOURCE" \
+  --collect.depth-normalization-max-m "$DEPTH_NORMALIZATION_MAX_M" \
   --collect.ego-camera-sample-interval "$EGO_CAMERA_SAMPLE_INTERVAL" \
   --collect.ego-camera-sample-trajectory-index "$EGO_CAMERA_SAMPLE_TRAJECTORY_INDEX" \
   --collect.video-length "$VIDEO_LENGTH" \
@@ -359,7 +384,8 @@ python -m ohm.collect.play_collect_data_with_pc \
   --training.num-envs "$NUM_ENVS" \
   --training.headless "$HEADLESS_TYRO" \
   --training.export-onnx False \
-  --simulator.config.scene.ego-pointcloud.include-hands "$INCLUDE_HANDS" \
-  --simulator.config.scene.ego-pointcloud.include-foots "$INCLUDE_FOOTS" \
+  --simulator.config.scene.ego-pointcloud.include-robot-all "$INCLUDE_ROBOT_ALL_TYRO" \
+  --simulator.config.scene.ego-pointcloud.include-hands "$INCLUDE_HANDS_TYRO" \
+  --simulator.config.scene.ego-pointcloud.include-foots "$INCLUDE_FOOTS_TYRO" \
   "${ENV_OVERRIDE_ARGS[@]}" \
   "$@"
