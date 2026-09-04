@@ -159,8 +159,8 @@ def _prepare_condition_pointcloud_comparison(
                 dataset_metadata.get(
                     "actual_condition_applied",
                     sample_metadata.get(
-                        "use_actual_object_condition",
-                        dataset_metadata.get("use_actual_object_condition", False),
+                        "use_actual_condition",
+                        dataset_metadata.get("use_actual_condition", False),
                     ),
                 ),
             ),
@@ -168,13 +168,13 @@ def _prepare_condition_pointcloud_comparison(
     )
     if actual_condition_applied is None:
         actual_condition_applied = sample_metadata.get(
-            "use_actual_object_condition",
-            dataset_metadata.get("use_actual_object_condition", False),
+            "use_actual_condition",
+            dataset_metadata.get("use_actual_condition", False),
         )
     if not bool(actual_condition_applied):
         raise ValueError(
             "Condition-PC comparison requires processed data built with "
-            "use_actual_object_condition=True."
+            "use_actual_condition=True."
         )
     actual_pc = arrays.get("condition_object_pointcloud")
     condition_frame_pose = arrays.get("condition_pointcloud_frame_pose")
@@ -414,6 +414,10 @@ def _validate_base_pose_contract(
         "proprioception": expected_proprio_dim,
         "motion_condition": 62 if with_base else 58,
     }
+    if metadata.get("use_joints_condition", False):
+        from ohm.distill.dp3.joints_condition import validate_joints_options
+        validate_joints_options(with_base, include_vel, include_prev)
+        expected_dims.update(proprio=100, proprioception=100, motion_condition=65)
     mismatches = {
         name: (observed_dim, expected_dims[name])
         for name, observed_dim in observed_dims.items()
@@ -865,7 +869,7 @@ def _install_processed_augmented_reference(
         motion_command.trajectory_body_quat[env_id, offsets] = body_quat
         motion_command.trajectory_contact[env_id, offsets] = contact
         motion_command.trajectory_reference_filled[env_id, offsets] = True
-    # use_actual_object_condition shortens the processed sample by the
+    # use_actual_condition shortens the processed sample by the
     # configured offset. Preserve/install that next reference so the final
     # controller transition still computes its post-step reward and observation
     # against valid data.

@@ -18,6 +18,12 @@ DATASET_NAME="${DATASET_NAME:-sub3_largebox_003_w_hands_contact_traj_dr}"
 INPUT_DIR="${INPUT_DIR:-data/collect/raw/$DATASET_NAME}"
 OUTPUT_DATASET_NAME="${OUTPUT_DATASET_NAME:-${DATASET_NAME/V3_/V5_}}"
 USE_DELTA_ACTION="${USE_DELTA_ACTION:-False}"
+USE_JOINTS_CONDITION="${USE_JOINTS_CONDITION:-False}"
+case "${USE_JOINTS_CONDITION,,}" in
+  true|1|yes|y|on) JOINTS_ENABLED=true; JOINTS_SUFFIX="_joints" ;;
+  false|0|no|n|off) JOINTS_ENABLED=false; JOINTS_SUFFIX="" ;;
+  *) echo "USE_JOINTS_CONDITION must be true/false" >&2; exit 2 ;;
+esac
 USE_DEPTH="${USE_DEPTH:-False}"
 DEPTH_SOURCE="${DEPTH_SOURCE:-noised}"
 DEPTH_NORMALIZATION_MAX_M="${DEPTH_NORMALIZATION_MAX_M:-2.0}"
@@ -52,14 +58,14 @@ except ValueError as exc:
 if not math.isfinite(value) or value <= 0:
     raise SystemExit("DEPTH_NORMALIZATION_MAX_M must be a positive number")
 PY
-DEFAULT_PROCESSED_DATASET_NAME="${OUTPUT_DATASET_NAME}${ACTION_SUFFIX}${DEPTH_SUFFIX}"
+DEFAULT_PROCESSED_DATASET_NAME="${OUTPUT_DATASET_NAME}${ACTION_SUFFIX}${DEPTH_SUFFIX}${JOINTS_SUFFIX}"
 OUTPUT="${OUTPUT:-${OUTPUT_DIR:-data/collect/processed/$DEFAULT_PROCESSED_DATASET_NAME/data.tar}}"
 NUM_CONDITION_POINTS="${NUM_CONDITION_POINTS:-1024}"
 NUM_OBJECT_CONDITION_POINTS="${NUM_OBJECT_CONDITION_POINTS:-1024}"
 NUM_TERRAIN_CONDITION_POINTS="${NUM_TERRAIN_CONDITION_POINTS:-}"
 OBJECT_POINTCLOUD_PATHS="${OBJECT_POINTCLOUD_PATHS:-${OBJECT_MESH_PATHS:-assets/objects/largebox/largebox_pc.npz}}"
 TERRAIN_MESH_PATHS="${TERRAIN_MESH_PATHS:-}"
-USE_ACTUAL_OBJECT_CONDITION="${USE_ACTUAL_OBJECT_CONDITION:-True}"
+USE_ACTUAL_CONDITION="${USE_ACTUAL_CONDITION:-True}"
 USE_SYNTHETIC_ROBOT_POINTCLOUD="${USE_SYNTHETIC_ROBOT_POINTCLOUD:-True}"
 WITH_BASE="${WITH_BASE:-True}"
 RELATIVE_POSE_TO_BASE="${RELATIVE_POSE_TO_BASE:-True}"
@@ -93,11 +99,11 @@ if [[ "$RELATIVE_POSE_TO_BASE_ENABLED" == true && "$WITH_BASE_ENABLED" != true ]
 fi
 case "${PC_FRAME,,}" in
   cam) PC_FRAME=cam; POINTCLOUD_COORDINATE_FRAME=ego_camera ;;
-  base) PC_FRAME=base; POINTCLOUD_COORDINATE_FRAME=pelvis_heading ;;
+  base) PC_FRAME=base; POINTCLOUD_COORDINATE_FRAME=torso ;;
   *) echo "PC_FRAME must be cam or base" >&2; exit 2 ;;
 esac
 if [[ "$RELATIVE_POSE_TO_BASE_ENABLED" == true ]]; then
-  MOTION_CONDITION_FRAME=pelvis_heading
+  MOTION_CONDITION_FRAME=torso
 else
   MOTION_CONDITION_FRAME=ego_camera
 fi
@@ -108,6 +114,11 @@ if ! [[ "$MIN_EPI_LEN" =~ ^[0-9]+$ ]]; then
 fi
 
 extra_args=(--min-epi-len "$MIN_EPI_LEN")
+extra_args+=(--use-joints-condition "$JOINTS_ENABLED")
+if [[ "$JOINTS_ENABLED" == true ]] && { [[ "$WITH_BASE_ENABLED" != true ]] || [[ "$INCLUDE_VEL_ENABLED" != true ]] || [[ "$INCLUDE_PREV_ENABLED" != true ]]; }; then
+  echo "USE_JOINTS_CONDITION=True requires WITH_BASE/INCLUDE_VEL/INCLUDE_PREV=True" >&2
+  exit 2
+fi
 extra_args+=(
   --with-base "$WITH_BASE_ENABLED"
   --relative-pose-to-base "$RELATIVE_POSE_TO_BASE_ENABLED"
@@ -116,8 +127,8 @@ extra_args+=(
 if [[ -n "$NUM_CONDITION_POINTS" ]]; then
   extra_args+=(--num-condition-points "$NUM_CONDITION_POINTS")
 fi
-if [[ "${USE_ACTUAL_OBJECT_CONDITION,,}" == "true" ]]; then
-  extra_args+=(--use-actual-object-condition)
+if [[ "${USE_ACTUAL_CONDITION,,}" == "true" ]]; then
+  extra_args+=(--use-actual-condition)
 fi
 if [[ "${USE_SYNTHETIC_ROBOT_POINTCLOUD,,}" == "true" ]]; then
   [[ -f "$ROBOT_POINTCLOUD_PATH" ]] || { echo "Missing robot point cloud: $ROBOT_POINTCLOUD_PATH" >&2; exit 1; }
@@ -176,9 +187,10 @@ echo "Dataset name: $DATASET_NAME"
 echo "Input: $INPUT_DIR"
 echo "Output tar: $OUTPUT"
 echo "Trajectory randomization: inferred from raw metadata and recorded reference channels"
-if [[ "$WITH_BASE_ENABLED" == true ]]; then
+if [[ "$JOINTS_ENABLED" == true ]]; then
+  base_proprio_dim=36
+elif [[ "$WITH_BASE_ENABLED" == true ]]; then
   base_proprio_dim=64
-  echo "Motion condition: recorded final reference pelvis + wrists/ankles + remaining tracked bodies (62D)"
 else
   base_proprio_dim=57
 fi
@@ -186,15 +198,21 @@ proprio_dim=$base_proprio_dim
 proprio_suffix=""
 if [[ "$INCLUDE_VEL_ENABLED" == true ]]; then
   proprio_dim=$((proprio_dim + 35))
-  proprio_suffix+=" + pelvis angular velocity + joint velocity + projected gravity"
+  proprio_suffix+=" + torso angular velocity + joint velocity + projected gravity"
 fi
 if [[ "$INCLUDE_PREV_ENABLED" == true ]]; then
   proprio_dim=$((proprio_dim + 29))
   proprio_suffix+=" + previous action"
 fi
-echo "Proprio: base/end-effector poses + joint positions${proprio_suffix} (${proprio_dim}D)"
-if [[ "$WITH_BASE_ENABLED" == true ]]; then
-  echo "Motion condition: recorded final reference pelvis + wrists/ankles + remaining tracked bodies (62D)"
+if [[ "$JOINTS_ENABLED" == true ]]; then
+  echo "Joint layout: proprio=100D; motion=65D (torso pose + q + qvel); actual condition=$USE_ACTUAL_CONDITION"
+else
+  echo "Proprio: base/end-effector poses + joint positions${proprio_suffix} (${proprio_dim}D)"
+fi
+if [[ "$JOINTS_ENABLED" == true ]]; then
+  echo "Motion condition: same-timestep torso pose + joint q/qvel (65D)"
+elif [[ "$WITH_BASE_ENABLED" == true ]]; then
+  echo "Motion condition: recorded final reference torso + wrists/ankles + remaining tracked bodies (62D)"
 else
   echo "Motion condition: recorded final reference wrists/ankles + remaining tracked bodies (58D)"
 fi
@@ -202,7 +220,7 @@ echo "With base / relative endpoint poses: $WITH_BASE_ENABLED / $RELATIVE_POSE_T
 echo "Shared PC frame (observation/robot/condition): $PC_FRAME ($POINTCLOUD_COORDINATE_FRAME)"
 echo "Remaining motion-condition position frame: $MOTION_CONDITION_FRAME"
 echo "Condition points: total=$NUM_CONDITION_POINTS object=$NUM_OBJECT_CONDITION_POINTS terrain=${NUM_TERRAIN_CONDITION_POINTS:-0}"
-echo "Use actual object condition: $USE_ACTUAL_OBJECT_CONDITION"
+echo "Use actual condition: $USE_ACTUAL_CONDITION"
 echo "Object condition point cloud: $OBJECT_POINTCLOUD_PATHS"
 echo "Synthetic robot PC: $USE_SYNTHETIC_ROBOT_POINTCLOUD ($NUM_ROBOT_POINTS points, mode=$ROBOT_POINTCLOUD_MODE, $ROBOT_POINTCLOUD_PATH)"
 echo "Action field: $ACTION_FIELD"

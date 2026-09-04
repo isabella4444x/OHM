@@ -287,6 +287,7 @@ class PolicyStateBuilder:
             getattr(student_cfg, "relative_pose_to_base", False)
         )
         task_cfg = getattr(student_cfg, "task", None)
+        self.use_joints_condition = bool(getattr(task_cfg, "use_joints_condition", False))
         configured_pc_frame = getattr(
             student_cfg, "pc_frame", getattr(task_cfg, "pc_frame", None)
         )
@@ -381,6 +382,10 @@ class PolicyStateBuilder:
         ) + (29 if self.include_prev else 0)
         actual_proprio_dim = int(student_cfg.policy.shape_meta.obs.proprio.shape[0])
         expected_motion_dim = 62 if self.with_base else 58
+        if self.use_joints_condition:
+            from ohm.distill.dp3.joints_condition import validate_joints_options
+            validate_joints_options(self.with_base, self.include_vel, self.include_prev)
+            expected_proprio_dim, expected_motion_dim = 100, 65
         actual_motion_dim = int(
             student_cfg.policy.shape_meta.cond.motion_condition.shape[0]
         )
@@ -436,7 +441,7 @@ class PolicyStateBuilder:
         *,
         episode_start_steps: torch.Tensor | None = None,
         build_conditions: bool = True,
-        use_actual_object_condition: bool = False,
+        use_actual_condition: bool = False,
     ) -> tuple[
         dict[str, torch.Tensor],
         dict[str, torch.Tensor],
@@ -515,6 +520,7 @@ class PolicyStateBuilder:
             relative_pose_to_base=self.relative_pose_to_base,
             include_vel=self.include_vel,
             include_prev=self.include_prev,
+            use_joints_condition=self.use_joints_condition,
         )
 
         if self.pc_frame == "base":
@@ -598,7 +604,7 @@ class PolicyStateBuilder:
         current_camera_parent_pos = channels["robot_body_pos_w"][:, current_camera_parent_index]
         current_camera_parent_quat = channels["robot_body_quat_w"][:, current_camera_parent_index]
         actual_object_pos, actual_object_quat = (None, None)
-        if use_actual_object_condition and self.contract.object_pointcloud_paths:
+        if use_actual_condition and self.contract.object_pointcloud_paths:
             actual_object_pos, actual_object_quat = _actual_object_pose_env_local(env, origins)
 
         def condition_for_steps(step_values: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
@@ -611,6 +617,9 @@ class PolicyStateBuilder:
                     ),
                     "reference_body_quat_w": _numpy(motion.body_quat_w),
                 }
+                if self.use_joints_condition:
+                    step_channels["reference_joint_pos"] = _numpy(motion.joint_pos)
+                    step_channels["reference_joint_vel"] = _numpy(motion.joint_vel)
                 reference_base_pos = step_channels["reference_body_pos_w"][:, reference_base_index]
                 reference_base_quat = step_channels["reference_body_quat_w"][:, reference_base_index]
                 step_camera_pose_np = _reference_camera_pose_from_rigid_mount(
@@ -626,9 +635,10 @@ class PolicyStateBuilder:
                     step_camera_pose_np,
                     with_base=self.with_base,
                     relative_pose_to_base=self.relative_pose_to_base,
+                    use_joints_condition=self.use_joints_condition,
                 )
 
-                if use_actual_object_condition:
+                if use_actual_condition:
                     # Diagnostic-only path. DAgGER policy inference uses the
                     # reference branch below; the collector obtains the
                     # hindsight actual PC separately and shifts it after the
@@ -762,6 +772,20 @@ class PolicyStateBuilder:
         )
         future_cond = build_window(future_offsets) if future_offsets else None
         return policy_obs, policy_cond, future_cond
+
+    def build_actual_motion_condition(self) -> torch.Tensor:
+        """Current actual state, saved for hindsight only, never policy look-ahead."""
+        from ohm.distill.dp3.joints_condition import build_joint_motion_condition
+        env = self.env
+        sim = env.simulator
+        channels = {
+            "robot_body_pos_w": _numpy(_local_position(sim._rigid_body_pos, _env_origins(env))),
+            "robot_body_quat_w": _numpy(sim._rigid_body_rot),
+            "robot_joint_pos": _numpy(sim.dof_pos),
+            "robot_joint_vel": _numpy(sim.dof_vel),
+        }
+        values, _ = build_joint_motion_condition(channels, _metadata(env, self.motion), actual=True)
+        return torch.as_tensor(values, device=env.device, dtype=torch.float32)
 
     def build_actual_object_condition_pointcloud(self) -> torch.Tensor:
         """Build current actual object PC in the current declared PC frame.

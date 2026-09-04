@@ -41,11 +41,15 @@ class RecomputeTest(unittest.TestCase):
             base_cfg,
             {
                 "pc_frame": "base",
-                "condition_pointcloud_coordinate_frame": "pelvis_heading",
+                "condition_pointcloud_coordinate_frame": "torso",
                 "relative_pose_to_base": False,
             },
         )
-        self.assertEqual((pc_frame, coordinate_frame), ("base", "pelvis_heading"))
+        self.assertEqual((pc_frame, coordinate_frame), ("base", "torso"))
+        with self.assertRaisesRegex(ValueError, "does not match PC_FRAME"):
+            _resolve_pc_frame_contract(base_cfg, {
+                "pc_frame": "base", "condition_pointcloud_coordinate_frame": "pelvis_heading",
+            })
 
     def test_pc_frame_contract_rejects_mismatched_dataset(self) -> None:
         with self.assertRaisesRegex(ValueError, "PC_FRAME mismatch"):

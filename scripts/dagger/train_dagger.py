@@ -103,7 +103,7 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
                         action=argparse.BooleanOptionalAction, default=False,
                         help="Match Vid2Dex collection: augmentation without validation/replacement.")
     parser.add_argument(
-        "--use-actual-object-condition",
+        "--use-actual-condition",
         action=argparse.BooleanOptionalAction,
         default=False,
         help=(
@@ -267,7 +267,7 @@ def build_dagger_config(args: argparse.Namespace) -> DAggerConfig:
         recreate_simulator_each_collection=args.recreate_simulator_each_collection,
         shuffle_seqs=args.shuffle_seqs,
         collection_trajectory_validation=args.collection_trajectory_validation,
-        use_actual_object_condition=args.use_actual_object_condition,
+        use_actual_condition=args.use_actual_condition,
         rollout_mode=args.rollout_mode,
         expert_prob_start=args.expert_prob_start,
         expert_prob_end=args.expert_prob_end,
@@ -494,9 +494,9 @@ def _collection_worker_command(
     )
     command.append("--shuffle-seqs" if args.shuffle_seqs else "--no-shuffle-seqs")
     command.append(
-        "--use-actual-object-condition"
-        if args.use_actual_object_condition
-        else "--no-use-actual-object-condition"
+        "--use-actual-condition"
+        if args.use_actual_condition
+        else "--no-use-actual-condition"
     )
     if args.max_sim_steps_per_epoch is not None:
         command.extend(
@@ -741,18 +741,18 @@ def make_isolated_collection_round(
             "collection_trajectory_validation": float(dagger_cfg.collection_trajectory_validation),
             "training_action_target": (
                 "executed_action"
-                if dagger_cfg.use_actual_object_condition
+                if dagger_cfg.use_actual_condition
                 else "expert_action"
             ),
             "training_condition_source": (
                 "reference_anchor_plus_actual_hindsight_condition"
                 if (
-                    dagger_cfg.use_actual_object_condition
+                    dagger_cfg.use_actual_condition
                     and dagger_cfg.rollout_mode == "teacher_mix"
                     and dagger_cfg.keep_ratio > 0.0
                 )
                 else "actual_hindsight_condition"
-                if dagger_cfg.use_actual_object_condition
+                if dagger_cfg.use_actual_condition
                 else "reference_motion_condition"
             ),
             "expert_rollout_envs": 0,
@@ -925,7 +925,7 @@ def _evaluation_worker_command(
         "--data-mode",
         "buffer_sample",
         "--no-require-expert-labels",
-        "--no-use-actual-object-condition",
+        "--no-use-actual-condition",
         "--eval-only",
         "--eval-output",
         str(worker_dir / "eval_result.json"),

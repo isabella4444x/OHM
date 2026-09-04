@@ -55,9 +55,18 @@ class DP3(BasePolicy):
             n_prio_steps: int | None = None,
             apply_action_loss_mask: bool = False,
             augmentation: dict | None = None,
+            use_joints_condition: bool = False,
             # parameters passed to step
             **kwargs):
         super().__init__()
+        self.use_joints_condition = bool(use_joints_condition)
+        if self.use_joints_condition:
+            if tuple(shape_meta['obs']['proprio']['shape']) != (100,) or tuple(shape_meta['cond']['motion_condition']['shape']) != (65,):
+                raise ValueError("Joint layout requires proprio=100 and motion_condition=65")
+            unsafe = ("augment_motion_condition", "augment_proprio", "augment_left_right_mirror",
+                      "mask_motion_condition_fingers", "mask_inactive_hand")
+            if any((augmentation or {}).get(key, False) for key in unsafe):
+                raise ValueError("Joint layout cannot use legacy body/hand slice augmentation; disable it")
 
         self.condition_type = condition_type
 

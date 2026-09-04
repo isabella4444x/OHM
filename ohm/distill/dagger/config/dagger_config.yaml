@@ -129,7 +129,7 @@ dagger:
   # changes the replay pair to the Vid2Dex hindsight contract.
   # False: reference condition(t+1) -> expert action(t).
   # True:  actual condition(t+1) -> executed action(t).
-  use_actual_object_condition: false
+  use_actual_condition: false
 
   # Optional dry-run / compatibility controls
   dry_run: false

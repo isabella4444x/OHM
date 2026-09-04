@@ -371,7 +371,7 @@ class DAggerTrainer:
             return "student"
 
         def uses_actual_condition(env_id: int) -> bool:
-            return bool(self.cfg.use_actual_object_condition) and not bool(
+            return bool(self.cfg.use_actual_condition) and not bool(
                 teacher_mix_clean_mask[env_id].item()
             )
 
@@ -526,8 +526,12 @@ class DAggerTrainer:
             )
             actual_condition_pc = (
                 self.state_builder.build_actual_object_condition_pointcloud()
-                if self.cfg.use_actual_object_condition
+                if self.cfg.use_actual_condition
                 else None
+            )
+            actual_motion_condition = (
+                self.state_builder.build_actual_motion_condition()
+                if self.cfg.use_actual_condition and self.state_builder.use_joints_condition else None
             )
             for key, value in current_obs.items():
                 obs_history[key] = torch.cat(
@@ -567,7 +571,7 @@ class DAggerTrainer:
                 )
             label_action = (
                 executed_action
-                if self.cfg.use_actual_object_condition
+                if self.cfg.use_actual_condition
                 else expert_action
                 if expert_action is not None
                 else executed_action
@@ -594,6 +598,8 @@ class DAggerTrainer:
                     buffer[key].append(value[env_id].detach().cpu().numpy())
                 for key, value in policy_cond.items():
                     condition_value = value
+                    if key == "motion_condition" and actual_motion_condition is not None and not bool(teacher_mix_clean_mask[env_id].item()):
+                        condition_value = actual_motion_condition.unsqueeze(1).expand(-1, value.shape[1], -1)
                     if (
                         key == "condition_pointcloud"
                         and actual_condition_pc is not None
@@ -726,18 +732,18 @@ class DAggerTrainer:
             ),
             "training_action_target": (
                 "executed_action"
-                if self.cfg.use_actual_object_condition
+                if self.cfg.use_actual_condition
                 else "expert_action"
             ),
             "training_condition_source": (
                 "reference_anchor_plus_actual_hindsight_condition"
                 if (
-                    self.cfg.use_actual_object_condition
+                    self.cfg.use_actual_condition
                     and self.cfg.rollout_mode == "teacher_mix"
                     and teacher_mix_clean_env_count > 0
                 )
                 else "actual_hindsight_condition"
-                if self.cfg.use_actual_object_condition
+                if self.cfg.use_actual_condition
                 else "reference_motion_condition"
             ),
             "controller_assignment": (
@@ -929,8 +935,12 @@ class DAggerTrainer:
                 )
                 actual_condition_pc = (
                     self.state_builder.build_actual_object_condition_pointcloud()
-                    if self.cfg.use_actual_object_condition
+                    if self.cfg.use_actual_condition
                     else None
+                )
+                actual_motion_condition = (
+                    self.state_builder.build_actual_motion_condition()
+                    if self.cfg.use_actual_condition and self.state_builder.use_joints_condition else None
                 )
                 for key, value in current_obs.items():
                     obs_history[key] = torch.cat(
@@ -975,7 +985,7 @@ class DAggerTrainer:
                 # the post-step actual object condition with the action that
                 # actually produced that post-state. Rollout inference still
                 # always consumes the reference condition in both modes.
-                if self.cfg.use_actual_object_condition:
+                if self.cfg.use_actual_condition:
                     label_action = executed_action
                 else:
                     label_action = (
@@ -993,6 +1003,8 @@ class DAggerTrainer:
                     for key, value in current_obs.items():
                         buffer[key].append(value[env_id].detach().cpu().numpy())
                     for key, value in policy_cond.items():
+                        if key == "motion_condition" and actual_motion_condition is not None and not bool(teacher_mix_clean_mask[env_id].item()):
+                            value = actual_motion_condition.unsqueeze(1).expand(-1, value.shape[1], -1)
                         if (
                             key == "condition_pointcloud"
                             and actual_condition_pc is not None
@@ -1051,7 +1063,7 @@ class DAggerTrainer:
                     for field, values in episode_buffers[env_id].items()
                 }
                 use_actual_for_episode = (
-                    self.cfg.use_actual_object_condition
+                    self.cfg.use_actual_condition
                     and not bool(teacher_mix_clean_mask[env_id].item())
                 )
                 episode = (
@@ -1264,18 +1276,18 @@ class DAggerTrainer:
             ),
             "training_action_target": (
                 "executed_action"
-                if self.cfg.use_actual_object_condition
+                if self.cfg.use_actual_condition
                 else "expert_action"
             ),
             "training_condition_source": (
                 "reference_anchor_plus_actual_hindsight_condition"
                 if (
-                    self.cfg.use_actual_object_condition
+                    self.cfg.use_actual_condition
                     and self.cfg.rollout_mode == "teacher_mix"
                     and teacher_mix_clean_env_count > 0
                 )
                 else "actual_hindsight_condition"
-                if self.cfg.use_actual_object_condition
+                if self.cfg.use_actual_condition
                 else "reference_motion_condition"
             ),
             "controller_assignment": (
@@ -1621,7 +1633,7 @@ class DAggerTrainer:
             pre_motion_steps, _, pre_motion_ends = self.state_builder.motion_bounds()
             current_obs, policy_cond, future_cond = self.state_builder.build(
                 episode_start_steps=episode_start_steps,
-                use_actual_object_condition=False,
+                use_actual_condition=False,
             )
             for key, value in current_obs.items():
                 obs_history[key] = torch.cat(

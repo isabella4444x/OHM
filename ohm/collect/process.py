@@ -12,6 +12,9 @@ from pathlib import Path
 import numpy as np
 from ohm.collect.schema import RawRolloutEpisode, iter_rollout_tar
 from ohm.collect.object_scale import episode_object_scales
+from ohm.distill.dp3.joints_condition import (
+    JOINTS_CONDITION_VERSION, build_joint_motion_condition, validate_joints_options,
+)
 from ohm.distill.dp3.depth_utils import (
     DEFAULT_DEPTH_CROP,
     DEFAULT_DEPTH_NORMALIZATION_MAX_M,
@@ -371,6 +374,7 @@ def _build_proprio(
     relative_pose_to_base: bool = False,
     include_vel: bool = False,
     include_prev: bool = False,
+    use_joints_condition: bool = False,
 ) -> tuple[np.ndarray, dict[str, object]]:
     """Build actual base/endpoint poses plus joint positions.
 
@@ -379,6 +383,29 @@ def _build_proprio(
     or relative to the full torso frame.
     """
     _validate_base_pose_options(with_base, relative_pose_to_base)
+    if use_joints_condition:
+        validate_joints_options(with_base, include_vel, include_prev)
+        base_joints, _ = build_joint_motion_condition(channels, metadata, actual=True)
+        torso = list(metadata["body_names"]).index("torso_link")
+        dynamics, dynamic_slices, _ = _build_dynamic_proprio_terms(
+            channels, np.asarray(channels["robot_body_quat_w"])[:, torso],
+            include_vel=True, include_prev=True,
+        )
+        values = np.concatenate([base_joints[:, :36], *dynamics], axis=-1).astype(np.float32)
+        if values.shape[1] != 100 or not np.isfinite(values).all():
+            raise ValueError("Joint proprio must be finite [T,100]")
+        return values, {
+            "dimension": 100, "representation": JOINTS_CONDITION_VERSION,
+            "slices": {"base": [0, 7], "robot_joint_pos": [7, 36], **{
+                key: [lo + 36, hi + 36] for key, (lo, hi) in dynamic_slices.items()
+            }},
+            "coordinate_frame": "mixed", "quaternion_convention": "xyzw",
+            "base_body_name": "torso_link", "base_frame_convention": "torso_full_v1",
+            "pose_coordinate_frames": {"base": "env_local"}, "endpoint_body_names": {},
+            "with_base": True, "include_vel": True, "include_prev": True,
+            "relative_pose_to_base": bool(relative_pose_to_base),
+            "joint_order": "simulator_dof_order",
+        }
     positions = np.asarray(channels.get("robot_body_pos_w"), dtype=np.float32)
     quaternions = np.asarray(channels.get("robot_body_quat_w"), dtype=np.float32)
     joint_pos = np.asarray(channels.get("robot_joint_pos"), dtype=np.float32)
@@ -491,6 +518,8 @@ def _build_motion_condition(
     *,
     with_base: bool = False,
     relative_pose_to_base: bool = False,
+    use_joints_condition: bool = False,
+    use_actual_condition: bool = False,
 ) -> tuple[np.ndarray, dict[str, object]]:
     """Build a reference base/endpoint target from retargeted body poses.
 
@@ -498,6 +527,10 @@ def _build_motion_condition(
     ``body_names_to_track`` and sampled from the retargeted demo trajectory.
     """
     _validate_base_pose_options(with_base, relative_pose_to_base)
+    if use_joints_condition:
+        if not with_base:
+            raise ValueError("Joint motion condition requires with_base=True")
+        return build_joint_motion_condition(channels, metadata, actual=use_actual_condition)
     positions = channels.get("reference_body_pos_w")
     quaternions = channels.get("reference_body_quat_w")
     tracked_names = [str(name) for name in metadata.get("tracked_body_names", [])]
@@ -744,13 +777,14 @@ def process_episode(
     num_robot_points: int = 1024,
     robot_pointcloud_mode: str = "both",
     use_synthetic_robot_pointcloud: bool = True,
-    use_actual_object_condition: bool = False,
+    use_actual_condition: bool = False,
     actual_condition_timestep_offset: int = 1,
     pc_frame: str = "cam",
     with_base: bool = False,
     relative_pose_to_base: bool = False,
     include_vel: bool = False,
     include_prev: bool = False,
+    use_joints_condition: bool = False,
     use_depth: bool = False,
     depth_source: str = "noised",
     depth_normalization_max_m: float = DEFAULT_DEPTH_NORMALIZATION_MAX_M,
@@ -759,6 +793,8 @@ def process_episode(
 ) -> tuple[dict[str, np.ndarray], dict[str, object]]:
     """Build one named-array distillation sample from a raw rollout."""
     _validate_base_pose_options(with_base, relative_pose_to_base)
+    if use_joints_condition:
+        validate_joints_options(with_base, include_vel, include_prev)
     pc_frame = str(pc_frame).strip().lower()
     if pc_frame not in {"cam", "base"}:
         raise ValueError("pc_frame must be 'cam' or 'base'")
@@ -820,13 +856,13 @@ def process_episode(
             reference_quat = np.zeros((source_length, 0, 4), dtype=np.float32)
     has_object = reference_pos.shape[-2] > 0 if reference_pos.ndim == 3 else True
     if actual_pos is None or actual_quat is None:
-        if use_actual_object_condition and has_object:
+        if use_actual_condition and has_object:
             raise KeyError(
-                "use_actual_object_condition requires reference_simulator_object_pos_w and "
+                "use_actual_condition requires reference_simulator_object_pos_w and "
                 "reference_simulator_object_quat_w"
             )
         actual_pos, actual_quat = reference_pos, reference_quat
-    apply_actual_object_condition = use_actual_object_condition and has_object
+    apply_actual_object_condition = use_actual_condition and has_object
     actual_offset = int(actual_condition_timestep_offset)
 
     channels = {name: value for name, value in raw.channels.items()}
@@ -838,7 +874,7 @@ def process_episode(
         source_length = next(iter(channels.values())).shape[0]
         if source_length <= actual_offset:
             raise ValueError(
-                "use_actual_object_condition requires more frames than the requested "
+                "use_actual_condition requires more frames than the requested "
                 f"actual_condition_timestep_offset={actual_offset}; got {source_length}"
             )
         condition_pos = actual_pos[actual_offset:]
@@ -1028,6 +1064,7 @@ def process_episode(
         relative_pose_to_base=relative_pose_to_base,
         include_vel=include_vel,
         include_prev=include_prev,
+        use_joints_condition=use_joints_condition,
     )
     motion_condition, motion_condition_layout = _build_motion_condition(
         channels,
@@ -1035,6 +1072,8 @@ def process_episode(
         camera_pose,
         with_base=with_base,
         relative_pose_to_base=relative_pose_to_base,
+        use_joints_condition=use_joints_condition,
+        use_actual_condition=use_actual_condition,
     )
     selected_action_field = "target_delta_action" if use_delta_action else action_field
     delta_action_source = "unavailable"
@@ -1303,16 +1342,22 @@ def process_episode(
     metadata = {
         **raw.metadata,
         "format": "ohm.distill_episode.v13",
+        "use_joints_condition": bool(use_joints_condition),
+        "joints_condition_version": JOINTS_CONDITION_VERSION if use_joints_condition else None,
+        "motion_condition_timestep_offset": 0,
         "source_length": source_length,
         "object_scale": object_scales.tolist(),
         "condition_object_scale_applied": True,
         "object_scale_source": "episode_metadata" if "object_scale" in raw.metadata else "legacy_unit_assumption",
         "proprio_source": (
-            "actual_robot_base_endpoint_poses_and_joint_positions"
+            ("actual_robot_base_and_joint_positions" if use_joints_condition
+             else "actual_robot_base_endpoint_poses_and_joint_positions")
             + ("_base_ang_vel_joint_vel_projected_gravity" if include_vel else "")
             + ("_previous_action" if include_prev else "")
         ),
         "motion_condition_source": (
+            ("actual_base_joint_pos_joint_vel" if use_actual_condition
+             else "validated_reference_base_joint_pos_joint_vel") if use_joints_condition else
             "validated_augmented_reference_base_and_body_trajectory"
             if randomize_trajectory
             else "source_motion_reference_base_and_body_trajectory"
@@ -1397,7 +1442,7 @@ def process_episode(
         "num_terrain_condition_points": terrain_point_count,
         "proprio_layout": proprio_layout,
         "motion_condition_layout": motion_condition_layout,
-        "use_actual_object_condition": use_actual_object_condition,
+        "use_actual_condition": use_actual_condition,
         "actual_object_condition_applied": apply_actual_object_condition,
         "actual_condition_timestep_offset": actual_offset if apply_actual_object_condition else 0,
         "object_condition_frame_timestep_offset": (
@@ -1425,6 +1470,11 @@ def main() -> None:
     )
     parser.add_argument("--action-field", default="action")
     parser.add_argument("--use-delta-action", action="store_true", default=False)
+    parser.add_argument(
+        "--use-joints-condition", "--use_joints_condition", type=_parse_bool,
+        nargs="?", const=True, default=False,
+        help="Use 100D actual proprio and 65D base+q+qvel motion condition; keep object PC unchanged.",
+    )
     parser.add_argument(
         "--with-base",
         "--with_base",
@@ -1547,7 +1597,9 @@ def main() -> None:
         action=argparse.BooleanOptionalAction,
         default=True,
     )
-    parser.add_argument("--use-actual-object-condition", action="store_true", default=False)
+    parser.add_argument("--use-actual-condition", "--use_actual_condition", type=_parse_bool,
+                        nargs="?", const=True, default=False,
+                        help="Use hindsight object PC and, in joint mode, actual base/q/qvel.")
     parser.add_argument(
         "--actual-condition-timestep-offset",
         type=int,
@@ -1576,6 +1628,11 @@ def main() -> None:
         ),
     )
     args = parser.parse_args()
+    if args.use_joints_condition:
+        try:
+            validate_joints_options(args.with_base, args.include_vel, args.include_prev)
+        except ValueError as error:
+            parser.error(str(error))
     if args.min_epi_len < 0:
         parser.error("--min-epi-len must be non-negative")
     if args.relative_pose_to_base and not args.with_base:
@@ -1591,6 +1648,8 @@ def main() -> None:
     input_tar_path = input_path / "data.tar" if input_path.is_dir() else input_path
     output_arg = Path(args.output)
     output_tar_path = output_arg if output_arg.suffix == ".tar" else output_arg / "data.tar"
+    if input_tar_path.resolve() == output_tar_path.resolve():
+        parser.error("Input and output tar paths must differ")
     writer = _ProcessedTarWriter(output_tar_path)
     episode_count = 0
     total_steps = 0
@@ -1616,7 +1675,7 @@ def main() -> None:
                 else True
             )
             expected_processed_length = raw_length - int(
-                args.use_actual_object_condition and has_object
+                args.use_actual_condition and has_object
             ) * args.actual_condition_timestep_offset
             if expected_processed_length < 0:
                 expected_processed_length = 0
@@ -1666,13 +1725,14 @@ def main() -> None:
                 num_robot_points=args.num_robot_points,
                 robot_pointcloud_mode=args.robot_pointcloud_mode,
                 use_synthetic_robot_pointcloud=args.use_synthetic_robot_pointcloud,
-                use_actual_object_condition=args.use_actual_object_condition,
+                use_actual_condition=args.use_actual_condition,
                 actual_condition_timestep_offset=args.actual_condition_timestep_offset,
                 pc_frame=args.pc_frame,
                 with_base=args.with_base,
                 relative_pose_to_base=args.relative_pose_to_base,
                 include_vel=args.include_vel,
                 include_prev=args.include_prev,
+                use_joints_condition=args.use_joints_condition,
                 use_depth=args.use_depth,
                 depth_source=args.depth_source,
                 depth_normalization_max_m=args.depth_normalization_max_m,
@@ -1774,18 +1834,21 @@ def main() -> None:
                     "expert_absolute_action_scales" if args.use_delta_action else None
                 ),
                 "delta_target_joint_limit": "soft" if args.use_delta_action else None,
-                "use_actual_object_condition": args.use_actual_object_condition,
+                "use_actual_condition": args.use_actual_condition,
                 "actual_condition_timestep_offset": (
                     args.actual_condition_timestep_offset
-                    if args.use_actual_object_condition
+                    if args.use_actual_condition
                     else 0
                 ),
                 "object_condition_frame_timestep_offset": (
                     args.actual_condition_timestep_offset
-                    if args.use_actual_object_condition
+                    if args.use_actual_condition
                     else 0
                 ),
                 "with_base": args.with_base,
+                "use_joints_condition": args.use_joints_condition,
+                "joints_condition_version": JOINTS_CONDITION_VERSION if args.use_joints_condition else None,
+                "motion_condition_timestep_offset": 0,
                 "relative_pose_to_base": args.relative_pose_to_base,
                 "pc_frame": args.pc_frame,
                 "condition_pointcloud_frame_pose_field": "condition_pointcloud_frame_pose",
@@ -1828,6 +1891,7 @@ def main() -> None:
                     )
                 },
                 "motion_condition_remaining_coordinate_frame": (
+                    "joint_local" if args.use_joints_condition else
                     "torso" if args.relative_pose_to_base else "ego_camera"
                 ),
                 "use_synthetic_robot_pointcloud": args.use_synthetic_robot_pointcloud,

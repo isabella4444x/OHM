@@ -41,14 +41,14 @@ def main() -> None:
     half_cfg.validate()
     assert half_cfg.needs_expert_execution(0)
     assert half_cfg.min_episode_len_to_save == 1
-    assert not half_cfg.use_actual_object_condition
+    assert not half_cfg.use_actual_condition
     hindsight_cfg = DAggerConfig(
         rollout_mode="half_half",
         bc_prefill_steps=0,
-        use_actual_object_condition=True,
+        use_actual_condition=True,
     )
     hindsight_cfg.validate()
-    assert hindsight_cfg.use_actual_object_condition
+    assert hindsight_cfg.use_actual_condition
 
     alignment_source = {
         "proprio": np.arange(4, dtype=np.float32)[:, None],

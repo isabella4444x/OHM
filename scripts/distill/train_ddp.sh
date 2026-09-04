@@ -19,7 +19,7 @@ fi
 NUM_GPUS="${NUM_GPUS:-1}"
 MIXED_PRECISION="${MIXED_PRECISION:-no}"
 # Select the config manually; USE_PC/USE_DEPTH never switch it.
-CONFIG_NAME="${CONFIG_NAME:-train_ohm_dp3}"
+CONFIG_NAME="${CONFIG_NAME:-train_ohm_dp3_joint_condition}"
 WANDB_MODE="${WANDB_MODE:-online}"
 WANDB_PROJECT="${WANDB_PROJECT:-ohm_dp3}"
 WANDB_GROUP="${WANDB_GROUP:-ohm_dp3_distill}"
@@ -41,11 +41,11 @@ USE_D435_CAMERA="${USE_D435_CAMERA:-True}"
 case "${USE_DELTA_ACTION,,}" in
   true|1|yes|y)
     USE_DELTA_ACTION_HYDRA=true
-    DEFAULT_DATASET_NAME=sub7_8_largebox_10trajs_multi_w_hands_contact_traj_dr_dynamics_d435_213x120_norm2m_depth_delta
+    DEFAULT_DATASET_NAME=sub7_8_largebox_torso_0904_depth_joints_delta
     ;;
   false|0|no|n)
     USE_DELTA_ACTION_HYDRA=false
-    DEFAULT_DATASET_NAME=sub7_8_largebox_10trajs_multi_w_hands_contact_traj_dr_dynamics_d435_213x120_norm2m_depth
+    DEFAULT_DATASET_NAME=sub7_8_largebox_torso_0904_depth_joints
     ;;
   *) echo "USE_DELTA_ACTION must be true/false or 1/0" >&2; exit 2 ;;
 esac
@@ -128,7 +128,7 @@ if [[ "$RELATIVE_POSE_TO_BASE_HYDRA" == true && "$WITH_BASE_HYDRA" != true ]]; t
 fi
 # This processed tar already contains PC and depth. Selecting model inputs
 # must not rename it or append another '_depth' suffix.
-DATASET_NAME="${DATASET_NAME:-$DEFAULT_DATASET_NAME}"
+DATASET_NAME="${DATASET_NAME:-sub7_8_largebox_torso_0904_depth_joints}"
 export OHM_DP3_DATA="${OHM_DP3_DATA:-$PROJECT_ROOT/data/collect/processed/$DATASET_NAME/data.tar}"
 export OHM_DP3_CACHE="${OHM_DP3_CACHE:-$PROJECT_ROOT/data/collect/processed/.ohm_dp3_cache_${DATASET_NAME}}"
 
@@ -187,6 +187,18 @@ hydra_args=(
 if [[ -n "$WANDB_NAME" ]]; then
   hydra_args+=("logging.name=$WANDB_NAME")
 fi
+
+# Optional explicit overrides; no automatic CONFIG_NAME or layout selection.
+for option in USE_JOINTS_CONDITION USE_ACTUAL_CONDITION; do
+  if [[ -n "${!option:-}" ]]; then
+    case "${!option}" in
+      [Tt]rue|true|1|yes|on) condition_value=true ;;
+      [Ff]alse|false|0|no|off) condition_value=false ;;
+      *) echo "$option must be true/false" >&2; exit 2 ;;
+    esac
+    hydra_args+=("++task.${option,,}=$condition_value")
+  fi
+done
 
 accelerate launch "${launch_args[@]}" scripts/distill/train.py \
   --config-name "$CONFIG_NAME" \

@@ -171,7 +171,7 @@ OBJECT_CONDITION_TIMESTEP_OFFSET="${OBJECT_CONDITION_TIMESTEP_OFFSET:-1}"
 # True: Stage-2 Vid2Dex-style hindsight relabeling. Rollout inference still
 # uses the reference motion condition, while replay pairs actual
 # object(t+offset) with the action that was really executed at t.
-USE_ACTUAL_OBJECT_CONDITION="${USE_ACTUAL_OBJECT_CONDITION:-True}"
+USE_ACTUAL_CONDITION="${USE_ACTUAL_CONDITION:-True}"
 ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-2.5}"
 VIEWER_ENABLE_TRACKING="${VIEWER_ENABLE_TRACKING:-True}"
 OUTPUT_DIR="${OUTPUT_DIR:-logs/dagger/$(date +%Y.%m.%d/%H.%M.%S)_largebox_dp3_multi_dagger}"
@@ -332,10 +332,10 @@ case "${USE_TAKEOVER,,}" in
   false|0|no|n) ARGS+=(--no-use-student-prefix-expert-takeover) ;;
   *) echo "USE_TAKEOVER must be true/false or 1/0" >&2; exit 2 ;;
 esac
-case "${USE_ACTUAL_OBJECT_CONDITION,,}" in
-  true|1|yes|y) ARGS+=(--use-actual-object-condition) ;;
-  false|0|no|n) ARGS+=(--no-use-actual-object-condition) ;;
-  *) echo "USE_ACTUAL_OBJECT_CONDITION must be true/false or 1/0" >&2; exit 2 ;;
+case "${USE_ACTUAL_CONDITION,,}" in
+  true|1|yes|y) ARGS+=(--use-actual-condition) ;;
+  false|0|no|n) ARGS+=(--no-use-actual-condition) ;;
+  *) echo "USE_ACTUAL_CONDITION must be true/false or 1/0" >&2; exit 2 ;;
 esac
 if [[ "$VALIDATE_TRAJECTORY_TYRO" == True ]]; then
   ARGS+=(--collection-trajectory-validation)
@@ -383,12 +383,12 @@ echo "Rollout mode: $ROLLOUT_MODE (expert_prob_start=$EXPERT_PROB_START expert_p
 echo "BC prefill: $BC_PREFILL_STEPS transitions; dataset: $OHM_DP3_DATA"
 echo "Training data mode: $DATA_MODE (independent of rollout mode: $ROLLOUT_MODE)"
 echo "Online bootstrap before epoch 0: ${COLLECT_STEPS_BEFORE_TRAINING:-<disabled>} transitions"
-if [[ ${USE_ACTUAL_OBJECT_CONDITION,,} =~ ^(true|1|yes|y)$ && "$ROLLOUT_MODE" == teacher_mix ]]; then
+if [[ ${USE_ACTUAL_CONDITION,,} =~ ^(true|1|yes|y)$ && "$ROLLOUT_MODE" == teacher_mix ]]; then
   echo "Saved condition: keep_ratio=$KEEP_RATIO reference anchors; remaining envs use actual object(t+$OBJECT_CONDITION_TIMESTEP_OFFSET) @ matching pelvis"
 else
-  echo "Saved condition: $([[ ${USE_ACTUAL_OBJECT_CONDITION,,} =~ ^(true|1|yes|y)$ ]] && echo actual || echo reference) object(t+$OBJECT_CONDITION_TIMESTEP_OFFSET) @ matching pelvis(t+$OBJECT_CONDITION_TIMESTEP_OFFSET)"
+  echo "Saved condition: $([[ ${USE_ACTUAL_CONDITION,,} =~ ^(true|1|yes|y)$ ]] && echo actual || echo reference) object(t+$OBJECT_CONDITION_TIMESTEP_OFFSET) @ matching pelvis(t+$OBJECT_CONDITION_TIMESTEP_OFFSET)"
 fi
-if [[ ${USE_ACTUAL_OBJECT_CONDITION,,} =~ ^(true|1|yes|y)$ ]]; then
+if [[ ${USE_ACTUAL_CONDITION,,} =~ ^(true|1|yes|y)$ ]]; then
   echo "Training contract: Stage 2 actual/hindsight condition -> executed action"
 else
   echo "Training contract: Stage 1 reference/motion condition -> RL expert action"

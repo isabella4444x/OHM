@@ -711,6 +711,7 @@ def _build_policy_state(
             device=device,
             dtype=torch.float32,
         )
+    use_joints_condition = bool(getattr(getattr(cfg, "task", None), "use_joints_condition", False))
     proprio, _ = _build_proprio(
         channels,
         metadata,
@@ -719,6 +720,7 @@ def _build_policy_state(
         relative_pose_to_base=relative_pose_to_base,
         include_vel=include_vel,
         include_prev=include_prev,
+        use_joints_condition=use_joints_condition,
     )
 
     use_robot_pc = (
@@ -807,6 +809,9 @@ def _build_policy_state(
                 "reference_body_pos_w": _tensor_to_numpy(_localized_position(motion.body_pos_w, origins)),
                 "reference_body_quat_w": _tensor_to_numpy(motion.body_quat_w),
             }
+            if use_joints_condition:
+                step_channels["reference_joint_pos"] = _tensor_to_numpy(motion.joint_pos)
+                step_channels["reference_joint_vel"] = _tensor_to_numpy(motion.joint_vel)
             reference_base_pos = step_channels["reference_body_pos_w"][:, reference_base_index]
             reference_base_quat = step_channels["reference_body_quat_w"][:, reference_base_index]
             # Training serializes every condition frame in the camera attached
@@ -826,6 +831,7 @@ def _build_policy_state(
                 step_camera_pose_np,
                 with_base=with_base,
                 relative_pose_to_base=relative_pose_to_base,
+                use_joints_condition=use_joints_condition,
             )
             # Object conditions are rollout goals, so eval always reads them from
             # the motion/reference trajectory. The processed dataset may align an
@@ -1369,7 +1375,10 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
             f"checkpoint={checkpoint_motion_remaining_frame!r}, "
             f"processed_dataset={motion_remaining_frame!r}."
         )
-    if relative_pose_to_base and motion_remaining_frame != "torso":
+    use_joints_condition = bool(OmegaConf.select(cfg, "task.use_joints_condition", default=False))
+    if use_joints_condition != bool(student_metadata.get("use_joints_condition", False)):
+        raise ValueError("Checkpoint/dataset joint-condition layout mismatch")
+    if relative_pose_to_base and not use_joints_condition and motion_remaining_frame != "torso":
         raise ValueError(
             "relative_pose_to_base=True requires all non-base motion-condition "
             "targets in torso, but the remaining tracked-body positions "
@@ -1395,6 +1404,10 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
         35 if include_vel else 0
     ) + (29 if include_prev else 0)
     expected_motion_condition_dim = 62 if with_base else 58
+    if use_joints_condition:
+        from ohm.distill.dp3.joints_condition import validate_joints_options
+        validate_joints_options(with_base, include_vel, include_prev)
+        expected_proprio_dim, expected_motion_condition_dim = 100, 65
     configured_proprio_dim = _shape_first_dim(cfg, "policy.shape_meta.obs.proprio")
     configured_motion_condition_dim = _shape_first_dim(
         cfg, "policy.shape_meta.cond.motion_condition"
@@ -1450,9 +1463,8 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
         "cyan",
     )
 
-    uses_actual_condition = bool(
-        student_metadata.get("use_actual_object_condition", False)
-    )
+    from ohm.distill.dp3.joints_condition import actual_condition_from_metadata
+    uses_actual_condition = actual_condition_from_metadata(student_metadata)
     object_condition_timestep_offset = int(
         student_metadata.get(
             "actual_condition_timestep_offset",

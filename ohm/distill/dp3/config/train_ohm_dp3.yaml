@@ -7,11 +7,11 @@ task_name: ${task.name}
 shape_meta: ${task.shape_meta}
 exp_name: ohm_dp3_distill
 
-horizon: 12
+horizon: 8
 n_obs_steps: 2
 n_action_steps: 1
 n_prio_steps: 6  # Independent cheap history, ending at the same current t.
-future_cond_offsets: [12, 24]
+future_cond_offsets: [10, 20]
 message: ""
 # future_cond_offsets: [12, 17, 22, 27]
 # Stored in the checkpoint and consumed by the DAgGER/eval simulator launchers.

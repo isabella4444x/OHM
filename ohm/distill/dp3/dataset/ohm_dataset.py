@@ -78,6 +78,8 @@ class OHMDP3Dataset(BaseDataset):
         expected_include_prev: bool | None = None,
         expected_actual_condition_timestep_offset: int | None = None,
         expected_object_condition_frame_timestep_offset: int | None = None,
+        expected_use_joints_condition: bool = False,
+        expected_use_actual_condition: bool | None = None,
     ) -> None:
         self.horizon = int(horizon)
         self.pad_before = int(pad_before)
@@ -129,6 +131,8 @@ class OHMDP3Dataset(BaseDataset):
         self.use_synthetic_robot_pointcloud = bool(use_synthetic_robot_pointcloud)
         self.use_observation_pointcloud = bool(use_observation_pointcloud)
         self.use_depth = bool(use_depth)
+        self.use_joints_condition = bool(expected_use_joints_condition)
+        self.use_actual_condition = expected_use_actual_condition
         if self.use_synthetic_robot_pointcloud and not self.use_observation_pointcloud:
             raise ValueError(
                 "Synthetic robot PC cannot be enabled when observation PC is disabled"
@@ -155,6 +159,9 @@ class OHMDP3Dataset(BaseDataset):
         )
         if self.relative_pose_to_base and not self.with_base:
             raise ValueError("expected_relative_pose_to_base=True requires expected_with_base=True")
+        if self.use_joints_condition:
+            from ohm.distill.dp3.joints_condition import validate_joints_options
+            validate_joints_options(self.with_base, self.include_vel, self.include_prev)
 
         shards = _resolve_shards(shard_pattern)
         self._validate_dataset_contract(
@@ -173,6 +180,8 @@ class OHMDP3Dataset(BaseDataset):
             self.include_prev,
             expected_actual_condition_timestep_offset,
             expected_object_condition_frame_timestep_offset,
+            self.use_joints_condition,
+            expected_use_actual_condition,
         )
         cache_base = Path(cache_dir).expanduser() if cache_dir else shards[0].parent / ".ohm_dp3_cache"
         signature = json.dumps(
@@ -199,6 +208,8 @@ class OHMDP3Dataset(BaseDataset):
             + (29 if self.include_prev else 0),
         )
         expected_motion_shape = (62 if self.with_base else 58,)
+        if self.use_joints_condition:
+            expected_proprio_shape, expected_motion_shape = (100,), (65,)
         if self.with_base is not None and self.contract["proprio"] != expected_proprio_shape:
             raise ValueError(
                 "Processed proprio shape does not match base-pose contract: "
@@ -249,6 +260,8 @@ class OHMDP3Dataset(BaseDataset):
         expected_include_prev: bool | None,
         expected_actual_condition_timestep_offset: int | None,
         expected_object_condition_frame_timestep_offset: int | None,
+        expected_use_joints_condition: bool = False,
+        expected_use_actual_condition: bool | None = None,
     ) -> None:
         if (
             expected_use_delta_action is None
@@ -265,6 +278,8 @@ class OHMDP3Dataset(BaseDataset):
             and expected_include_prev is None
             and expected_actual_condition_timestep_offset is None
             and expected_object_condition_frame_timestep_offset is None
+            and not expected_use_joints_condition
+            and expected_use_actual_condition is None
         ):
             return
         for shard in shards:
@@ -384,6 +399,18 @@ class OHMDP3Dataset(BaseDataset):
                         f"{expected_delta_contract}. Reprocess the raw rollouts."
                     )
             actual_with_base = bool(metadata.get("with_base", False))
+            from ohm.distill.dp3.joints_condition import JOINTS_CONDITION_VERSION
+            actual_joints = bool(metadata.get("use_joints_condition", False))
+            if actual_joints != expected_use_joints_condition:
+                raise ValueError(f"Joint-condition layout mismatch in {shard}: "
+                                 f"dataset={actual_joints}, config={expected_use_joints_condition}")
+            if actual_joints and (
+                metadata.get("joints_condition_version") != JOINTS_CONDITION_VERSION
+                or metadata.get("motion_condition_timestep_offset") != 0
+            ):
+                raise ValueError(f"Invalid joint-condition version/time alignment in {shard}")
+            if expected_use_actual_condition is not None and bool(metadata.get("use_actual_condition", False)) != expected_use_actual_condition:
+                raise ValueError(f"Actual/reference joint-condition source mismatch in {shard}")
             actual_relative = bool(metadata.get("relative_pose_to_base", False))
             actual_pc_frame = metadata.get("pc_frame")
             actual_include_vel = bool(metadata.get("include_vel", False))
@@ -501,7 +528,7 @@ class OHMDP3Dataset(BaseDataset):
                     f"config include_prev={expected_include_prev}, but {shard} declares "
                     f"include_prev={actual_include_prev}. Reprocess the data."
                 )
-            if expected_relative_pose_to_base:
+            if expected_relative_pose_to_base and not actual_joints:
                 if actual_motion_remaining_frame != "torso":
                     raise ValueError(
                         "Training motion-condition frame mismatch: "

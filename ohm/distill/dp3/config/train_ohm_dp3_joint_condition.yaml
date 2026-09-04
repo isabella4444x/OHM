@@ -1,0 +1,25 @@
+defaults:
+  - train_ohm_dp3
+  - override /task: ohm_processed_joints
+  - _self_
+
+name: train_ohm_dp3_joint_condition
+exp_name: ohm_dp3_joint_condition
+use_joints_condition: ${task.use_joints_condition}
+use_actual_condition: ${task.use_actual_condition}
+horizon: 8
+n_obs_steps: 2
+n_prio_steps: 2
+n_action_steps: 1
+future_cond_offsets: [10, 20]
+policy:
+  use_joints_condition: ${task.use_joints_condition}
+augmentation:
+  # The old Cartesian/quaternion augmentation does not apply to joint scalars.
+  augment_motion_condition: false
+  augment_proprio: false
+  augment_left_right_mirror: false
+  mask_motion_condition_fingers: false
+  mask_inactive_hand: false
+training:
+  resume: false

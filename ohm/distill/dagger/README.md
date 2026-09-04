@@ -10,13 +10,13 @@ Inference always gives the student the reference motion condition (randomized
 and augmented during collection when configured, deterministic during eval).
 Saved training supervision has two explicit contracts:
 
-- With `use_actual_object_condition: true`, rollout inference still uses the
+- With `use_actual_condition: true`, rollout inference still uses the
   reference/motion condition. Only the condition written to training replay is
   replaced by the actual object state at `t+1` relative to the actual pelvis
   at `t+1`; the target is the action actually executed at `t`. This matches
   Vid2Dex hindsight relabeling: the saved action is the one that produced the
   saved post-step object condition.
-- With `use_actual_object_condition: false`, the saved condition remains the
+- With `use_actual_condition: false`, the saved condition remains the
   reference condition and every target is the expert action queried at that
   state. This retains the standard DAgger expert-correction path and is the
   default Stage-1 contract.
@@ -27,12 +27,12 @@ BC student. Stage 2 must explicitly load the desired Stage-1 checkpoint:
 
 ```bash
 # Stage 1: reference/motion condition -> RL expert action label
-STUDENT_CHECKPOINT="" USE_ACTUAL_OBJECT_CONDITION=False \
+STUDENT_CHECKPOINT="" USE_ACTUAL_CONDITION=False \
   bash scripts/dagger/run_dagger_multi.sh
 
 # Stage 2: actual/hindsight condition -> executed action label
 STUDENT_CHECKPOINT=/path/to/stage1/checkpoints/latest.ckpt \
-  USE_ACTUAL_OBJECT_CONDITION=True \
+  USE_ACTUAL_CONDITION=True \
   bash scripts/dagger/run_dagger_multi.sh
 ```
 

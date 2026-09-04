@@ -40,7 +40,10 @@ class DAggerConfig:
     # evaluation, and every visited state is supervised by the RL expert.
     # Stage 2 is enabled manually after loading a trained student checkpoint;
     # it stores actual/hindsight object conditions with executed-action labels.
-    use_actual_object_condition: bool = False
+    use_actual_condition: bool = False
+    # In joint-layout students this same switch also saves actual base/q/qvel
+    # as the robot condition. Proprio is always actual. Reference-only clean
+    # teacher anchors are preserved. Online inference never sees future actuals.
 
     # ``pure_student`` visits student-policy states. It receives expert targets
     # with reference conditions and its own executed targets with hindsight

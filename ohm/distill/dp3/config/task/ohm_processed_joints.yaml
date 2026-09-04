@@ -1,0 +1,28 @@
+defaults:
+  - ohm_processed_dynamics
+  - _self_
+
+name: ohm_processed_joints
+task_name: ${task.name}
+use_joints_condition: true
+# Controls the offline hindsight source; online policy inference always uses
+# reference trajectories. DAgger's use_actual_condition controls its own labels.
+use_actual_condition: true
+with_base: true
+include_vel: true
+include_prev: true
+motion_condition_remaining_coordinate_frame: "${eval:\"'joint_local' if ${task.use_joints_condition} else ('torso' if ${task.relative_pose_to_base} else 'ego_camera')\"}"
+shape_meta:
+  obs:
+    proprio:
+      shape: ["${eval:'100 if ${task.use_joints_condition} else 128'}"]
+  cond:
+    motion_condition:
+      shape: ["${eval:'65 if ${task.use_joints_condition} else 62'}"]
+dataset:
+  expected_use_joints_condition: ${task.use_joints_condition}
+  expected_use_actual_condition: ${task.use_actual_condition}
+  expected_actual_condition_timestep_offset: "${eval:'1 if ${task.use_actual_condition} else 0'}"
+  expected_object_condition_frame_timestep_offset: "${eval:'1 if ${task.use_actual_condition} else 0'}"
+actual_condition_timestep_offset: "${eval:'1 if ${task.use_actual_condition} else 0'}"
+object_condition_frame_timestep_offset: "${eval:'1 if ${task.use_actual_condition} else 0'}"
