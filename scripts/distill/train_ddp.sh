@@ -18,6 +18,7 @@ fi
 
 NUM_GPUS="${NUM_GPUS:-1}"
 MIXED_PRECISION="${MIXED_PRECISION:-no}"
+# Select the config manually; USE_PC/USE_DEPTH never switch it.
 CONFIG_NAME="${CONFIG_NAME:-train_ohm_dp3}"
 WANDB_MODE="${WANDB_MODE:-online}"
 WANDB_PROJECT="${WANDB_PROJECT:-ohm_dp3}"
@@ -49,8 +50,8 @@ case "${USE_DELTA_ACTION,,}" in
   *) echo "USE_DELTA_ACTION must be true/false or 1/0" >&2; exit 2 ;;
 esac
 case "${USE_DEPTH,,}" in
-  true|1|yes|y|on) USE_DEPTH_HYDRA=true; DEPTH_SUFFIX=_depth ;;
-  false|0|no|n|off) USE_DEPTH_HYDRA=false; DEPTH_SUFFIX= ;;
+  true|1|yes|y|on) USE_DEPTH_HYDRA=true ;;
+  false|0|no|n|off) USE_DEPTH_HYDRA=false ;;
   *) echo "USE_DEPTH must be true/false or 1/0" >&2; exit 2 ;;
 esac
 case "${USE_PC,,}" in
@@ -125,10 +126,26 @@ if [[ "$RELATIVE_POSE_TO_BASE_HYDRA" == true && "$WITH_BASE_HYDRA" != true ]]; t
   echo "RELATIVE_POSE_TO_BASE=True requires WITH_BASE=True" >&2
   exit 2
 fi
-DEFAULT_DATASET_NAME="${DEFAULT_DATASET_NAME}${DEPTH_SUFFIX}"
+# This processed tar already contains PC and depth. Selecting model inputs
+# must not rename it or append another '_depth' suffix.
 DATASET_NAME="${DATASET_NAME:-$DEFAULT_DATASET_NAME}"
 export OHM_DP3_DATA="${OHM_DP3_DATA:-$PROJECT_ROOT/data/collect/processed/$DATASET_NAME/data.tar}"
 export OHM_DP3_CACHE="${OHM_DP3_CACHE:-$PROJECT_ROOT/data/collect/processed/.ohm_dp3_cache_${DATASET_NAME}}"
+
+# Fail before model/GPU initialization, with the original data-path error.
+python - "$OHM_DP3_DATA" <<'PY'
+import glob
+import os
+import sys
+
+pattern = os.path.expanduser(sys.argv[1])
+if not any(os.path.isfile(path) for path in glob.glob(pattern)):
+    raise SystemExit(
+        f"No processed data tar matched: {pattern}\n"
+        "Set DATASET_NAME or OHM_DP3_DATA to an existing processed dataset. "
+        "USE_PC/USE_DEPTH select inputs from that same tar."
+    )
+PY
 
 echo "Dataset name: $DATASET_NAME"
 echo "OHM DP3 data: $OHM_DP3_DATA"
