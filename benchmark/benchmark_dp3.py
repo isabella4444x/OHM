@@ -8,7 +8,7 @@ No shell script or external evaluator process is invoked.
 /root/.holosoma_deps/miniconda3/envs/hssim/bin/python \
   benchmark/benchmark_dp3.py run \
   --manifest benchmark/benchmark_manifest.json \
-  --output-dir results/benchmark/0901_pure_distill \
+  --output-dir results/benchmark/0904_pure_dp3_h12_o6_f2 \
   --gpus 0 \
   --num-workers 2 \
   --video \
@@ -713,27 +713,36 @@ def _build_policy_state(
         include_prev=include_prev,
     )
 
-    if pc_frame == "base":
-        robot_pos_pc, robot_quat_pc = transform_poses_to_base_heading(
-            channels["robot_body_pos_w"],
-            channels["robot_body_quat_w"],
-            actual_base_position,
-            actual_base_quaternion,
-        )
-    else:
-        robot_pos_pc, robot_quat_pc = transform_poses_to_camera(
-            channels["robot_body_pos_w"],
-            channels["robot_body_quat_w"],
-            camera_pose_np,
-        )
-    robot_pc = build_robot_pointcloud(
-        _as_object_pose(robot_pos_pc, robot_quat_pc),
-        metadata["body_names"],
-        robot_pointcloud_path,
-        templates,
-        sample_count=int(cfg.policy.shape_meta.obs.synthetic_robot_pointcloud.shape[0]),
-        mode=robot_pointcloud_mode,
+    use_robot_pc = (
+        bool(getattr(cfg.policy, "use_observation_pointcloud", True))
+        and bool(getattr(cfg.policy, "use_synthetic_robot_pointcloud", True))
+        and "synthetic_robot_pointcloud" in cfg.policy.shape_meta.obs
     )
+    # Retain a zero-width history placeholder for legacy rollout plumbing;
+    # DP3 drops this disabled source before normalization.
+    robot_pc = np.zeros((env.num_envs, 0, 3), dtype=np.float32)
+    if use_robot_pc:
+        if pc_frame == "base":
+            robot_pos_pc, robot_quat_pc = transform_poses_to_base_heading(
+                channels["robot_body_pos_w"],
+                channels["robot_body_quat_w"],
+                actual_base_position,
+                actual_base_quaternion,
+            )
+        else:
+            robot_pos_pc, robot_quat_pc = transform_poses_to_camera(
+                channels["robot_body_pos_w"],
+                channels["robot_body_quat_w"],
+                camera_pose_np,
+            )
+        robot_pc = build_robot_pointcloud(
+            _as_object_pose(robot_pos_pc, robot_quat_pc),
+            metadata["body_names"],
+            robot_pointcloud_path,
+            templates,
+            sample_count=int(cfg.policy.shape_meta.obs.synthetic_robot_pointcloud.shape[0]),
+            mode=robot_pointcloud_mode,
+        )
 
     policy_obs = {
         "proprio": torch.as_tensor(proprio, device=device, dtype=torch.float32),

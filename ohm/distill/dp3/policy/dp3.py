@@ -252,6 +252,32 @@ class DP3(BasePolicy):
         return trajectory
 
 
+    def _normalize_observations(
+        self, obs_dict: Dict[str, torch.Tensor]
+    ) -> Dict[str, torch.Tensor]:
+        """Normalize only enabled observation sources, before encoding.
+
+        Online adapters can provide a superset of the offline dataset fields.
+        Disabled sources need no checkpoint normalizer and must not be looked
+        up there. Keep enabled sources strict: missing data/stats are errors.
+        """
+        enabled = {
+            "observation_pointcloud": self.obs_encoder.use_observation_pointcloud,
+            "synthetic_robot_pointcloud": self.obs_encoder.use_robot_pc,
+            "depth_image": self.obs_encoder.use_depth,
+        }
+        required = {"proprio"} | {key for key, active in enabled.items() if active}
+        if self.obs_encoder.sequence_onehot_dim > 0:
+            required.add("sequence_onehot")
+        missing = required.difference(obs_dict)
+        if missing:
+            raise KeyError(f"Missing enabled DP3 observation inputs: {sorted(missing)}")
+        selected = {
+            key: value for key, value in obs_dict.items()
+            if enabled.get(key, True)
+        }
+        return self.normalizer.normalize(selected)
+
     def predict_action(
         self,
         obs_dict: Dict[str, torch.Tensor],
@@ -266,7 +292,7 @@ class DP3(BasePolicy):
             result dict with "action" key
         """
         # Normalize inputs
-        nobs = self.normalizer.normalize(obs_dict)
+        nobs = self._normalize_observations(obs_dict)
         ncond = self.normalizer.normalize(cond_dict)
         nfuture = self.normalizer.normalize(future_cond_dict) if future_cond_dict is not None else None
         
@@ -334,7 +360,7 @@ class DP3(BasePolicy):
         """Compute diffusion loss with obs as global_cond and cond as local_cond."""
         batch = self._augment_batch(batch)
         # Normalize inputs
-        nobs = self.normalizer.normalize(batch['obs'])
+        nobs = self._normalize_observations(batch['obs'])
         ncond = self.normalizer.normalize(batch['cond'])
         nfuture = self.normalizer.normalize(batch['future_cond']) if 'future_cond' in batch else None
         nactions = self.normalizer['action'].normalize(batch['action'])
