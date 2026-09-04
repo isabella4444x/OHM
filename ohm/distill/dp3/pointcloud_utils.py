@@ -78,6 +78,36 @@ def transform_poses_to_camera(
     return pos_camera.astype(np.float32), matrix_to_quat_xyzw(rot_camera).astype(np.float32)
 
 
+def transform_poses_to_base(
+    positions_world: np.ndarray,
+    quaternions_world_xyzw: np.ndarray,
+    base_position_world: np.ndarray,
+    base_quaternion_world_xyzw: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Full body-local transform: R_base(t)^T (p(t)-p_base(t))."""
+    base_pose = np.concatenate([base_position_world, base_quaternion_world_xyzw], axis=-1)
+    return transform_poses_to_camera(positions_world, quaternions_world_xyzw, base_pose)
+
+
+def transform_points_to_base(points_world, base_position_world, base_quaternion_world_xyzw):
+    """World points to a same-time full body frame, including roll/pitch."""
+    base_pose = np.concatenate([base_position_world, base_quaternion_world_xyzw], axis=-1)
+    return transform_points_to_camera(points_world, base_pose)
+
+
+def transform_camera_points_to_base(points_camera, camera_pose_world_xyzw,
+                                    base_position_world, base_quaternion_world_xyzw):
+    """Camera points to a same-time full body frame."""
+    points = np.asarray(points_camera, dtype=np.float32)
+    pose = np.asarray(camera_pose_world_xyzw, dtype=np.float32)
+    position, rotation = pose[..., :3], quat_xyzw_to_matrix(pose[..., 3:7])
+    while position.ndim < points.ndim:
+        position = position[..., None, :]
+        rotation = rotation[..., None, :, :]
+    world = np.einsum("...ij,...j->...i", rotation, points) + position
+    return transform_points_to_base(world, base_position_world, base_quaternion_world_xyzw)
+
+
 def heading_rotation_from_quat_xyzw(quaternion_xyzw: np.ndarray) -> np.ndarray:
     """Return the yaw-only local-to-world rotation represented by a base pose."""
     base_rotation = quat_xyzw_to_matrix(quaternion_xyzw)
@@ -427,8 +457,17 @@ def build_condition_pointcloud(
     object_mesh_paths: Sequence[str],
     templates: TemplateLibrary,
     sample_count: int | None = None,
+    object_scales: np.ndarray | None = None,
 ) -> np.ndarray:
     poses = np.asarray(object_poses_cam, dtype=np.float32)
+    # Scale in the object's local axes, never camera/base axes. Broadcast
+    # static episode [O,3] or online [E,O,3] across leading pose dimensions.
+    scales = np.ones((*poses.shape[:-1], 3), dtype=np.float32)
+    if object_scales is not None:
+        value = np.asarray(object_scales, dtype=np.float32)
+        if not np.isfinite(value).all() or (value <= 0).any():
+            raise ValueError("Object scales must be finite and positive")
+        scales = np.broadcast_to(value, scales.shape)
     clouds = []
     if sample_count is None:
         quotas: list[int | None] = [None] * len(object_mesh_paths)
@@ -444,7 +483,8 @@ def build_condition_pointcloud(
             else templates.get_sampled_object_template(path, quota)
         )
         rotation = quat_xyzw_to_matrix(poses[..., index, 3:7])
-        clouds.append(np.einsum("...ij,nj->...ni", rotation, template) + poses[..., index, None, :3])
+        scaled_template = template * scales[..., index, None, :]
+        clouds.append(np.einsum("...ij,...nj->...ni", rotation, scaled_template) + poses[..., index, None, :3])
     combined = np.concatenate(clouds, axis=-2) if clouds else np.zeros((*poses.shape[:-2], 0, 3), np.float32)
     if sample_count is not None and combined.shape[-2] != sample_count:
         raise RuntimeError(

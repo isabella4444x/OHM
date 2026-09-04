@@ -150,9 +150,9 @@ case "${RANDOMIZE_TRAJECTORY,,}" in
   false|0|no|n|off) ;;
   *) echo "RANDOMIZE_TRAJECTORY must be true/false or 1/0" >&2; exit 2 ;;
 esac
-DATASET_NAME="${DATASET_NAME:-test_sub7_8_largebox_10trajs_multi_w_hands_contact_traj_dr_dynamics_d435_213x120_norm2m}"
+DATASET_NAME="${DATASET_NAME:-sub7_8_largebox_torso_0904}"
 OUTPUT_DIR="${OUTPUT_DIR:-data/collect/raw/$DATASET_NAME}"
-TOTAL_STEPS="${TOTAL_STEPS:-8000}"
+TOTAL_STEPS="${TOTAL_STEPS:-80000}"
 MAX_SIM_STEPS="${MAX_SIM_STEPS:-}"
 NUM_ENVS="${NUM_ENVS:-50}"
 HEADLESS="${HEADLESS:-True}"

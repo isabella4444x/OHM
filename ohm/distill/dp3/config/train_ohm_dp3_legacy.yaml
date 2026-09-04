@@ -10,6 +10,7 @@ exp_name: ohm_dp3_distill
 horizon: 8
 n_obs_steps: 2
 n_action_steps: 1
+n_prio_steps: 2  # Independent cheap history, ending at the same current t.
 future_cond_offsets: [10, 20]
 message: "" # optional suffix to distinguish runs in wandb
 
@@ -47,6 +48,7 @@ policy:
   shape_meta: ${shape_meta}
   horizon: ${horizon}
   n_obs_steps: ${n_obs_steps}
+  n_prio_steps: ${n_prio_steps}
   n_action_steps: ${n_action_steps}
   future_cond_offsets: ${future_cond_offsets}
   condition_type: film

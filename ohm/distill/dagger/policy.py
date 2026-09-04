@@ -140,6 +140,8 @@ def load_student(
         cfg = compose_student_config(config_name, config_overrides)
 
     OmegaConf.set_struct(cfg, False)
+    from ohm.distill.dp3.base_frame import validate_student_base_frame
+    validate_student_base_frame(cfg)
     model = hydra.utils.instantiate(cfg.policy)
     if payload is not None:
         state_dicts = payload.get("state_dicts", {})

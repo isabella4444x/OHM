@@ -25,6 +25,7 @@ import ohm.rl.config_values.logger as logger_values
 from ohm.rl.agents.base_algo.base_algo import BaseAlgo
 from ohm.collect.play_collect_data import CollectionConfig
 from ohm.collect.schema import RawRolloutEpisode, RolloutTarWriter
+from ohm.collect.object_scale import simulator_object_scales
 from ohm.distill.dp3.depth_utils import (
     DEFAULT_DEPTH_CROP,
     DEFAULT_DEPTH_NORMALIZATION_MAX_M,
@@ -295,6 +296,8 @@ def _collect_step_channels(
     _add_tensor(channels, 'object_root_state', object_root_state, num_envs)
     _add_tensor(channels, 'robot_joint_pos', getattr(sim, 'dof_pos', None), num_envs)
     _add_tensor(channels, 'robot_joint_vel', getattr(sim, 'dof_vel', None), num_envs)
+    from ohm.distill.dp3.base_frame import simulator_torso_ang_vel_w
+    _add_tensor(channels, 'robot_torso_ang_vel_w', simulator_torso_ang_vel_w(sim), num_envs)
     _add_tensor(channels, 'robot_root_state', getattr(sim, 'robot_root_states', None), num_envs)
     _add_tensor(channels, 'robot_body_pos_w', getattr(sim, '_rigid_body_pos', None), num_envs)
     _add_tensor(channels, 'robot_body_quat_w', getattr(sim, '_rigid_body_rot', None), num_envs)
@@ -725,6 +728,7 @@ def _flush_episode(
     reference_motion_length: int | None = None,
     reference_motion_end: int | None = None,
     anonymize_source_routing: bool = False,
+    object_scales: np.ndarray | None = None,
 ) -> tuple[int, int, int]:
     buffer = buffers[env_id]
     length = len(buffer.get('action', []))
@@ -772,6 +776,9 @@ def _flush_episode(
             'required_min_length': required_length,
             'completion_ratio': length / remaining_motion_length,
         }
+        if object_scales is not None:
+            episode_metadata['object_scale'] = np.asarray(object_scales[env_id]).tolist()
+            episode_metadata['object_scale_frame'] = 'object_local_xyz_before_pose'
         if anonymize_source_routing:
             episode_metadata.pop('collection_round', None)
             episode_metadata['traj_id'] = episode_index
@@ -1047,6 +1054,8 @@ def main() -> None:
             },
         }
         metadata['object_mesh_paths'] = _object_mesh_paths(env)
+        object_scales = simulator_object_scales(env)
+        metadata['randomize_object_scale'] = bool(config.simulator.config.randomize_object_scale)
         joint_control_term = (
             env.action_manager.get_term('joint_control')
             if hasattr(env.action_manager, 'get_term')
@@ -1400,6 +1409,7 @@ def main() -> None:
                     episode_count,
                     pc_cfg.min_len_ratio,
                     reason=round_end_reasons[env_id] or 'done',
+                    object_scales=object_scales,
                     output_dir=output_dir,
                     pc_cfg=pc_cfg,
                     reference_motion_length=(
@@ -1537,6 +1547,7 @@ def main() -> None:
                     episode_count,
                     pc_cfg.min_len_ratio,
                     reason=round_end_reasons[env_id] or 'partial',
+                    object_scales=object_scales,
                     output_dir=output_dir,
                     pc_cfg=pc_cfg,
                     reference_motion_length=(

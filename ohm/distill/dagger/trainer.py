@@ -105,6 +105,7 @@ class DAggerTrainer:
 
         self.horizon = int(student_cfg.horizon)
         self.n_obs_steps = int(student_cfg.n_obs_steps)
+        self.n_prio_steps = int(student_cfg.get("n_prio_steps", self.n_obs_steps))
         self.n_action_steps = int(student_cfg.n_action_steps)
         self.future_cond_offsets = tuple(
             int(value) for value in (student_cfg.get("future_cond_offsets", []) or [])
@@ -216,6 +217,10 @@ class DAggerTrainer:
                 "expert_action": np.clip(actions, *self.action_clip),
                 "action_loss_mask": mask,
             }
+            if bool(getattr(self.student_cfg.policy, "use_depth", False)):
+                if "depth_image" not in source:
+                    raise ValueError("Depth student requires depth_image in BC prefill data")
+                episode["depth_image"] = source["depth_image"]
             added += self.replay.add_episode(episode, provenance="offline")
             added_episodes += 1
         del dataset
@@ -390,7 +395,7 @@ class DAggerTrainer:
         )
         obs_history = {
             key: value.unsqueeze(1)
-            .expand(-1, self.n_obs_steps, *value.shape[1:])
+            .expand(-1, self.n_prio_steps if key in {"proprio", "sequence_onehot"} else self.n_obs_steps, *value.shape[1:])
             .clone()
             for key, value in initial_obs.items()
         }
@@ -642,7 +647,7 @@ class DAggerTrainer:
                 for key, value in reset_obs.items():
                     obs_history[key][finished_ids] = value[finished_ids].unsqueeze(
                         1
-                    ).expand(-1, self.n_obs_steps, *value.shape[1:])
+                    ).expand(-1, self.n_prio_steps if key in {"proprio", "sequence_onehot"} else self.n_obs_steps, *value.shape[1:])
 
             sim_steps += 1
             pbar.update(1)
@@ -897,7 +902,7 @@ class DAggerTrainer:
             )
             obs_history = {
                 key: value.unsqueeze(1)
-                .expand(-1, self.n_obs_steps, *value.shape[1:])
+                .expand(-1, self.n_prio_steps if key in {"proprio", "sequence_onehot"} else self.n_obs_steps, *value.shape[1:])
                 .clone()
                 for key, value in initial_obs.items()
             }
@@ -1374,6 +1379,7 @@ class DAggerTrainer:
                 this_batch_size,
                 horizon=self.horizon,
                 n_obs_steps=self.n_obs_steps,
+                n_prio_steps=self.n_prio_steps,
                 n_action_steps=self.n_action_steps,
                 future_cond_offsets=self.future_cond_offsets,
                 action_clip=self.action_clip,
@@ -1504,7 +1510,7 @@ class DAggerTrainer:
             build_conditions=False,
         )
         obs_history = {
-            key: value.unsqueeze(1).expand(-1, self.n_obs_steps, *value.shape[1:]).clone()
+            key: value.unsqueeze(1).expand(-1, self.n_prio_steps if key in {"proprio", "sequence_onehot"} else self.n_obs_steps, *value.shape[1:]).clone()
             for key, value in initial_obs.items()
         }
 
@@ -1728,7 +1734,7 @@ class DAggerTrainer:
                 )
                 for key, value in reset_obs.items():
                     obs_history[key][completed_ids] = value[completed_ids].unsqueeze(1).expand(
-                        -1, self.n_obs_steps, *value.shape[1:]
+                        -1, self.n_prio_steps if key in {"proprio", "sequence_onehot"} else self.n_obs_steps, *value.shape[1:]
                     )
 
                 recorder = getattr(getattr(env, "simulator", None), "video_recorder", None)

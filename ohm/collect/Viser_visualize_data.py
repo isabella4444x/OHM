@@ -107,6 +107,12 @@ def _visualize_pointcloud(
         points = _camera_points_to_env(points, sensor_pose)
         points[..., :2] -= xy_offset[:2]
         return points
+    if coordinate_frame == "torso":
+        if base_pose is None:
+            raise KeyError("torso point cloud requires a base pose")
+        points = _camera_points_to_env(points, base_pose)
+        points[..., :2] -= xy_offset[:2]
+        return points
     if coordinate_frame == "pelvis_heading":
         if base_pose is None:
             raise ValueError(
@@ -184,6 +190,9 @@ def _base_pose_for_frame(
                 axis=0,
             ).astype(np.float32)
 
+    if base_name == "torso_link":
+        # The articulation root is pelvis; it cannot stand in for torso.
+        return None
     root_state = channels.get("robot_root_state")
     if root_state is not None and root_state.shape[-1] >= 7:
         return np.asarray(root_state[frame, :7], dtype=np.float32)

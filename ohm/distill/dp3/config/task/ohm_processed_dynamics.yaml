@@ -9,14 +9,16 @@ depth_crop: [2, 2, 2, 2]
 depth_normalization_max_m: 2.0
 depth_coordinate_frame: ego_camera_projective_x_forward
 with_base: true
+base_body_name: torso_link
+base_frame_convention: torso_full_v1
 relative_pose_to_base: true
 pc_frame: cam
 include_vel: true
 include_prev: true
-condition_pointcloud_coordinate_frame: "${eval:\"'pelvis_heading' if '${task.pc_frame}' == 'base' else 'ego_camera'\"}"
+condition_pointcloud_coordinate_frame: "${eval:\"'torso' if '${task.pc_frame}' == 'base' else 'ego_camera'\"}"
 actual_condition_timestep_offset: 1
 object_condition_frame_timestep_offset: 1
-motion_condition_remaining_coordinate_frame: "${eval:\"'pelvis_heading' if ${task.relative_pose_to_base} else 'ego_camera'\"}"
+motion_condition_remaining_coordinate_frame: "${eval:\"'torso' if ${task.relative_pose_to_base} else 'ego_camera'\"}"
 
 shape_meta:
   obs:
@@ -51,6 +53,7 @@ dataset:
   cache_dir: ${oc.env:OHM_DP3_CACHE,/home/salty/OHM/data/collect/processed/.ohm_dp3_cache}
   horizon: ${horizon}
   n_obs_steps: ${n_obs_steps}
+  n_prio_steps: ${oc.select:n_prio_steps,${n_obs_steps}}
   pad_before: ${eval:'${n_obs_steps}-1'}
   pad_after: ${eval:'${n_action_steps}-1'}
   future_cond_offsets: ${future_cond_offsets}

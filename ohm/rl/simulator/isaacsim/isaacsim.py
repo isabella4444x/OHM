@@ -581,6 +581,7 @@ class IsaacSim(BaseSimulator):
                     dtype=torch.float32,
                     device=self.device,
                 )
+                self.object_scale_paths = list(object_paths)
                 logger.info(
                     "Applied per-body object/terrain XYZ scales: min={} max={} samples={}",
                     self.object_scale_factors.amin(dim=0).tolist(),

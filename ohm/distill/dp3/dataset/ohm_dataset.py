@@ -52,6 +52,7 @@ class OHMDP3Dataset(BaseDataset):
         pad_after: int,
         future_cond_offsets: Sequence[int] | None = None,
         n_obs_steps: int = 2,
+        n_prio_steps: int | None = None,
         n_action_steps: int = 1,
         temporal_stride: int = 1,
         cover_valid_action_chunks: bool = False,
@@ -82,6 +83,7 @@ class OHMDP3Dataset(BaseDataset):
         self.pad_before = int(pad_before)
         self.pad_after = int(pad_after)
         self.n_obs_steps = int(n_obs_steps)
+        self.n_prio_steps = self.n_obs_steps if n_prio_steps is None else int(n_prio_steps)
         self.n_action_steps = int(n_action_steps)
         self.temporal_stride = int(temporal_stride)
         self.action_start_index = (self.n_obs_steps - 1) * self.temporal_stride
@@ -95,11 +97,12 @@ class OHMDP3Dataset(BaseDataset):
         if (
             self.horizon < 1
             or self.n_obs_steps < 1
+            or self.n_prio_steps < 1
             or self.n_action_steps < 1
             or self.temporal_stride < 1
         ):
             raise ValueError(
-                "horizon, n_obs_steps, n_action_steps and temporal_stride must be positive"
+                "horizon, n_obs_steps, n_prio_steps, n_action_steps and temporal_stride must be positive"
             )
         if any(v < 0 for v in self.future_cond_offsets):
             raise ValueError("future_cond_offsets must be non-negative")
@@ -385,6 +388,13 @@ class OHMDP3Dataset(BaseDataset):
             actual_pc_frame = metadata.get("pc_frame")
             actual_include_vel = bool(metadata.get("include_vel", False))
             actual_include_prev = bool(metadata.get("include_prev", False))
+            if actual_with_base or actual_relative or actual_include_vel or actual_pc_frame == "base":
+                if metadata.get("base_frame_convention") != "torso_full_v1" or metadata.get("base_body_name") != "torso_link":
+                    raise ValueError(
+                        f"{shard} uses an old/unspecified base frame. Expected torso_full_v1 "
+                        "(torso_link, full rotation). Reprocess; include_vel additionally "
+                        "requires collected robot_torso_ang_vel_w. Do not relabel old data."
+                    )
             actual_condition_pc_frame = metadata.get(
                 "condition_pointcloud_coordinate_frame",
                 "ego_camera",
@@ -413,7 +423,7 @@ class OHMDP3Dataset(BaseDataset):
                         f"pc_frame={actual_pc_frame!r}. Reprocess the data."
                     )
                 expected_coordinate_frame = (
-                    "pelvis_heading" if expected_pc_frame == "base" else "ego_camera"
+                    "torso" if expected_pc_frame == "base" else "ego_camera"
                 )
                 if actual_condition_pc_frame != expected_coordinate_frame:
                     raise ValueError(
@@ -492,11 +502,11 @@ class OHMDP3Dataset(BaseDataset):
                     f"include_prev={actual_include_prev}. Reprocess the data."
                 )
             if expected_relative_pose_to_base:
-                if actual_motion_remaining_frame != "pelvis_heading":
+                if actual_motion_remaining_frame != "torso":
                     raise ValueError(
                         "Training motion-condition frame mismatch: "
                         "relative_pose_to_base=True requires remaining tracked-body "
-                        "positions in pelvis_heading, but "
+                        "positions in torso, but "
                         f"{shard} declares {actual_motion_remaining_frame!r}. "
                         "Reprocess the data."
                     )
@@ -579,6 +589,13 @@ class OHMDP3Dataset(BaseDataset):
         seq_idx = np.clip(raw_seq_idx, 0, length - 1)
         raw_obs_idx = start + np.arange(self.n_obs_steps) * self.temporal_stride
         obs_idx = np.clip(raw_obs_idx, 0, length - 1)
+        # Both histories end at the same current step. Extra cheap history
+        # extends backwards without shifting the action/condition window.
+        prio_idx = np.clip(
+            start + self.action_start_index
+            + (np.arange(self.n_prio_steps) - self.n_prio_steps + 1) * self.temporal_stride,
+            0, length - 1,
+        )
         if self.cover_valid_action_chunks:
             action_loss_mask = (
                 np.asarray(episode["action_loss_mask"][seq_idx], dtype=np.float32)
@@ -593,7 +610,7 @@ class OHMDP3Dataset(BaseDataset):
             )
         data: dict = {
             "obs": {
-                "proprio": np.asarray(episode["proprio"][obs_idx], dtype=np.float32),
+                "proprio": np.asarray(episode["proprio"][prio_idx], dtype=np.float32),
             },
             "cond": {
                 "motion_condition": np.asarray(episode["motion_condition"][seq_idx], dtype=np.float32),

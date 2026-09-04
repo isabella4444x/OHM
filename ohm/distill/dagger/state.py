@@ -1,6 +1,7 @@
 """Build deployable OHM DP3 inputs during online DAgger rollouts."""
 
 from __future__ import annotations
+from ohm.collect.object_scale import simulator_object_scales
 
 from dataclasses import dataclass
 from typing import Any, Sequence
@@ -24,8 +25,8 @@ from ohm.distill.dp3.pointcloud_utils import (
     build_robot_pointcloud,
     matrix_to_quat_xyzw,
     quat_xyzw_to_matrix,
-    transform_camera_points_to_base_heading,
-    transform_poses_to_base_heading,
+    transform_camera_points_to_base,
+    transform_poses_to_base,
     transform_poses_to_camera,
 )
 from ohm.distill.dp3.depth_utils import (
@@ -218,7 +219,7 @@ def align_online_actual_object_condition(
     """Pair post-state actual-object conditions with transition rows.
 
     The online collector records the model-ready state at t before stepping
-    IsaacSim. Each recorded actual condition is expressed in the pelvis (or
+    IsaacSim. Each recorded actual condition is expressed in the torso (or
     camera) frame belonging to that same state. Shifting that field therefore
     gives transition t the Vid2Dex hindsight contract: object(t+offset)
     expressed in frame(t+offset). The final offset rows have no valid
@@ -273,8 +274,11 @@ class PolicyStateBuilder:
     """State adapter shared by DAgger collection and the deployed DP3 contract."""
 
     def __init__(self, env: Any, student_cfg: Any, contract: PointCloudContract) -> None:
+        from ohm.distill.dp3.base_frame import validate_student_base_frame
+        validate_student_base_frame(student_cfg)
         contract.validate()
         self.env = env
+        self.object_scales = simulator_object_scales(env)
         self.cfg = student_cfg
         self.contract = contract
         self.templates = TemplateLibrary()
@@ -483,6 +487,9 @@ class PolicyStateBuilder:
             "reference_body_pos_w": _numpy(_local_position(motion.body_pos_w, origins)),
             "reference_body_quat_w": _numpy(motion.body_quat_w),
         }
+        if self.include_vel:
+            from ohm.distill.dp3.base_frame import simulator_torso_ang_vel_w
+            channels["robot_torso_ang_vel_w"] = _numpy(simulator_torso_ang_vel_w(simulator))
         camera_pose_np = _numpy(camera_pose)
         metadata = _metadata(env, motion)
         body_names = [str(name) for name in metadata["body_names"]]
@@ -491,7 +498,7 @@ class PolicyStateBuilder:
         actual_base_quaternion = channels["robot_body_quat_w"][:, actual_base_index]
         if self.pc_frame == "base":
             obs_pc = torch.as_tensor(
-                transform_camera_points_to_base_heading(
+                transform_camera_points_to_base(
                     _numpy(obs_pc),
                     camera_pose_np,
                     actual_base_position,
@@ -511,7 +518,7 @@ class PolicyStateBuilder:
         )
 
         if self.pc_frame == "base":
-            robot_pos_pc, robot_quat_pc = transform_poses_to_base_heading(
+            robot_pos_pc, robot_quat_pc = transform_poses_to_base(
                 channels["robot_body_pos_w"],
                 channels["robot_body_quat_w"],
                 actual_base_position,
@@ -625,7 +632,7 @@ class PolicyStateBuilder:
                     # Diagnostic-only path. DAgGER policy inference uses the
                     # reference branch below; the collector obtains the
                     # hindsight actual PC separately and shifts it after the
-                    # rollout.  Here the actual object and actual pelvis are
+                    # rollout.  Here the actual object and actual torso are
                     # deliberately from the same current simulator state.
                     if actual_object_pos is None or actual_object_quat is None:
                         raise RuntimeError("Actual object condition was requested but no simulator object is available")
@@ -634,7 +641,7 @@ class PolicyStateBuilder:
                     object_base_pos = channels["robot_body_pos_w"][:, actual_base_index]
                     object_base_quat = channels["robot_body_quat_w"][:, actual_base_index]
                     if self.pc_frame == "base":
-                        object_pos_condition, object_quat_condition = transform_poses_to_base_heading(
+                        object_pos_condition, object_quat_condition = transform_poses_to_base(
                             object_pos,
                             object_quat,
                             object_base_pos,
@@ -651,10 +658,11 @@ class PolicyStateBuilder:
                         list(self.contract.object_pointcloud_paths),
                         self.templates,
                         sample_count=self.contract.cond_object_points,
+                        object_scales=self.object_scales,
                     )
                 else:
                     # Rollout and evaluation use an ideal reference object.
-                    # The object and its expressing pelvis/camera must both
+                    # The object and its expressing torso/camera must both
                     # come from t+offset. Motion condition remains at t.
                     object_steps = torch.minimum(
                         step_values + self.contract.object_condition_timestep_offset,
@@ -686,7 +694,7 @@ class PolicyStateBuilder:
                         if object_quat.ndim == 2:
                             object_quat = object_quat[:, None, :]
                         if self.pc_frame == "base":
-                            object_pos_condition, object_quat_condition = transform_poses_to_base_heading(
+                            object_pos_condition, object_quat_condition = transform_poses_to_base(
                                 object_pos,
                                 object_quat,
                                 object_base_pos,
@@ -710,6 +718,7 @@ class PolicyStateBuilder:
                             list(self.contract.object_pointcloud_paths),
                             self.templates,
                             sample_count=self.contract.cond_object_points,
+                            object_scales=self.object_scales,
                         )
                 terrain_pc = np.zeros(
                     (env.num_envs, self.contract.cond_terrain_points, 3),
@@ -759,7 +768,7 @@ class PolicyStateBuilder:
 
         The collector calls this once per pre-step state, stores it beside the
         transition, and later shifts the PC by ``object_condition_timestep_offset``.
-        Consequently row t receives object(t+1) in pelvis/camera(t+1). The
+        Consequently row t receives object(t+1) in torso/camera(t+1). The
         terminal tail with no valid post-state condition is dropped, matching
         Vid2Dex. Policy inference itself always uses reference conditions.
         """
@@ -780,7 +789,7 @@ class PolicyStateBuilder:
         object_quat = object_quat[:, None, :]
 
         if self.pc_frame == "base":
-            object_pos_condition, object_quat_condition = transform_poses_to_base_heading(
+            object_pos_condition, object_quat_condition = transform_poses_to_base(
                 object_pos,
                 object_quat,
                 body_pos[:, base_index],
@@ -804,6 +813,7 @@ class PolicyStateBuilder:
             list(self.contract.object_pointcloud_paths),
             self.templates,
             sample_count=self.contract.cond_object_points,
+            object_scales=self.object_scales,
         )
         terrain_pc = np.zeros(
             (env.num_envs, self.contract.cond_terrain_points, 3),

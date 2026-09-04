@@ -384,7 +384,11 @@ def _pointcloud_for_display(
             return _points_to_world(points, camera_pose)
         return points
 
-    if coordinate_frame == "pelvis_heading":
+    if coordinate_frame == "torso":
+        if base_pose is None:
+            raise KeyError(f"{field} uses torso but has no base pose")
+        env_points = _points_to_world(points, base_pose)
+    elif coordinate_frame == "pelvis_heading":
         if base_pose is None:
             raise KeyError(
                 f"{field} uses pelvis_heading but proprio_layout has no base pose"
@@ -475,7 +479,11 @@ def _pose_blocks_for_display(
         if coordinate_frame == "ego_camera":
             output[name] = _poses_to_world(pose, camera_pose) if world else pose
             continue
-        if coordinate_frame == "pelvis_heading":
+        if coordinate_frame == "torso":
+            if base_pose is None:
+                raise ValueError(f"Pose block {name!r} uses torso but has no base pose")
+            pose_env = _poses_to_world(pose, base_pose)
+        elif coordinate_frame == "pelvis_heading":
             if base_pose is None:
                 raise ValueError(
                     f"Pose block {name!r} uses pelvis_heading but layout has no base pose"

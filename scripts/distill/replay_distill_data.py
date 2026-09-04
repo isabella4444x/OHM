@@ -233,7 +233,8 @@ def _prepare_condition_pointcloud_comparison(
     )
     actual_pc = actual_pc[:length]
     actual_pc = actual_pc[:, :int(sample_metadata.get("num_object_condition_points", dataset_metadata.get("num_object_condition_points", actual_pc.shape[1])))]
-    if pc_frame == "base":
+    convention = sample_metadata.get("base_frame_convention", dataset_metadata.get("base_frame_convention"))
+    if pc_frame == "base" and convention != "torso_full_v1":
         actual_rotation = heading_rotation_from_quat_xyzw(
             condition_frame_pose[:length, 3:7]
         )

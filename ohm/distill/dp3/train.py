@@ -65,6 +65,8 @@ class TrainDP3Workspace:
     exclude_keys = tuple()
 
     def __init__(self, cfg: OmegaConf, output_dir=None):
+        from ohm.distill.dp3.base_frame import validate_student_base_frame
+        validate_student_base_frame(cfg)
         self.cfg = cfg
         self._output_dir = output_dir
         self._saving_thread = None
@@ -494,6 +496,11 @@ class TrainDP3Workspace:
             
 
     def load_payload(self, payload, exclude_keys=None, include_keys=None, **kwargs):
+        from ohm.distill.dp3.base_frame import validate_student_base_frame
+        checkpoint_cfg = payload.get("cfg", payload.get("config"))
+        if checkpoint_cfg is None:
+            raise ValueError("Checkpoint has no config to verify its base frame")
+        validate_student_base_frame(OmegaConf.create(checkpoint_cfg) if isinstance(checkpoint_cfg, dict) else checkpoint_cfg)
         if exclude_keys is None:
             exclude_keys = tuple()
         if include_keys is None:

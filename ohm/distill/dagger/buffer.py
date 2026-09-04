@@ -90,7 +90,8 @@ class DAggerReplayBuffer:
         if missing:
             raise KeyError(f"DAgger episode is missing fields: {missing}")
 
-        arrays = {field: np.asarray(episode[field], dtype=np.float32) for field in REQUIRED_FIELDS}
+        fields = (*REQUIRED_FIELDS, *(("depth_image",) if "depth_image" in episode else ()))
+        arrays = {field: np.asarray(episode[field], dtype=np.float32) for field in fields}
         lengths = {array.shape[0] for array in arrays.values()}
         if len(lengths) != 1:
             raise ValueError(f"DAgger episode fields have inconsistent lengths: {sorted(lengths)}")
@@ -123,6 +124,7 @@ class DAggerReplayBuffer:
         horizon: int,
         n_obs_steps: int,
         n_action_steps: int,
+        n_prio_steps: int | None = None,
         future_cond_offsets: Sequence[int] = (),
         action_clip: Sequence[float] | None = None,
         device: str | Any = "cpu",
@@ -139,6 +141,9 @@ class DAggerReplayBuffer:
             raise ValueError("batch_size, horizon, n_obs_steps and n_action_steps must be positive")
 
         offsets = tuple(sorted({int(value) for value in future_cond_offsets}))
+        n_prio_steps = n_obs_steps if n_prio_steps is None else int(n_prio_steps)
+        if n_prio_steps < 1:
+            raise ValueError("n_prio_steps must be positive")
         if any(value < 0 for value in offsets):
             raise ValueError("future_cond_offsets must be non-negative")
         sample_horizon = max(horizon, max(offsets, default=-1) + 1)
@@ -166,7 +171,11 @@ class DAggerReplayBuffer:
                 f"batch_size={batch_size} does not match {len(selected_windows)} windows"
             )
 
-        obs_batch = {field: [] for field in OBS_FIELDS}
+        selected_have_depth = ["depth_image" in self._episodes[eid] for eid, _ in selected_windows]
+        if any(selected_have_depth) and not all(selected_have_depth):
+            raise ValueError("Cannot mix replay episodes with and without depth_image in one batch")
+        obs_fields = (*OBS_FIELDS, *(("depth_image",) if all(selected_have_depth) else ()))
+        obs_batch = {field: [] for field in obs_fields}
         cond_batch = {field: [] for field in COND_FIELDS}
         future_batch = {field: [] for field in COND_FIELDS} if offsets else None
         action_batch: list[np.ndarray] = []
@@ -183,8 +192,9 @@ class DAggerReplayBuffer:
             length = int(episode["expert_action"].shape[0])
             seq_idx = np.clip(start + np.arange(horizon), 0, length - 1)
             obs_idx = seq_idx[:n_obs_steps]
-            for field in OBS_FIELDS:
-                obs_batch[field].append(episode[field][obs_idx])
+            prio_idx = np.clip(start + n_obs_steps - n_prio_steps + np.arange(n_prio_steps), 0, length - 1)
+            for field in obs_fields:
+                obs_batch[field].append(episode[field][prio_idx if field == "proprio" else obs_idx])
             for field in COND_FIELDS:
                 cond_batch[field].append(episode[field][seq_idx])
             action = episode["expert_action"][seq_idx]

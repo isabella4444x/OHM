@@ -176,6 +176,7 @@ class ObsEncoder(nn.Module):
         # State MLP
         net_arch = list(state_mlp_size[:-1]) if len(state_mlp_size) > 1 else []
         state_out_dim = state_mlp_size[-1] if state_mlp_size else 64
+        self.state_output_dim = state_out_dim
         state_input_dim = self.proprio_shape[0] + self.sequence_onehot_dim
         self.state_mlp = nn.Sequential(*create_mlp(
             state_input_dim, state_out_dim, net_arch, state_mlp_activation_fn
@@ -212,17 +213,8 @@ class ObsEncoder(nn.Module):
         )
         logger.info(f"[ObsEncoder] output dim: {self.n_output_channels}")
     
-    def forward(self, obs: Dict) -> torch.Tensor:
-        """Forward pass.
-        
-        Args:
-            obs: Dict with keys "proprio", "observation_pointcloud", 
-                 optionally "synthetic_robot_pointcloud"
-        
-        Returns:
-            Feature tensor [B, n_output_channels]
-        """
-        features = []
+    def encode_pointcloud(self, obs: Dict) -> torch.Tensor | None:
+        """Encode merged observation/robot PC, or return None if PC is disabled."""
         if self.use_observation_pointcloud:
             obs_pc = obs["observation_pointcloud"]  # [B, N, 3]
             B, N, _ = obs_pc.shape
@@ -255,8 +247,10 @@ class ObsEncoder(nn.Module):
 
             if self.num_points > 0:
                 points = random_downsample(points, self.num_points)
-            features.append(self.pc_encoder(points))
+            return self.pc_encoder(points)
+        return None
 
+    def encode_proprio(self, obs: Dict) -> torch.Tensor:
         state_input = obs["proprio"]
         if self.sequence_onehot_dim > 0:
             if "sequence_onehot" in obs:
@@ -269,8 +263,13 @@ class ObsEncoder(nn.Module):
                     dtype=state_input.dtype,
                 )
             state_input = torch.cat([state_input, sequence_onehot], dim=-1)
-        state_feat = self.state_mlp(state_input)
-        features.append(state_feat)
+        return self.state_mlp(state_input)
+
+    def forward(self, obs: Dict) -> torch.Tensor:
+        # Preserve the legacy [PC, state, depth] feature ordering.
+        pc_features = self.encode_pointcloud(obs)
+        features = [] if pc_features is None else [pc_features]
+        features.append(self.encode_proprio(obs))
         if self.depth_encoder is not None:
             if "depth_image" not in obs:
                 raise KeyError("use_depth=True but observation has no depth_image")

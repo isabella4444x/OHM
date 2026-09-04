@@ -52,6 +52,7 @@ class DP3(BasePolicy):
             depth_encoder_cfg: dict | None = None,
             future_cond_offsets: Sequence[int] | None = None,
             temporal_stride: int = 1,
+            n_prio_steps: int | None = None,
             apply_action_loss_mask: bool = False,
             augmentation: dict | None = None,
             # parameters passed to step
@@ -97,6 +98,11 @@ class DP3(BasePolicy):
         # Compute dimensions
         obs_feature_dim = obs_encoder.output_shape()
         cond_feature_dim = cond_encoder.output_shape()
+        n_prio_steps = int(n_obs_steps if n_prio_steps is None else n_prio_steps)
+        if n_prio_steps < 1 or int(n_obs_steps) < 1:
+            raise ValueError("n_prio_steps and n_obs_steps must be positive")
+        if n_prio_steps != n_obs_steps and "cross_attention" in self.condition_type:
+            raise NotImplementedError("Unequal proprio/visual histories currently require FiLM conditioning")
         
         offsets = tuple(sorted({int(offset) for offset in (future_cond_offsets or [])}))
         temporal_stride = int(temporal_stride)
@@ -115,7 +121,8 @@ class DP3(BasePolicy):
         if "cross_attention" in self.condition_type:
             global_cond_dim = obs_feature_dim
         else:
-            global_cond_dim = obs_feature_dim * n_obs_steps
+            global_cond_dim = (obs_feature_dim * n_obs_steps
+                               + obs_encoder.state_output_dim * (n_prio_steps - n_obs_steps))
         if offsets:
             global_cond_dim += cond_feature_dim * len(offsets)
 
@@ -129,6 +136,7 @@ class DP3(BasePolicy):
         logger.info(f"[DP3] use_observation_pointcloud: {use_observation_pointcloud}")
         logger.info(f"[DP3] use_depth: {use_depth}")
         logger.info(f"[DP3] obs_feature_dim: {obs_feature_dim}, cond_feature_dim: {cond_feature_dim}")
+        logger.info(f"[DP3] history frames: proprio={n_prio_steps}, visual={n_obs_steps}; global_cond_dim={global_cond_dim}")
 
         model = ConditionalUnet1D(
             input_dim=input_dim,
@@ -185,6 +193,7 @@ class DP3(BasePolicy):
         self.action_dim = action_dim
         self.n_action_steps = n_action_steps
         self.n_obs_steps = n_obs_steps
+        self.n_prio_steps = n_prio_steps
         self.temporal_stride = temporal_stride
         self.apply_action_loss_mask = bool(apply_action_loss_mask)
         self.action_start_index = (self.n_obs_steps - 1) * self.temporal_stride
@@ -278,6 +287,30 @@ class DP3(BasePolicy):
         }
         return self.normalizer.normalize(selected)
 
+    def _encode_obs_history(self, nobs: Dict[str, torch.Tensor]) -> torch.Tensor:
+        """Encode each source only for its own history, ending at current t."""
+        batch_size = nobs["proprio"].shape[0]
+        lowdim_keys = {"proprio", "sequence_onehot"}
+        for key, value in nobs.items():
+            expected = self.n_prio_steps if key in lowdim_keys else self.n_obs_steps
+            if value.shape[1] != expected:
+                raise ValueError(f"{key} history has {value.shape[1]} frames; expected {expected}")
+        flattened = dict_apply(nobs, lambda x: x.reshape(-1, *x.shape[2:]))
+        if self.n_prio_steps == self.n_obs_steps:
+            # Old checkpoints retain identical parameter shapes and ordering.
+            features = self.obs_encoder(flattened)
+            if "cross_attention" in self.condition_type:
+                return features.reshape(batch_size, self.n_obs_steps, -1)
+            return features.reshape(batch_size, -1)
+        features = []
+        pc = self.obs_encoder.encode_pointcloud(flattened)
+        if pc is not None:
+            features.append(pc.reshape(batch_size, -1))
+        features.append(self.obs_encoder.encode_proprio(flattened).reshape(batch_size, -1))
+        if self.obs_encoder.depth_encoder is not None:
+            features.append(self.obs_encoder.depth_encoder(flattened["depth_image"]).reshape(batch_size, -1))
+        return torch.cat(features, dim=-1)
+
     def predict_action(
         self,
         obs_dict: Dict[str, torch.Tensor],
@@ -305,15 +338,8 @@ class DP3(BasePolicy):
         device = self.device
         dtype = self.dtype
 
-        # Encode obs -> global_cond (n_obs_steps frames)
-        this_nobs = dict_apply(
-            nobs, lambda x: x[:, :To, ...].reshape(-1, *x.shape[2:]))
-        nobs_features = self.obs_encoder(this_nobs)  # (B*To, obs_feature_dim)
-        if "cross_attention" in self.condition_type:
-            global_cond = nobs_features.reshape(B, To,
-                                                -1)  # (B, To, obs_feature_dim)
-        else:
-            global_cond = nobs_features.reshape(B, -1)  # (B, obs_feature_dim * To)
+        global_cond = self._encode_obs_history(nobs)
+        if "cross_attention" not in self.condition_type:
             future_global_cond = self._encode_future_cond(nfuture, B)
             if future_global_cond is not None:
                 global_cond = torch.cat([global_cond, future_global_cond], dim=-1)
@@ -376,17 +402,8 @@ class DP3(BasePolicy):
         batch_size = nactions.shape[0]
         horizon = nactions.shape[1]
 
-        # Encode obs -> global_cond (n_obs_steps frames)
-        this_nobs = dict_apply(
-            nobs,
-            lambda x: x[:, :self.n_obs_steps, ...].reshape(-1, *x.shape[2:]))
-        nobs_features = self.obs_encoder(
-            this_nobs)  # (B*n_obs_steps, obs_feature_dim)
-        if "cross_attention" in self.condition_type:
-            global_cond = nobs_features.reshape(batch_size, self.n_obs_steps,
-                                                -1)
-        else:
-            global_cond = nobs_features.reshape(batch_size, -1)  # (B, obs_feature_dim * n_obs_steps)
+        global_cond = self._encode_obs_history(nobs)
+        if "cross_attention" not in self.condition_type:
             future_global_cond = self._encode_future_cond(nfuture, batch_size)
             if future_global_cond is not None:
                 global_cond = torch.cat([global_cond, future_global_cond], dim=-1)

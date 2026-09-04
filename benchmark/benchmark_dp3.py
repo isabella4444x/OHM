@@ -52,6 +52,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from ohm.collect.object_scale import simulator_object_scales
+from ohm.distill.dagger.state import _build_online_depth_image
 from ohm.collect.play_collect_data_with_pc import (
     _build_observation_pointcloud,
     _motion_command,
@@ -69,8 +71,8 @@ from ohm.distill.dp3.pointcloud_utils import (
     build_robot_pointcloud,
     matrix_to_quat_xyzw,
     quat_xyzw_to_matrix,
-    transform_camera_points_to_base_heading,
-    transform_poses_to_base_heading,
+    transform_camera_points_to_base,
+    transform_poses_to_base,
     transform_poses_to_camera,
 )
 from ohm.rl.config_values.experiment import AnnotatedExperimentConfig
@@ -194,6 +196,9 @@ def _load_dp3_policy(checkpoint: Path, device: str, use_ema: bool = True):
     if isinstance(cfg, dict):
         cfg = OmegaConf.create(cfg)
     OmegaConf.set_struct(cfg, False)
+
+    from ohm.distill.dp3.base_frame import validate_student_base_frame
+    validate_student_base_frame(cfg)
 
     policy = hydra.utils.instantiate(cfg.policy)
     state_dicts = payload.get("state_dicts", {})
@@ -356,7 +361,7 @@ def _resolve_pc_frame_contract(
         )
 
     expected_coordinate_frame = (
-        "pelvis_heading" if checkpoint_pc_frame == "base" else "ego_camera"
+        "torso" if checkpoint_pc_frame == "base" else "ego_camera"
     )
     condition_coordinate_frame = student_metadata.get(
         "condition_pointcloud_coordinate_frame",
@@ -687,6 +692,9 @@ def _build_policy_state(
         "reference_body_quat_w": _tensor_to_numpy(motion.body_quat_w),
     }
     camera_pose_np = _tensor_to_numpy(camera_pose)
+    if include_vel:
+        from ohm.distill.dp3.base_frame import simulator_torso_ang_vel_w
+        channels["robot_torso_ang_vel_w"] = _tensor_to_numpy(simulator_torso_ang_vel_w(sim))
     metadata = _metadata(env, motion)
     body_names = [str(name) for name in metadata["body_names"]]
     actual_base_index = _find_body_index(body_names)
@@ -694,7 +702,7 @@ def _build_policy_state(
     actual_base_quaternion = channels["robot_body_quat_w"][:, actual_base_index]
     if pc_frame == "base":
         obs_pc = torch.as_tensor(
-            transform_camera_points_to_base_heading(
+            transform_camera_points_to_base(
                 _tensor_to_numpy(obs_pc),
                 camera_pose_np,
                 actual_base_position,
@@ -723,7 +731,7 @@ def _build_policy_state(
     robot_pc = np.zeros((env.num_envs, 0, 3), dtype=np.float32)
     if use_robot_pc:
         if pc_frame == "base":
-            robot_pos_pc, robot_quat_pc = transform_poses_to_base_heading(
+            robot_pos_pc, robot_quat_pc = transform_poses_to_base(
                 channels["robot_body_pos_w"],
                 channels["robot_body_quat_w"],
                 actual_base_position,
@@ -749,6 +757,14 @@ def _build_policy_state(
         "observation_pointcloud": obs_pc.to(device=device, dtype=torch.float32),
         "synthetic_robot_pointcloud": torch.as_tensor(robot_pc, device=device, dtype=torch.float32),
     }
+    if bool(getattr(cfg.policy, "use_depth", False)):
+        policy_obs["depth_image"] = _build_online_depth_image(
+            camera_obs,
+            source=str(cfg.task.get("depth_source", "noised")),
+            normalization_max_m=float(cfg.task.get("depth_normalization_max_m", 2.0)),
+            output_size=tuple(cfg.task.get("depth_output_size", (18, 32))),
+            crop=tuple(cfg.task.get("depth_crop", (2, 2, 2, 2))),
+        ).to(device=device, dtype=torch.float32)
     if not build_conditions:
         return policy_obs, {}, None
 
@@ -838,10 +854,10 @@ def _build_policy_state(
                 if ref_obj_quat_np.ndim == 2:
                     ref_obj_quat_np = ref_obj_quat_np[:, None, :]
                 # PC_FRAME alone selects point-cloud coordinates. The object
-                # pose and the expressing pelvis/camera are both sampled at
+                # pose and the expressing torso/camera are both sampled at
                 # object_steps, so every future slot is time-aligned.
                 if pc_frame == "base":
-                    obj_pos_condition, obj_quat_condition = transform_poses_to_base_heading(
+                    obj_pos_condition, obj_quat_condition = transform_poses_to_base(
                         ref_obj_pos_np,
                         ref_obj_quat_np,
                         object_base_pos,
@@ -865,6 +881,7 @@ def _build_policy_state(
                     object_mesh_paths,
                     templates,
                     sample_count=cond_object_points,
+                    object_scales=simulator_object_scales(env),
                 )
             step_terrain_pc = np.zeros((env.num_envs, cond_terrain_points, 3), dtype=np.float32)
             step_cond_pc = np.concatenate([step_object_pc, step_terrain_pc], axis=1).astype(np.float32)
@@ -1215,7 +1232,7 @@ def _parse_eval_args(argv: list[str] | None = None) -> tuple[argparse.Namespace,
         nargs="?",
         const=True,
         default=None,
-        help="Cross-check and use the checkpoint's pelvis-pose input contract.",
+        help="Cross-check and use the checkpoint's torso-pose input contract.",
     )
     parser.add_argument(
         "--no-with-base",
@@ -1231,7 +1248,7 @@ def _parse_eval_args(argv: list[str] | None = None) -> tuple[argparse.Namespace,
         nargs="?",
         const=True,
         default=None,
-        help="Cross-check and use pelvis-heading-relative wrist/ankle poses.",
+        help="Cross-check and use torso-full-relative wrist/ankle poses.",
     )
     parser.add_argument(
         "--no-relative-pose-to-base",
@@ -1314,6 +1331,8 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
         raise FileNotFoundError(f"DP3 checkpoint must be an existing .ckpt file: {dp3_checkpoint}")
     policy, cfg = _load_dp3_policy(dp3_checkpoint, args.device or "cuda:0", use_ema=not args.no_ema)
     student_metadata, student_data_tar = _read_student_dataset_metadata(cfg, dp3_checkpoint.parent.parent)
+    from ohm.distill.dp3.base_frame import validate_dataset_base_frame
+    validate_dataset_base_frame(student_metadata)
     if student_data_tar is not None:
         cprint(
             f"[INFO] Student dataset schema metadata: {student_data_tar} "
@@ -1350,10 +1369,10 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
             f"checkpoint={checkpoint_motion_remaining_frame!r}, "
             f"processed_dataset={motion_remaining_frame!r}."
         )
-    if relative_pose_to_base and motion_remaining_frame != "pelvis_heading":
+    if relative_pose_to_base and motion_remaining_frame != "torso":
         raise ValueError(
             "relative_pose_to_base=True requires all non-base motion-condition "
-            "targets in pelvis_heading, but the remaining tracked-body positions "
+            "targets in torso, but the remaining tracked-body positions "
             f"use {motion_remaining_frame!r}. Reprocess and retrain."
         )
     task_cfg = getattr(cfg, "task", None)
@@ -1449,7 +1468,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
         raise ValueError(
             "Processed student dataset does not declare "
             "object_condition_frame_timestep_offset. It predates the "
-            "object(t+1) @ pelvis(t+1) contract; reprocess and retrain."
+            "object(t+1) @ torso(t+1) contract; reprocess and retrain."
         )
     object_condition_frame_timestep_offset = int(
         student_metadata["object_condition_frame_timestep_offset"]
@@ -1459,7 +1478,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
             "Object-condition temporal frame mismatch: the policy expects "
             f"object(t+{object_condition_timestep_offset}) but the processed dataset "
             f"declares frame(t+{object_condition_frame_timestep_offset}). "
-            "Reprocess and retrain with object(t+1) relative to pelvis(t+1)."
+            "Reprocess and retrain with object(t+1) relative to torso(t+1)."
         )
     checkpoint_object_offset = OmegaConf.select(
         cfg, "actual_condition_timestep_offset"
@@ -1469,7 +1488,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
     )
     if checkpoint_object_offset is None or checkpoint_frame_offset is None:
         raise ValueError(
-            "Student checkpoint predates the explicit object(t+1) @ pelvis(t+1) "
+            "Student checkpoint predates the explicit object(t+1) @ torso(t+1) "
             "contract. Reprocess the offline data and retrain before evaluation."
         )
     if int(checkpoint_object_offset) != object_condition_timestep_offset:
@@ -1736,6 +1755,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
             video_recorder.start_recording(episode_id=0)
 
         n_obs_steps = int(cfg.n_obs_steps)
+        n_prio_steps = int(cfg.get("n_prio_steps", n_obs_steps))
         horizon = int(cfg.horizon)
         checkpoint_n_action_steps = int(cfg.n_action_steps)
         n_action_steps = (
@@ -1753,6 +1773,8 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                 f"start={observation_history_span}, steps={n_action_steps}, horizon={horizon}"
             )
         observation_history_length = observation_history_span + 1
+        proprio_history_length = (n_prio_steps - 1) * temporal_stride + 1
+        proprio_sample_indices = tuple(range(0, proprio_history_length, temporal_stride))
         observation_sample_indices = tuple(
             range(0, observation_history_length, temporal_stride)
         )
@@ -1792,7 +1814,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
             build_conditions=False,
         )
         proprio_buffer = first_obs["proprio"].unsqueeze(1).expand(
-            -1, observation_history_length, -1
+            -1, proprio_history_length, -1
         ).clone()
         obs_pc_buffer = first_obs["observation_pointcloud"].unsqueeze(1).expand(
             -1, observation_history_length, -1, -1
@@ -1803,6 +1825,11 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
         motion_step_buffer = eval_motion.time_steps.unsqueeze(1).expand(
             -1, observation_history_length
         ).clone()
+        depth_buffer = (
+            first_obs["depth_image"].unsqueeze(1).expand(
+                -1, observation_history_length, *first_obs["depth_image"].shape[1:]
+            ).clone() if "depth_image" in first_obs else None
+        )
 
         ep_ret = torch.zeros(env.num_envs, device=device)
         ep_len = torch.zeros(env.num_envs, device=device)
@@ -2033,13 +2060,15 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
             )
 
             condition_steps_for_trace = None
+            if depth_buffer is not None:
+                depth_buffer = torch.cat([depth_buffer[:, 1:], current_obs["depth_image"].unsqueeze(1)], dim=1)
             condition_object_steps_for_trace = None
             future_steps_for_trace = None
             future_object_steps_for_trace = None
 
             if needs_policy:
                 policy_obs = {
-                    "proprio": proprio_buffer[:, observation_sample_indices],
+                    "proprio": proprio_buffer[:, proprio_sample_indices],
                     "observation_pointcloud": obs_pc_buffer[
                         :, observation_sample_indices
                     ],
@@ -2047,6 +2076,8 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                         :, observation_sample_indices
                     ],
                 }
+                if depth_buffer is not None:
+                    policy_obs["depth_image"] = depth_buffer[:, observation_sample_indices]
                 policy_cond = {
                     "motion_condition": current_cond["motion_condition"],
                     "condition_pointcloud": current_cond["condition_pointcloud"],
@@ -2339,8 +2370,13 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                     build_conditions=False,
                 )
                 proprio_buffer[new_rollout] = reset_obs["proprio"][new_rollout].unsqueeze(1).expand(
-                    -1, observation_history_length, -1
+                    -1, proprio_history_length, -1
                 )
+                if depth_buffer is not None:
+                    reset_depth = reset_obs["depth_image"][new_rollout]
+                    depth_buffer[new_rollout] = reset_depth.unsqueeze(1).expand(
+                        -1, observation_history_length, *reset_depth.shape[1:]
+                    )
                 obs_pc_buffer[new_rollout] = reset_obs["observation_pointcloud"][new_rollout].unsqueeze(1).expand(
                     -1, observation_history_length, -1, -1
                 )
@@ -2359,6 +2395,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
             "checkpoint_n_action_steps": checkpoint_n_action_steps,
             "execution_n_action_steps": n_action_steps,
             "n_obs_steps": n_obs_steps,
+            "n_prio_steps": n_prio_steps,
             "horizon": horizon,
             "temporal_stride": temporal_stride,
             "action_start_index": observation_history_span,
@@ -2422,6 +2459,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                 "num_eval_steps": int(args.num_eval_steps),
                 "policy_predict_calls": policy_predict_calls,
                 "n_obs_steps": n_obs_steps,
+                "n_prio_steps": n_prio_steps,
                 "horizon": horizon,
                 "checkpoint_n_action_steps": checkpoint_n_action_steps,
                 "execution_n_action_steps": n_action_steps,
