@@ -8,7 +8,7 @@ No shell script or external evaluator process is invoked.
 /root/.holosoma_deps/miniconda3/envs/hssim/bin/python \
   benchmark/benchmark_dp3.py run \
   --manifest benchmark/benchmark_manifest.json \
-  --output-dir results/benchmark/0904_pure_dp3_h12_o6_f2 \
+  --output-dir results/benchmark/0906_pure_dp3_h8_p6_o2_f2 \
   --gpus 0 \
   --num-workers 2 \
   --video \
@@ -1378,6 +1378,23 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
     use_joints_condition = bool(OmegaConf.select(cfg, "task.use_joints_condition", default=False))
     if use_joints_condition != bool(student_metadata.get("use_joints_condition", False)):
         raise ValueError("Checkpoint/dataset joint-condition layout mismatch")
+    training_motion_condition_source = str(
+        student_metadata.get("motion_condition_source", "unspecified")
+    )
+    eval_motion_condition_source = (
+        "validated_reference_base_joint_pos_joint_vel"
+        if use_joints_condition
+        else "motion_reference_body_trajectory"
+    )
+    if use_joints_condition and training_motion_condition_source.startswith("actual_"):
+        cprint(
+            "[WARN] Joint-condition source shift: the processed training data uses "
+            f"{training_motion_condition_source!r}, while causal closed-loop evaluation "
+            f"uses {eval_motion_condition_source!r}. Future actual q/qdot is unavailable "
+            "at deployment time; this benchmark therefore measures reference-conditioned "
+            "deployment, not hindsight-input reconstruction.",
+            "yellow",
+        )
     if relative_pose_to_base and not use_joints_condition and motion_remaining_frame != "torso":
         raise ValueError(
             "relative_pose_to_base=True requires all non-base motion-condition "
@@ -1385,6 +1402,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
             f"use {motion_remaining_frame!r}. Reprocess and retrain."
         )
     task_cfg = getattr(cfg, "task", None)
+    checkpoint_use_d435_camera = OmegaConf.select(cfg, "camera.use_d435_camera")
     include_vel = bool(
         getattr(cfg, "include_vel", getattr(task_cfg, "include_vel", False))
     )
@@ -1581,6 +1599,47 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
     video_dir = run_dir / "videos"
 
     config = tyro.cli(AnnotatedExperimentConfig, args=tyro_args, config=TYRO_CONIFG)
+    # Camera geometry and robot-mesh visibility are student input contracts.
+    # The benchmark worker preset defaults to the legacy camera, so restore the
+    # profile used by the checkpoint before constructing the point-cloud env.
+    simulator_cfg = config.simulator.config
+    scene_cfg = simulator_cfg.scene
+    ego_cfg = scene_cfg.ego_pointcloud
+    aligned_ego_cfg = replace(
+        ego_cfg,
+        use_d435_camera=(
+            bool(checkpoint_use_d435_camera)
+            if checkpoint_use_d435_camera is not None
+            else bool(ego_cfg.use_d435_camera)
+        ),
+        include_robot_all=bool(
+            student_metadata.get("include_robot_all", ego_cfg.include_robot_all)
+        ),
+        include_hands=bool(
+            student_metadata.get("include_hands", ego_cfg.include_hands)
+        ),
+        include_foots=bool(
+            student_metadata.get("include_foots", ego_cfg.include_foots)
+        ),
+    )
+    config = replace(
+        config,
+        simulator=replace(
+            config.simulator,
+            config=replace(
+                simulator_cfg,
+                scene=replace(scene_cfg, ego_pointcloud=aligned_ego_cfg),
+            ),
+        ),
+    )
+    cprint(
+        "[INFO] Student camera contract: "
+        f"use_d435_camera={aligned_ego_cfg.use_d435_camera}, "
+        f"include_robot_all={aligned_ego_cfg.include_robot_all}, "
+        f"include_hands={aligned_ego_cfg.include_hands}, "
+        f"include_foots={aligned_ego_cfg.include_foots}",
+        "cyan",
+    )
     _validate_action_controller(config, use_delta_action)
     logger_cfg = config.logger
     if args.video:
@@ -1770,6 +1829,29 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
         n_prio_steps = int(cfg.get("n_prio_steps", n_obs_steps))
         horizon = int(cfg.horizon)
         checkpoint_n_action_steps = int(cfg.n_action_steps)
+        future_cond_offsets = tuple(
+            int(value) for value in (getattr(cfg.policy, "future_cond_offsets", []) or [])
+        )
+        checkpoint_temporal_contract = {
+            "horizon": horizon,
+            "n_obs_steps": n_obs_steps,
+            "n_prio_steps": n_prio_steps,
+            "n_action_steps": checkpoint_n_action_steps,
+            "future_cond_offsets": future_cond_offsets,
+        }
+        instantiated_temporal_contract = {
+            "horizon": int(policy.horizon),
+            "n_obs_steps": int(policy.n_obs_steps),
+            "n_prio_steps": int(policy.n_prio_steps),
+            "n_action_steps": int(policy.n_action_steps),
+            "future_cond_offsets": tuple(int(value) for value in policy.future_cond_offsets),
+        }
+        if instantiated_temporal_contract != checkpoint_temporal_contract:
+            raise ValueError(
+                "Instantiated DP3 temporal contract differs from checkpoint config: "
+                f"policy={instantiated_temporal_contract}, "
+                f"checkpoint={checkpoint_temporal_contract}"
+            )
         n_action_steps = (
             checkpoint_n_action_steps
             if args.execution_action_steps is None
@@ -2098,6 +2180,57 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                     future_cond = current_future_cond
                 else:
                     future_cond = None
+                expected_input_shapes = {
+                    "obs.proprio": (n_prio_steps, configured_proprio_dim),
+                    "obs.observation_pointcloud": (n_obs_steps, obs_total, 3),
+                    "cond.motion_condition": (horizon, configured_motion_condition_dim),
+                    "cond.condition_pointcloud": (horizon, cond_total, 3),
+                }
+                actual_input_shapes = {
+                    "obs.proprio": tuple(policy_obs["proprio"].shape[1:]),
+                    "obs.observation_pointcloud": tuple(
+                        policy_obs["observation_pointcloud"].shape[1:]
+                    ),
+                    "cond.motion_condition": tuple(
+                        policy_cond["motion_condition"].shape[1:]
+                    ),
+                    "cond.condition_pointcloud": tuple(
+                        policy_cond["condition_pointcloud"].shape[1:]
+                    ),
+                }
+                if future_cond_offsets:
+                    expected_input_shapes.update(
+                        {
+                            "future.motion_condition": (
+                                len(future_cond_offsets),
+                                configured_motion_condition_dim,
+                            ),
+                            "future.condition_pointcloud": (
+                                len(future_cond_offsets),
+                                cond_total,
+                                3,
+                            ),
+                        }
+                    )
+                    if future_cond is None:
+                        raise ValueError(
+                            "Checkpoint requires future conditions, but eval built none"
+                        )
+                    actual_input_shapes.update(
+                        {
+                            "future.motion_condition": tuple(
+                                future_cond["motion_condition"].shape[1:]
+                            ),
+                            "future.condition_pointcloud": tuple(
+                                future_cond["condition_pointcloud"].shape[1:]
+                            ),
+                        }
+                    )
+                if actual_input_shapes != expected_input_shapes:
+                    raise ValueError(
+                        "Online DP3 input shapes differ from checkpoint contract: "
+                        f"actual={actual_input_shapes}, expected={expected_input_shapes}"
+                    )
                 with torch.no_grad():
                     result = policy.predict_action(policy_obs, policy_cond, future_cond)
                 active_prediction_call_index = policy_predict_calls
@@ -2409,6 +2542,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
             "n_obs_steps": n_obs_steps,
             "n_prio_steps": n_prio_steps,
             "horizon": horizon,
+            "future_cond_offsets": list(future_cond_offsets),
             "temporal_stride": temporal_stride,
             "action_start_index": observation_history_span,
             "finished_episodes": len(finished_ep_returns),
@@ -2427,11 +2561,21 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
             "include_vel": include_vel,
             "include_prev": include_prev,
             "proprio_dim": configured_proprio_dim,
+            "motion_condition_dim": configured_motion_condition_dim,
+            "action_dim": action_dim,
             "with_base": with_base,
             "relative_pose_to_base": relative_pose_to_base,
             "pc_frame": checkpoint_pc_frame,
             "condition_pointcloud_frame": condition_pointcloud_frame,
             "motion_condition_remaining_frame": motion_remaining_frame,
+            "use_joints_condition": use_joints_condition,
+            "joints_condition_version": student_metadata.get("joints_condition_version"),
+            "training_motion_condition_source": training_motion_condition_source,
+            "eval_motion_condition_source": eval_motion_condition_source,
+            "use_d435_camera": bool(aligned_ego_cfg.use_d435_camera),
+            "include_robot_all": bool(aligned_ego_cfg.include_robot_all),
+            "include_hands": bool(aligned_ego_cfg.include_hands),
+            "include_foots": bool(aligned_ego_cfg.include_foots),
             "object_condition_source": "motion_reference",
             "object_condition_timestep_offset": object_condition_timestep_offset,
             "obs_point_budget_components": {
