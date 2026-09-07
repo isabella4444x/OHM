@@ -386,6 +386,8 @@ class PolicyStateBuilder:
             from ohm.distill.dp3.joints_condition import validate_joints_options
             validate_joints_options(self.with_base, self.include_vel, self.include_prev)
             expected_proprio_dim, expected_motion_dim = 100, 65
+            if bool(getattr(student_cfg.policy, 'joints_relative_base', False)):
+                expected_proprio_dim, expected_motion_dim = 93, 67
         actual_motion_dim = int(
             student_cfg.policy.shape_meta.cond.motion_condition.shape[0]
         )

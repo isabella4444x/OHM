@@ -1,0 +1,32 @@
+defaults:
+  - train_ohm_dp3_joint_condition
+  - _self_
+
+name: train_ohm_dp3_joint_relative
+exp_name: ohm_dp3_joint_relative
+# Existing temporal settings are inherited; do not silently change an experiment.
+# Position: all dense/extra targets relative to reference at dense slot0.
+# Rotation: all targets relative to actual torso at the current observation.
+# Slot0 is t-1 for o2/stride1; this intentionally differs from InstinctLab's t.
+task:
+  joints_relative_base: true
+  shape_meta:
+    obs:
+      proprio:
+        shape: [93]
+    cond:
+      motion_condition:
+        shape: [67]
+  dataset:
+    joints_relative_base: ${task.joints_relative_base}
+policy:
+  joints_relative_base: ${task.joints_relative_base}
+augmentation:
+  # Master switch also enables condition-PC augmentation for joint policies.
+  augment_motion_condition: true
+  augment_condition_pointcloud: false
+  motion_condition_joint_pos_jitter_std: 0.02
+  motion_condition_joint_vel_jitter_std: 0.10
+  point_cloud_jitter_std: 0.003
+training:
+  resume: false

@@ -56,14 +56,19 @@ class DP3(BasePolicy):
             apply_action_loss_mask: bool = False,
             augmentation: dict | None = None,
             use_joints_condition: bool = False,
+            joints_relative_base: bool = False,
             # parameters passed to step
             **kwargs):
         super().__init__()
         self.use_joints_condition = bool(use_joints_condition)
+        self.joints_relative_base = bool(joints_relative_base)
+        if self.joints_relative_base and not self.use_joints_condition:
+            raise ValueError("joints_relative_base requires use_joints_condition")
         if self.use_joints_condition:
-            if tuple(shape_meta['obs']['proprio']['shape']) != (100,) or tuple(shape_meta['cond']['motion_condition']['shape']) != (65,):
-                raise ValueError("Joint layout requires proprio=100 and motion_condition=65")
-            unsafe = ("augment_motion_condition", "augment_proprio", "augment_left_right_mirror",
+            dims = (93, 67) if self.joints_relative_base else (100, 65)
+            if tuple(shape_meta['obs']['proprio']['shape']) != (dims[0],) or tuple(shape_meta['cond']['motion_condition']['shape']) != (dims[1],):
+                raise ValueError(f"Joint layout requires proprio/motion_condition={dims}")
+            unsafe = ("augment_proprio", "augment_left_right_mirror",
                       "mask_motion_condition_fingers", "mask_inactive_hand")
             if any((augmentation or {}).get(key, False) for key in unsafe):
                 raise ValueError("Joint layout cannot use legacy body/hand slice augmentation; disable it")
@@ -333,6 +338,12 @@ class DP3(BasePolicy):
         Returns:
             result dict with "action" key
         """
+        if self.joints_relative_base:
+            from ohm.distill.dp3.joints_condition import relative_joint_inputs
+            obs_dict, cond_dict, future_cond_dict = relative_joint_inputs(
+                obs_dict, cond_dict, future_cond_dict,
+                reference_anchor_index=0,
+            )
         # Normalize inputs
         nobs = self._normalize_observations(obs_dict)
         ncond = self.normalizer.normalize(cond_dict)
@@ -393,6 +404,15 @@ class DP3(BasePolicy):
 
     def compute_loss(self, batch):
         """Compute diffusion loss with obs as global_cond and cond as local_cond."""
+        if self.joints_relative_base:
+            from ohm.distill.dp3.joints_condition import relative_joint_inputs
+            obs, cond, future = relative_joint_inputs(
+                batch['obs'], batch['cond'], batch.get('future_cond'),
+                reference_anchor_index=0,
+            )
+            batch = dict(batch, obs=obs, cond=cond)
+            if future is not None:
+                batch['future_cond'] = future
         batch = self._augment_batch(batch)
         # Normalize inputs
         nobs = self._normalize_observations(batch['obs'])
@@ -687,6 +707,12 @@ class DP3(BasePolicy):
         if not self.training or not cfg:
             return batch
 
+        # Augmentation must not replace caller-owned clean condition tensors
+        # used by subsequent action-MSE evaluation or replay bookkeeping.
+        batch = dict(batch, obs=dict(batch['obs']), cond=dict(batch['cond']))
+        if batch.get('future_cond') is not None:
+            batch['future_cond'] = dict(batch['future_cond'])
+
         if cfg.get('augment_left_right_mirror', False):
             prob = cfg.get('left_right_mirror_prob', 0.5)
             if prob > 0:
@@ -732,8 +758,11 @@ class DP3(BasePolicy):
                     cfg,
                 )
 
-        # Condition point cloud (separate switch)
-        if cfg.get('augment_condition_pointcloud', False):
+        # Joint motion augmentation includes the object/reference PC. The
+        # separate PC switch remains available for PC-only ablations.
+        if cfg.get('augment_condition_pointcloud', False) or (
+            self.use_joints_condition and cfg.get('augment_motion_condition', False)
+        ):
             cond_pc = cond['condition_pointcloud']
             future_steps = 0
             if future_cond is not None:
@@ -910,6 +939,13 @@ class DP3(BasePolicy):
             raise ValueError(
                 f"motion_condition must be shaped (B,T,D), got {motion_cond.shape}"
             )
+        if self.use_joints_condition:
+            return self._augment_joint_motion_condition(
+                motion_cond,
+                prob,
+                cfg,
+                apply_sample_mask=apply_sample_mask,
+            )
         cond_dim = motion_cond.shape[-1]
         with_base = bool(cfg.get('motion_condition_with_base', cond_dim == 62))
         expected_dim = 62 if with_base else 58
@@ -1018,6 +1054,74 @@ class DP3(BasePolicy):
             batch_size, *([1] * (motion_cond.dim() - 1))
         )
         return torch.where(apply_mask, aug, motion_cond)
+
+    def _augment_joint_motion_condition(
+        self,
+        motion_cond: torch.Tensor,
+        prob: float,
+        cfg: dict,
+        *,
+        apply_sample_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Jitter q/qdot in the legacy65D or relative67D joint condition.
+
+        A single q/qdot bias is sampled per batch item and shared across dense
+        and extra-future frames, preserving differences within each channel.
+        Base targets remain unchanged. Independent qdot noise does not enforce
+        exact derivative consistency between the augmented q and qdot channels.
+        """
+        if motion_cond.shape[-1] not in (65, 67):
+            raise ValueError(
+                "Joint motion-condition augmentation expects D=65 or67, "
+                f"got {motion_cond.shape[-1]}"
+            )
+        batch_size = motion_cond.shape[0]
+        joint_start = motion_cond.shape[-1] - 58
+        if apply_sample_mask is None:
+            apply_sample_mask = (
+                torch.rand(batch_size, device=motion_cond.device) < prob
+            )
+        elif apply_sample_mask.shape != (batch_size,):
+            raise ValueError(
+                "apply_sample_mask must have shape "
+                f"{(batch_size,)}, got {apply_sample_mask.shape}"
+            )
+
+        augmented = motion_cond.clone()
+        joint_pos_std = float(
+            cfg.get("motion_condition_joint_pos_jitter_std", 0.0)
+        )
+        joint_vel_std = float(
+            cfg.get("motion_condition_joint_vel_jitter_std", 0.0)
+        )
+        if joint_pos_std < 0.0 or joint_vel_std < 0.0:
+            raise ValueError("Joint position/velocity jitter std must be non-negative")
+        if joint_pos_std > 0.0:
+            augmented[..., joint_start:joint_start + 29] += (
+                torch.randn(
+                    batch_size,
+                    1,
+                    29,
+                    device=motion_cond.device,
+                    dtype=motion_cond.dtype,
+                )
+                * joint_pos_std
+            )
+        if joint_vel_std > 0.0:
+            augmented[..., joint_start + 29:joint_start + 58] += (
+                torch.randn(
+                    batch_size,
+                    1,
+                    29,
+                    device=motion_cond.device,
+                    dtype=motion_cond.dtype,
+                )
+                * joint_vel_std
+            )
+        apply_mask = apply_sample_mask.view(
+            batch_size, *([1] * (motion_cond.dim() - 1))
+        )
+        return torch.where(apply_mask, augmented, motion_cond)
 
     def _augment_left_right_mirror(
         self, batch: Dict[str, torch.Tensor], prob: float

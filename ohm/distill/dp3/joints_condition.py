@@ -9,6 +9,59 @@ from __future__ import annotations
 import numpy as np
 
 JOINTS_CONDITION_VERSION = "base_joint_q_qvel_v1"
+RELATIVE_JOINTS_VERSION = "reference_position_actual_rotation_v2"
+
+
+def relative_joint_inputs(obs, cond, future=None, *, reference_anchor_index=0):
+    """Convert raw transport tensors to 93D/67D model inputs (NumPy or Torch).
+
+    The selected reference slot anchors position, including extra-future slots.
+    OHM deliberately uses dense slot zero, unlike InstinctLab's current-time
+    reference_frame. This includes the historical slot when n_obs_steps > 1.
+    The last proprio observation anchors rotation. Quaternions are xyzw.
+    Raw pose channels are conversion metadata, never proprio encoder inputs.
+    """
+    import torch
+
+    numpy_input = isinstance(obs["proprio"], np.ndarray)
+    def tensor(x):
+        return torch.as_tensor(np.array(x, copy=True)) if isinstance(x, np.ndarray) else x
+    p = tensor(obs["proprio"])
+    dense = tensor(cond["motion_condition"])
+    if p.shape[-1] == 93 and dense.shape[-1] == 67:
+        return obs, cond, future
+    if dense.shape[-1] != 65 or p.shape[-1] != 100:
+        raise ValueError("Relative joints expects raw proprio100 + motion65 or converted93/67")
+    if not 0 <= reference_anchor_index < dense.shape[-2]:
+        raise ValueError("Reference anchor must lie inside the dense condition window")
+    actual_quat = p[..., -1, 3:7]
+
+    def rotation(q):
+        norm = torch.linalg.vector_norm(q, dim=-1, keepdim=True)
+        if not torch.isfinite(q).all() or (norm < 1e-8).any():
+            raise ValueError("Invalid torso quaternion in relative joint inputs")
+        x, y, z, w = (q / norm).unbind(-1)
+        return torch.stack((1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w),
+                            2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w),
+                            2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)), -1).reshape(*q.shape[:-1], 3, 3)
+
+    anchor = dense[..., reference_anchor_index:reference_anchor_index + 1, :7]
+    anchor_position = anchor[..., :3]
+    reference_rotation = rotation(anchor[..., 3:7])
+    actual_rotation = rotation(actual_quat).unsqueeze(-3)
+    def convert(values):
+        values = tensor(values)
+        pos = (reference_rotation.transpose(-1, -2) @ (values[..., :3] - anchor_position).unsqueeze(-1)).squeeze(-1)
+        rot = actual_rotation.transpose(-1, -2) @ rotation(values[..., 3:7])
+        # InstinctLab tan/normal: rotated x and z axes, NOT first two rows.
+        rot6 = torch.cat((rot[..., :, 0], rot[..., :, 2]), dim=-1)
+        result = torch.cat((pos, rot6, values[..., 7:]), dim=-1)
+        return result.numpy() if numpy_input else result
+    result_obs = {k: v for k, v in obs.items() if k != "actual_base_quaternion"}
+    result_obs["proprio"] = obs["proprio"][..., 7:] if p.shape[-1] == 100 else obs["proprio"]
+    result_cond = dict(cond, motion_condition=convert(cond["motion_condition"]))
+    result_future = None if future is None else dict(future, motion_condition=convert(future["motion_condition"]))
+    return result_obs, result_cond, result_future
 
 
 def actual_condition_from_metadata(metadata) -> bool:

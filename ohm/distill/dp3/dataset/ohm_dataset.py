@@ -80,7 +80,11 @@ class OHMDP3Dataset(BaseDataset):
         expected_object_condition_frame_timestep_offset: int | None = None,
         expected_use_joints_condition: bool = False,
         expected_use_actual_condition: bool | None = None,
+        joints_relative_base: bool = False,
     ) -> None:
+        self.joints_relative_base = bool(joints_relative_base)
+        if self.joints_relative_base and not expected_use_joints_condition:
+            raise ValueError("joints_relative_base requires joint conditions")
         self.horizon = int(horizon)
         self.pad_before = int(pad_before)
         self.pad_after = int(pad_after)
@@ -673,6 +677,15 @@ class OHMDP3Dataset(BaseDataset):
             data["action_loss_mask"] = np.asarray(
                 episode["action_loss_mask"][seq_idx], dtype=np.float32
             )
+        if self.joints_relative_base:
+            from ohm.distill.dp3.joints_condition import relative_joint_inputs
+            obs, cond, future = relative_joint_inputs(
+                data['obs'], data['cond'], data.get('future_cond'),
+                reference_anchor_index=0,
+            )
+            data['obs'], data['cond'] = obs, cond
+            if future is not None:
+                data['future_cond'] = future
         return dict_apply(data, torch.from_numpy)
 
     def _clip(self, action: np.ndarray) -> np.ndarray:
@@ -693,7 +706,19 @@ class OHMDP3Dataset(BaseDataset):
             "motion_condition": np.concatenate([np.asarray(ep["motion_condition"]) for ep in self.episodes]),
         }
         normalizer = LinearNormalizer()
+        if self.joints_relative_base:
+            if data['proprio'].shape[-1] == 100:
+                data['proprio'] = data['proprio'][..., 7:]
+            # Relative position (metres) and tan/normal axes remain in physical
+            # units; fit limits only for q/qdot, not absolute source base poses.
+            joints = data['motion_condition'][..., 7:]
+            data['motion_condition'] = np.concatenate((np.zeros((len(joints), 9), dtype=np.float32), joints), axis=-1)
         normalizer.fit(data=data, last_n_dims=1, mode="limits", **kwargs)
+        if self.joints_relative_base:
+            with torch.no_grad():
+                params = normalizer['motion_condition'].params_dict
+                params['scale'][:9] = 1
+                params['offset'][:9] = 0
         if self.use_observation_pointcloud:
             normalizer["observation_pointcloud"] = SingleFieldLinearNormalizer.create_identity()
         if self.use_synthetic_robot_pointcloud:

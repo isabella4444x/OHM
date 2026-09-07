@@ -15,8 +15,10 @@ future_cond_offsets: [10, 20]
 policy:
   use_joints_condition: ${task.use_joints_condition}
 augmentation:
-  # The old Cartesian/quaternion augmentation does not apply to joint scalars.
-  augment_motion_condition: false
+  # Joint-safe, temporally consistent bias over torso_pose7 + q29 + qdot29.
+  augment_motion_condition: true
+  motion_condition_joint_pos_jitter_std: 0.02
+  motion_condition_joint_vel_jitter_std: 0.10
   augment_proprio: false
   augment_left_right_mirror: false
   mask_motion_condition_fingers: false

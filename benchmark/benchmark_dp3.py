@@ -1426,6 +1426,8 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
         from ohm.distill.dp3.joints_condition import validate_joints_options
         validate_joints_options(with_base, include_vel, include_prev)
         expected_proprio_dim, expected_motion_condition_dim = 100, 65
+        if bool(getattr(cfg.policy, 'joints_relative_base', False)):
+            expected_proprio_dim, expected_motion_condition_dim = 93, 67
     configured_proprio_dim = _shape_first_dim(cfg, "policy.shape_meta.obs.proprio")
     configured_motion_condition_dim = _shape_first_dim(
         cfg, "policy.shape_meta.cond.motion_condition"
