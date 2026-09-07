@@ -1,15 +1,57 @@
 defaults:
-  - train_ohm_dp3_joint_condition
+  - task: ohm_processed_joints
   - _self_
 
 name: train_ohm_dp3_joint_relative
+task_name: ${task.name}
+shape_meta: ${task.shape_meta}
 exp_name: ohm_dp3_joint_relative
-# Existing temporal settings are inherited; do not silently change an experiment.
-# Position: all dense/extra targets relative to reference at dense slot0.
-# Rotation: all targets relative to actual torso at the current observation.
-# Slot0 is t-1 for o2/stride1; this intentionally differs from InstinctLab's t.
+
+horizon: 8
+n_obs_steps: 2
+n_action_steps: 1
+n_prio_steps: 2  # Independent cheap history, ending at the same current t.
+future_cond_offsets: [10, 20]
+message: ""
+# future_cond_offsets: [12, 17, 22, 27]
+# Stored in the checkpoint and consumed by the DAgGER/eval simulator launchers.
+# Offline BC itself does not create a camera.
+camera:
+  # Recorded in the student checkpoint; simulator-based DAgGER/eval launchers
+  # use it to select the legacy or d435 ray-caster profile.
+  use_d435_camera: false
+  extrinsics_randomization:
+    enabled: false
+    position_noise_range: [0.01, 0.05, 0.01]
+    rotation_noise_range: [0.05, 0.10, 0.05]
+
+use_delta_action: false
+use_observation_pointcloud: ${task.use_observation_pointcloud}
+use_depth: ${task.use_depth}
+depth_source: ${task.depth_source}
+depth_output_size: ${task.depth_output_size}
+depth_crop: ${task.depth_crop}
+depth_normalization_max_m: ${task.depth_normalization_max_m}
+depth_coordinate_frame: ${task.depth_coordinate_frame}
+with_base: ${task.with_base}
+relative_pose_to_base: ${task.relative_pose_to_base}
+pc_frame: ${task.pc_frame}
+include_vel: ${task.include_vel}
+include_prev: ${task.include_prev}
+condition_pointcloud_coordinate_frame: ${task.condition_pointcloud_coordinate_frame}
+actual_condition_timestep_offset: ${task.actual_condition_timestep_offset}
+object_condition_frame_timestep_offset: ${task.object_condition_frame_timestep_offset}
+motion_condition_remaining_coordinate_frame: ${task.motion_condition_remaining_coordinate_frame}
+use_joints_condition: ${task.use_joints_condition}
+use_actual_condition: ${task.use_actual_condition}
+joints_relative_base: true
+
+# Processed files remain reusable raw transport data (proprio100/motion65).
+# At each sampled window: proprio drops absolute torso pose (93D); condition
+# becomes pos3 + tan-normal6 + q29 + qvel29 (67D). Position is relative to the
+# dense window's reference slot0; rotation is relative to current actual torso.
 task:
-  joints_relative_base: true
+  joints_relative_base: ${joints_relative_base}
   shape_meta:
     obs:
       proprio:
@@ -18,15 +60,181 @@ task:
       motion_condition:
         shape: [67]
   dataset:
-    joints_relative_base: ${task.joints_relative_base}
+    joints_relative_base: ${joints_relative_base}
+
 policy:
-  joints_relative_base: ${task.joints_relative_base}
+  _target_: ohm.distill.dp3.policy.dp3.DP3
+  shape_meta: ${shape_meta}
+  horizon: ${horizon}
+  n_obs_steps: ${n_obs_steps}
+  n_prio_steps: ${n_prio_steps}
+  n_action_steps: ${n_action_steps}
+  future_cond_offsets: ${future_cond_offsets}
+  condition_type: film
+  use_down_condition: true
+  use_mid_condition: true
+  use_up_condition: true
+  diffusion_step_embed_dim: 128
+  down_dims: [256, 512, 1024]
+  kernel_size: 5
+  n_groups: 8
+  encoder_output_dim: 256
+  encoder_type: dp3
+  share_encoder: false
+  use_pointcloud_source_mask: true
+  use_synthetic_robot_pointcloud: ${task.use_synthetic_robot_pointcloud}
+  use_observation_pointcloud: ${use_observation_pointcloud}
+  use_depth: ${use_depth}
+  use_joints_condition: ${use_joints_condition}
+  joints_relative_base: ${joints_relative_base}
+  depth_encoder_cfg:
+    channels: [32, 32]
+    kernel_sizes: [3, 3]
+    strides: [1, 1]
+    paddings: [1, 1]
+    hidden_sizes: [32]
+    out_channels: 32
+    use_maxpool: false
+  use_pc_color: false
+  pointcloud_encoder_cfg:
+    use_layernorm: true
+    final_norm: layernorm
+    hidden_channels: [64, 128, 256]
+  augmentation: ${augmentation}
+  noise_scheduler:
+    _target_: ohm.distill.dp3.model.diffusion.scheduler.SimpleDDIMScheduler
+    num_train_timesteps: 100
+    beta_start: 0.0001
+    beta_end: 0.02
+    beta_schedule: squaredcos_cap_v2
+    clip_sample: true
+    set_alpha_to_one: true
+    steps_offset: 0
+    prediction_type: sample
+  num_inference_steps: 10
+
+# On-the-fly, training-only augmentation. PC magnitudes follow the lightweight
+# Vid2Dex defaults; joint noise is shared over dense and extra-future frames.
 augmentation:
-  # Master switch also enables condition-PC augmentation for joint policies.
-  augment_motion_condition: true
-  augment_condition_pointcloud: false
+  # Left/right mirroring in Vid2Dex assumes two symmetric dexterous hands.
+  # OHM has a 29-DoF whole-body action layout, so that transform is not valid.
+  augment_left_right_mirror: false
+  left_right_mirror_prob: 0.50
+
+  # Do not mask or perturb the actual closed-loop observation/dynamics.
+  mask_proprio: false
+  mask_proprio_prob: 0.05
+  mask_motion_condition_fingers: false
+  mask_motion_condition_fingers_prob: 0.25
+  mask_inactive_hand: false
+  mask_inactive_hand_prob: 0.85
+  augment_proprio: false
+  hand_pos_jitter_std: 0.0075
+  hand_quat_jitter_std: 0.03
+  robot_qpos_jitter_std: 0.02
+  augment_obs_pointcloud: true
+  obs_aug_prob: 0.50
+
+  # Apply one augmentation decision per training sample.  Geometric bias is
+  # shared over its horizon and future offsets; point jitter/dropout remains
+  # point-wise noise.
+  cond_aug_prob: 0.75
+  condition_temporally_consistent: true
+
+  # Object/reference condition PC in the shared task.pc_frame coordinates.
+  augment_condition_pointcloud: true
+  point_cloud_jitter_std: 0.003
+  point_cloud_translation_std: 0.005
+  point_cloud_scale_range: [0.98, 1.02]
+  point_cloud_drop_rate: 0.05
+
+  # Relative joint layout: relative_pos3 + relative_rot6 + q29 + qvel29.
+  # Keep base targets clean and perturb q/qvel only.
+  augment_motion_condition: false
+  motion_condition_with_base: ${with_base}
   motion_condition_joint_pos_jitter_std: 0.02
   motion_condition_joint_vel_jitter_std: 0.10
-  point_cloud_jitter_std: 0.003
+  # Listed for schema completeness; joint-condition augmentation uses the two
+  # joint-specific values above rather than legacy endpoint/link slices.
+  motion_condition_pos_jitter_std: 0.0075
+  motion_condition_quat_jitter_std: 0.03
+  motion_condition_remaining_pos_jitter_std: 0.0075
+  motion_condition_base_pos_jitter_std: 0.0
+  motion_condition_base_quat_jitter_std: 0.0
+
+ema:
+  _target_: ohm.distill.dp3.model.diffusion.ema_model.EMAModel
+  update_after_step: 0
+  inv_gamma: 1.0
+  power: 0.75
+  min_value: 0.0
+  max_value: 0.9999
+
+dataloader:
+  batch_size: 32
+  num_workers: 4
+  shuffle: true
+  pin_memory: true
+  persistent_workers: false
+
+val_dataloader:
+  batch_size: 32
+  num_workers: 2
+  shuffle: false
+  pin_memory: true
+  persistent_workers: false
+
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 0.00025
+  betas: [0.95, 0.999]
+  eps: 1.0e-8
+  weight_decay: 1.0e-6
+
 training:
+  device: cuda:0
+  seed: 42
+  debug: false
   resume: false
+  lr_scheduler: cosine
+  lr_warmup_steps: 500
+  num_epochs: 500
+  gradient_accumulate_every: 1
+  use_ema: true
+  rollout_every: 200
+  checkpoint_every: 4
+  val_every: 2
+  sample_every: 2
+  max_train_steps: null
+  max_val_steps: null
+  tqdm_interval_sec: 1.0
+  mixed_precision: "no"
+
+logging:
+  group: ${exp_name}
+  id: null
+  mode: online
+  name: ${now:%Y.%m.%d-%H.%M.%S}_${name}_${task_name}_${message}
+  project: ohm_dp3
+  resume: false
+  tags: [dp3, ohm, joints, relative_base, condition_augmentation]
+
+checkpoint:
+  save_ckpt: true
+  save_periodic_ckpt_every: 50
+  topk:
+    monitor_key: val_loss
+    mode: min
+    k: 1
+    format_str: epoch={epoch:04d}-val_loss={val_loss:.3f}.ckpt
+  save_last_ckpt: true
+  save_last_snapshot: false
+
+hydra:
+  job:
+    override_dirname: ${name}
+  run:
+    dir: logs/dp3/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+  sweep:
+    dir: logs/dp3/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+    subdir: ${hydra.job.num}

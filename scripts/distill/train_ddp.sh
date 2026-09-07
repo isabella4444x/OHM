@@ -19,7 +19,7 @@ fi
 NUM_GPUS="${NUM_GPUS:-1}"
 MIXED_PRECISION="${MIXED_PRECISION:-no}"
 # Select the config manually; USE_PC/USE_DEPTH never switch it.
-CONFIG_NAME="${CONFIG_NAME:-train_ohm_dp3_joint_condition}"
+CONFIG_NAME="${CONFIG_NAME:-train_ohm_dp3_joint_relative}"
 WANDB_MODE="${WANDB_MODE:-online}"
 WANDB_PROJECT="${WANDB_PROJECT:-ohm_dp3}"
 WANDB_GROUP="${WANDB_GROUP:-ohm_dp3_distill}"
