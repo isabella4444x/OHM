@@ -28,7 +28,9 @@ EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260824_06371
 
 # Empty means initialize a new student. A non-empty path loads that student.
 # STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-}"
-STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-logs/dp3/2026.08.31/11.56.39_train_ohm_dp3_with_dynamics_aug_ohm_processed_dynamics/checkpoints/best.ckpt}"
+# STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-logs/dp3/2026.08.31/11.56.39_train_ohm_dp3_with_dynamics_aug_ohm_processed_dynamics/checkpoints/best.ckpt}"
+STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-logs/dp3/2026.09.07/18.07.24_train_ohm_dp3_joint_relative_ohm_processed_joints/checkpoints/best.ckpt}"
+
 [[ "${STUDENT_CHECKPOINT,,}" == "null" ]] && STUDENT_CHECKPOINT=""
 # Hydra student architecture/training config.  The augmented dynamics config
 # keeps the finalized 128-D proprio contract and applies condition augmentation
@@ -59,7 +61,7 @@ DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub8_l
 MOTION_FILES="${MOTION_FILES:-$DEFAULT_MOTION_FILES}"
 CONTACT_FILES="${CONTACT_FILES:-}"
 # sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr
-DATASET_NAME="${DATASET_NAME:-sub7_8_largebox_10trajs_multi_w_hands_contact_traj_dr_dynamics_d435}"
+DATASET_NAME="${DATASET_NAME:-sub7_8_largebox_torso_0904_depth_joints}"
 export OHM_DP3_DATA="${OHM_DP3_DATA:-$PROJECT_ROOT/data/collect/processed/$DATASET_NAME/data.tar}"
 export OHM_DP3_CACHE="${OHM_DP3_CACHE:-$PROJECT_ROOT/data/collect/processed/.ohm_dp3_cache_$DATASET_NAME}"
 

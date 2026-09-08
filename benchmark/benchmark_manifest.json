@@ -19,7 +19,7 @@
   },
   "methods": {
     "dagger_student": {
-      "checkpoint": "../logs/dp3/2026.09.05/20.19.51_train_ohm_dp3_joint_condition_ohm_processed_joints/checkpoints/best.ckpt"
+      "checkpoint": "../logs/dp3/2026.09.07/18.07.24_train_ohm_dp3_joint_relative_ohm_processed_joints/checkpoints/best.ckpt"
     }
   },
   "groups": {

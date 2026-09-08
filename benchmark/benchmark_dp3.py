@@ -8,7 +8,7 @@ No shell script or external evaluator process is invoked.
 /root/.holosoma_deps/miniconda3/envs/hssim/bin/python \
   benchmark/benchmark_dp3.py run \
   --manifest benchmark/benchmark_manifest.json \
-  --output-dir results/benchmark/0906_pure_dp3_h8_p6_o2_f2 \
+  --output-dir results/benchmark/0908_dp3_p6_rel \
   --gpus 0 \
   --num-workers 2 \
   --video \
@@ -2182,6 +2182,22 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                     future_cond = current_future_cond
                 else:
                     future_cond = None
+                # Joint-relative checkpoints consume the converted 93D proprio
+                # and 67D motion condition.  Online state construction deliberately
+                # uses the lossless 100D/65D transport layout first so the relative
+                # conversion can share the dense-window reference anchor with train
+                # and DAgger.  Validate the tensors after that conversion rather than
+                # rejecting the transport representation before predict_action(),
+                # which performs the same idempotent conversion internally.
+                if bool(getattr(policy, "joints_relative_base", False)):
+                    from ohm.distill.dp3.joints_condition import relative_joint_inputs
+
+                    policy_obs, policy_cond, future_cond = relative_joint_inputs(
+                        policy_obs,
+                        policy_cond,
+                        future_cond,
+                        reference_anchor_index=0,
+                    )
                 expected_input_shapes = {
                     "obs.proprio": (n_prio_steps, configured_proprio_dim),
                     "obs.observation_pointcloud": (n_obs_steps, obs_total, 3),
@@ -2481,6 +2497,14 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                 ep_len[new_rollout] = 0.0
                 action_chunk = None
                 reset_env_ids = torch.nonzero(new_rollout, as_tuple=False).flatten()
+                # A normal env termination resets ActionManager through
+                # reset_envs_idx(), but MotionCommand handles clip wrap internally
+                # without resetting it.  Clear both cases here so previous_action
+                # at the first state of a new student rollout is zero and cannot
+                # leak from the preceding motion into the freshly filled history.
+                action_manager = getattr(env, "action_manager", None)
+                if action_manager is not None:
+                    action_manager.reset(reset_env_ids)
                 episode_start_steps[reset_env_ids] = eval_motion.time_steps[reset_env_ids]
                 reasons: list[str] = []
                 if torch.any(motion_wrapped):
