@@ -57,15 +57,17 @@ class DP3(BasePolicy):
             augmentation: dict | None = None,
             use_joints_condition: bool = False,
             joints_relative_base: bool = False,
+            joints_condition_mode: str = "q_qvel",
             # parameters passed to step
             **kwargs):
         super().__init__()
         self.use_joints_condition = bool(use_joints_condition)
         self.joints_relative_base = bool(joints_relative_base)
+        self.joints_condition_mode = joints_condition_mode
         if self.joints_relative_base and not self.use_joints_condition:
             raise ValueError("joints_relative_base requires use_joints_condition")
         if self.use_joints_condition:
-            dims = (93, 67) if self.joints_relative_base else (100, 65)
+            dims = (93, 38 if joints_condition_mode == "q_only" else 67) if self.joints_relative_base else (100, 65)
             if tuple(shape_meta['obs']['proprio']['shape']) != (dims[0],) or tuple(shape_meta['cond']['motion_condition']['shape']) != (dims[1],):
                 raise ValueError(f"Joint layout requires proprio/motion_condition={dims}")
             unsafe = ("augment_proprio", "augment_left_right_mirror",
@@ -343,6 +345,7 @@ class DP3(BasePolicy):
             obs_dict, cond_dict, future_cond_dict = relative_joint_inputs(
                 obs_dict, cond_dict, future_cond_dict,
                 reference_anchor_index=0,
+                joints_condition_mode=self.joints_condition_mode,
             )
         # Normalize inputs
         nobs = self._normalize_observations(obs_dict)
@@ -409,6 +412,7 @@ class DP3(BasePolicy):
             obs, cond, future = relative_joint_inputs(
                 batch['obs'], batch['cond'], batch.get('future_cond'),
                 reference_anchor_index=0,
+                joints_condition_mode=self.joints_condition_mode,
             )
             batch = dict(batch, obs=obs, cond=cond)
             if future is not None:
@@ -1070,13 +1074,13 @@ class DP3(BasePolicy):
         Base targets remain unchanged. Independent qdot noise does not enforce
         exact derivative consistency between the augmented q and qdot channels.
         """
-        if motion_cond.shape[-1] not in (65, 67):
+        if motion_cond.shape[-1] not in (38, 65, 67):
             raise ValueError(
-                "Joint motion-condition augmentation expects D=65 or67, "
+                "Joint motion-condition augmentation expects D=38,65 or67, "
                 f"got {motion_cond.shape[-1]}"
             )
         batch_size = motion_cond.shape[0]
-        joint_start = motion_cond.shape[-1] - 58
+        joint_start = 9 if motion_cond.shape[-1] == 38 else motion_cond.shape[-1] - 58
         if apply_sample_mask is None:
             apply_sample_mask = (
                 torch.rand(batch_size, device=motion_cond.device) < prob
@@ -1107,7 +1111,7 @@ class DP3(BasePolicy):
                 )
                 * joint_pos_std
             )
-        if joint_vel_std > 0.0:
+        if joint_vel_std > 0.0 and motion_cond.shape[-1] != 38:
             augmented[..., joint_start + 29:joint_start + 58] += (
                 torch.randn(
                     batch_size,

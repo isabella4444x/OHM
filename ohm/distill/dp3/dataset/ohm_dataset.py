@@ -81,8 +81,10 @@ class OHMDP3Dataset(BaseDataset):
         expected_use_joints_condition: bool = False,
         expected_use_actual_condition: bool | None = None,
         joints_relative_base: bool = False,
+        joints_condition_mode: str = "q_qvel",
     ) -> None:
         self.joints_relative_base = bool(joints_relative_base)
+        self.joints_condition_mode = joints_condition_mode
         if self.joints_relative_base and not expected_use_joints_condition:
             raise ValueError("joints_relative_base requires joint conditions")
         self.horizon = int(horizon)
@@ -682,6 +684,7 @@ class OHMDP3Dataset(BaseDataset):
             obs, cond, future = relative_joint_inputs(
                 data['obs'], data['cond'], data.get('future_cond'),
                 reference_anchor_index=0,
+                joints_condition_mode=self.joints_condition_mode,
             )
             data['obs'], data['cond'] = obs, cond
             if future is not None:
@@ -712,6 +715,8 @@ class OHMDP3Dataset(BaseDataset):
             # Relative position (metres) and tan/normal axes remain in physical
             # units; fit limits only for q/qdot, not absolute source base poses.
             joints = data['motion_condition'][..., 7:]
+            if self.joints_condition_mode == "q_only":
+                joints = joints[..., :29]
             data['motion_condition'] = np.concatenate((np.zeros((len(joints), 9), dtype=np.float32), joints), axis=-1)
         normalizer.fit(data=data, last_n_dims=1, mode="limits", **kwargs)
         if self.joints_relative_base:

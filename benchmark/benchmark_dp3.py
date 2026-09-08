@@ -1427,7 +1427,8 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
         validate_joints_options(with_base, include_vel, include_prev)
         expected_proprio_dim, expected_motion_condition_dim = 100, 65
         if bool(getattr(cfg.policy, 'joints_relative_base', False)):
-            expected_proprio_dim, expected_motion_condition_dim = 93, 67
+            expected_proprio_dim = 93
+            expected_motion_condition_dim = 38 if getattr(cfg.policy, 'joints_condition_mode', 'q_qvel') == 'q_only' else 67
     configured_proprio_dim = _shape_first_dim(cfg, "policy.shape_meta.obs.proprio")
     configured_motion_condition_dim = _shape_first_dim(
         cfg, "policy.shape_meta.cond.motion_condition"
@@ -2182,21 +2183,12 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                     future_cond = current_future_cond
                 else:
                     future_cond = None
-                # Joint-relative checkpoints consume the converted 93D proprio
-                # and 67D motion condition.  Online state construction deliberately
-                # uses the lossless 100D/65D transport layout first so the relative
-                # conversion can share the dense-window reference anchor with train
-                # and DAgger.  Validate the tensors after that conversion rather than
-                # rejecting the transport representation before predict_action(),
-                # which performs the same idempotent conversion internally.
                 if bool(getattr(policy, "joints_relative_base", False)):
                     from ohm.distill.dp3.joints_condition import relative_joint_inputs
-
                     policy_obs, policy_cond, future_cond = relative_joint_inputs(
-                        policy_obs,
-                        policy_cond,
-                        future_cond,
+                        policy_obs, policy_cond, future_cond,
                         reference_anchor_index=0,
+                        joints_condition_mode=policy.joints_condition_mode,
                     )
                 expected_input_shapes = {
                     "obs.proprio": (n_prio_steps, configured_proprio_dim),

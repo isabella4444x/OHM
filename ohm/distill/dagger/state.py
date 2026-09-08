@@ -387,7 +387,8 @@ class PolicyStateBuilder:
             validate_joints_options(self.with_base, self.include_vel, self.include_prev)
             expected_proprio_dim, expected_motion_dim = 100, 65
             if bool(getattr(student_cfg.policy, 'joints_relative_base', False)):
-                expected_proprio_dim, expected_motion_dim = 93, 67
+                expected_proprio_dim = 93
+                expected_motion_dim = 38 if getattr(student_cfg.policy, 'joints_condition_mode', 'q_qvel') == 'q_only' else 67
         actual_motion_dim = int(
             student_cfg.policy.shape_meta.cond.motion_condition.shape[0]
         )

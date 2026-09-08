@@ -10,7 +10,7 @@ exp_name: ohm_dp3_joint_relative
 horizon: 8
 n_obs_steps: 2
 n_action_steps: 1
-n_prio_steps: 2  # Independent cheap history, ending at the same current t.
+n_prio_steps: 6  # Independent cheap history, ending at the same current t.
 future_cond_offsets: [10, 20]
 message: ""
 # future_cond_offsets: [12, 17, 22, 27]
@@ -45,10 +45,11 @@ motion_condition_remaining_coordinate_frame: ${task.motion_condition_remaining_c
 use_joints_condition: ${task.use_joints_condition}
 use_actual_condition: ${task.use_actual_condition}
 joints_relative_base: true
+joints_condition_mode: q_only  # q_only (38D) or q_qvel (67D); proprio retains qvel.
 
 # Processed files remain reusable raw transport data (proprio100/motion65).
 # At each sampled window: proprio drops absolute torso pose (93D); condition
-# becomes pos3 + tan-normal6 + q29 + qvel29 (67D). Position is relative to the
+# becomes pos3 + tan-normal6 + q29 (38D in q_only mode). Position is relative to the
 # dense window's reference slot0; rotation is relative to current actual torso.
 task:
   joints_relative_base: ${joints_relative_base}
@@ -58,9 +59,10 @@ task:
         shape: [93]
     cond:
       motion_condition:
-        shape: [67]
+        shape: ["${eval:'38 if \"${joints_condition_mode}\" == \"q_only\" else 67'}"]
   dataset:
     joints_relative_base: ${joints_relative_base}
+    joints_condition_mode: ${joints_condition_mode}
 
 policy:
   _target_: ohm.distill.dp3.policy.dp3.DP3
@@ -87,6 +89,7 @@ policy:
   use_depth: ${use_depth}
   use_joints_condition: ${use_joints_condition}
   joints_relative_base: ${joints_relative_base}
+  joints_condition_mode: ${joints_condition_mode}
   depth_encoder_cfg:
     channels: [32, 32]
     kernel_sizes: [3, 3]

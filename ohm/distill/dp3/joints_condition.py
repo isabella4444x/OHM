@@ -12,7 +12,7 @@ JOINTS_CONDITION_VERSION = "base_joint_q_qvel_v1"
 RELATIVE_JOINTS_VERSION = "reference_position_actual_rotation_v2"
 
 
-def relative_joint_inputs(obs, cond, future=None, *, reference_anchor_index=0):
+def relative_joint_inputs(obs, cond, future=None, *, reference_anchor_index=0, joints_condition_mode="q_qvel"):
     """Convert raw transport tensors to 93D/67D model inputs (NumPy or Torch).
 
     The selected reference slot anchors position, including extra-future slots.
@@ -28,7 +28,8 @@ def relative_joint_inputs(obs, cond, future=None, *, reference_anchor_index=0):
         return torch.as_tensor(np.array(x, copy=True)) if isinstance(x, np.ndarray) else x
     p = tensor(obs["proprio"])
     dense = tensor(cond["motion_condition"])
-    if p.shape[-1] == 93 and dense.shape[-1] == 67:
+    q_only = joints_condition_mode == "q_only"
+    if p.shape[-1] == 93 and dense.shape[-1] == (38 if q_only else 67):
         return obs, cond, future
     if dense.shape[-1] != 65 or p.shape[-1] != 100:
         raise ValueError("Relative joints expects raw proprio100 + motion65 or converted93/67")
@@ -55,7 +56,8 @@ def relative_joint_inputs(obs, cond, future=None, *, reference_anchor_index=0):
         rot = actual_rotation.transpose(-1, -2) @ rotation(values[..., 3:7])
         # InstinctLab tan/normal: rotated x and z axes, NOT first two rows.
         rot6 = torch.cat((rot[..., :, 0], rot[..., :, 2]), dim=-1)
-        result = torch.cat((pos, rot6, values[..., 7:]), dim=-1)
+        joints = values[..., 7:36] if q_only else values[..., 7:]
+        result = torch.cat((pos, rot6, joints), dim=-1)
         return result.numpy() if numpy_input else result
     result_obs = {k: v for k, v in obs.items() if k != "actual_base_quaternion"}
     result_obs["proprio"] = obs["proprio"][..., 7:] if p.shape[-1] == 100 else obs["proprio"]
