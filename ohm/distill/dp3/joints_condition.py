@@ -12,13 +12,14 @@ JOINTS_CONDITION_VERSION = "base_joint_q_qvel_v1"
 RELATIVE_JOINTS_VERSION = "reference_position_actual_rotation_v2"
 
 
-def relative_joint_inputs(obs, cond, future=None, *, reference_anchor_index=0, joints_condition_mode="q_qvel"):
+def relative_joint_inputs(obs, cond, future=None, *, reference_anchor_index=0, joints_condition_mode="q_qvel", condition_rotation_anchor="actual"):
     """Convert raw transport tensors to 93D/67D model inputs (NumPy or Torch).
 
     The selected reference slot anchors position, including extra-future slots.
     OHM deliberately uses dense slot zero, unlike InstinctLab's current-time
     reference_frame. This includes the historical slot when n_obs_steps > 1.
-    The last proprio observation anchors rotation. Quaternions are xyzw.
+    Rotation uses the same window anchor in window_start mode; legacy actual
+    mode uses the last proprio observation. Quaternions are xyzw.
     Raw pose channels are conversion metadata, never proprio encoder inputs.
     """
     import torch
@@ -49,11 +50,14 @@ def relative_joint_inputs(obs, cond, future=None, *, reference_anchor_index=0, j
     anchor = dense[..., reference_anchor_index:reference_anchor_index + 1, :7]
     anchor_position = anchor[..., :3]
     reference_rotation = rotation(anchor[..., 3:7])
-    actual_rotation = rotation(actual_quat).unsqueeze(-3)
+    rotation_anchor = (
+        reference_rotation if condition_rotation_anchor == "window_start"
+        else rotation(actual_quat).unsqueeze(-3)
+    )
     def convert(values):
         values = tensor(values)
         pos = (reference_rotation.transpose(-1, -2) @ (values[..., :3] - anchor_position).unsqueeze(-1)).squeeze(-1)
-        rot = actual_rotation.transpose(-1, -2) @ rotation(values[..., 3:7])
+        rot = rotation_anchor.transpose(-1, -2) @ rotation(values[..., 3:7])
         # InstinctLab tan/normal: rotated x and z axes, NOT first two rows.
         rot6 = torch.cat((rot[..., :, 0], rot[..., :, 2]), dim=-1)
         joints = values[..., 7:36] if q_only else values[..., 7:]

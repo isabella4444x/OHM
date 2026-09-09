@@ -20,6 +20,9 @@ NUM_GPUS="${NUM_GPUS:-1}"
 MIXED_PRECISION="${MIXED_PRECISION:-no}"
 # Select the config manually; USE_PC/USE_DEPTH never switch it.
 CONFIG_NAME="${CONFIG_NAME:-train_ohm_dp3_joint_relative}"
+# Explicitly set these only when resuming a matching experiment.
+RESUME_DIR="${RESUME_DIR:-}"
+WANDB_RUN_ID="${WANDB_RUN_ID:-}"
 WANDB_MODE="${WANDB_MODE:-online}"
 WANDB_PROJECT="${WANDB_PROJECT:-ohm_dp3}"
 WANDB_GROUP="${WANDB_GROUP:-ohm_dp3_distill}"
@@ -189,6 +192,12 @@ if [[ -n "$WANDB_NAME" ]]; then
 fi
 
 # Optional explicit overrides; no automatic CONFIG_NAME or layout selection.
+if [[ -n "$RESUME_DIR" ]]; then
+  hydra_args+=("training.resume=true" "hydra.run.dir=$RESUME_DIR"
+    "logging.id=$WANDB_RUN_ID" "logging.resume=must"
+    "logging.name=2026.09.08-17.07.02_train_ohm_dp3_joint_relative_ohm_processed_joints_")
+fi
+
 for option in USE_JOINTS_CONDITION USE_ACTUAL_CONDITION; do
   if [[ -n "${!option:-}" ]]; then
     case "${!option}" in

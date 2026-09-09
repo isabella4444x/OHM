@@ -58,12 +58,16 @@ class DP3(BasePolicy):
             use_joints_condition: bool = False,
             joints_relative_base: bool = False,
             joints_condition_mode: str = "q_qvel",
+            condition_rotation_anchor: str = "actual",
+            mask_vis_cond: bool = False,
             # parameters passed to step
             **kwargs):
         super().__init__()
         self.use_joints_condition = bool(use_joints_condition)
         self.joints_relative_base = bool(joints_relative_base)
         self.joints_condition_mode = joints_condition_mode
+        self.condition_rotation_anchor = condition_rotation_anchor
+        self.mask_vis_cond = bool(mask_vis_cond)
         if self.joints_relative_base and not self.use_joints_condition:
             raise ValueError("joints_relative_base requires use_joints_condition")
         if self.use_joints_condition:
@@ -98,6 +102,7 @@ class DP3(BasePolicy):
         obs_encoder, cond_encoder = create_obs_cond_encoders(
             obs_space=obs_dict,
             cond_space=cond_dict,
+            mask_vis_cond=self.mask_vis_cond,
             out_channel=encoder_output_dim,
             pointcloud_encoder_cfg=pointcloud_encoder_cfg,
             obs_pointcloud_encoder_cfg=obs_pointcloud_encoder_cfg,
@@ -346,11 +351,12 @@ class DP3(BasePolicy):
                 obs_dict, cond_dict, future_cond_dict,
                 reference_anchor_index=0,
                 joints_condition_mode=self.joints_condition_mode,
+                condition_rotation_anchor=self.condition_rotation_anchor,
             )
         # Normalize inputs
         nobs = self._normalize_observations(obs_dict)
-        ncond = self.normalizer.normalize(cond_dict)
-        nfuture = self.normalizer.normalize(future_cond_dict) if future_cond_dict is not None else None
+        ncond = self._normalize_conditions(cond_dict)
+        nfuture = self._normalize_conditions(future_cond_dict) if future_cond_dict is not None else None
         
         value = next(iter(nobs.values()))
         B = value.shape[0]
@@ -405,6 +411,12 @@ class DP3(BasePolicy):
     def set_normalizer(self, normalizer: LinearNormalizer):
         self.normalizer.load_state_dict(normalizer.state_dict())
 
+    def _normalize_conditions(self, condition):
+        # Mask all visual goals, in both dense and extra-future windows.
+        if self.mask_vis_cond:
+            condition = {"motion_condition": condition["motion_condition"]}
+        return self.normalizer.normalize(condition)
+
     def compute_loss(self, batch):
         """Compute diffusion loss with obs as global_cond and cond as local_cond."""
         if self.joints_relative_base:
@@ -413,6 +425,7 @@ class DP3(BasePolicy):
                 batch['obs'], batch['cond'], batch.get('future_cond'),
                 reference_anchor_index=0,
                 joints_condition_mode=self.joints_condition_mode,
+                condition_rotation_anchor=self.condition_rotation_anchor,
             )
             batch = dict(batch, obs=obs, cond=cond)
             if future is not None:
@@ -420,8 +433,8 @@ class DP3(BasePolicy):
         batch = self._augment_batch(batch)
         # Normalize inputs
         nobs = self._normalize_observations(batch['obs'])
-        ncond = self.normalizer.normalize(batch['cond'])
-        nfuture = self.normalizer.normalize(batch['future_cond']) if 'future_cond' in batch else None
+        ncond = self._normalize_conditions(batch['cond'])
+        nfuture = self._normalize_conditions(batch['future_cond']) if 'future_cond' in batch else None
         nactions = self.normalizer['action'].normalize(batch['action'])
         
         # Apply masking on normalized data (set to 0)
@@ -764,9 +777,9 @@ class DP3(BasePolicy):
 
         # Joint motion augmentation includes the object/reference PC. The
         # separate PC switch remains available for PC-only ablations.
-        if cfg.get('augment_condition_pointcloud', False) or (
+        if not self.mask_vis_cond and (cfg.get('augment_condition_pointcloud', False) or (
             self.use_joints_condition and cfg.get('augment_motion_condition', False)
-        ):
+        )):
             cond_pc = cond['condition_pointcloud']
             future_steps = 0
             if future_cond is not None:

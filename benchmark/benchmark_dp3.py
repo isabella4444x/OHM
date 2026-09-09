@@ -2189,6 +2189,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                         policy_obs, policy_cond, future_cond,
                         reference_anchor_index=0,
                         joints_condition_mode=policy.joints_condition_mode,
+                        condition_rotation_anchor=policy.condition_rotation_anchor,
                     )
                 expected_input_shapes = {
                     "obs.proprio": (n_prio_steps, configured_proprio_dim),

@@ -136,7 +136,11 @@ class TrainDP3Workspace:
             lastest_ckpt_path = self.get_checkpoint_path()
             if lastest_ckpt_path.is_file():
                 print(f"Resuming from checkpoint {lastest_ckpt_path}")
-                self.load_checkpoint(path=lastest_ckpt_path)
+                # Older checkpoints also serialized this post-Accelerator alias of model.
+                self.load_checkpoint(path=lastest_ckpt_path, exclude_keys=('unwrapped_model',))
+                # Epoch checkpoints are written before the end-of-epoch counters advance.
+                self.epoch += 1
+                self.global_step += 1
 
         # configure dataset
         dataset: BaseDataset
@@ -183,10 +187,16 @@ class TrainDP3Workspace:
             ema = hydra.utils.instantiate(
                 cfg.ema,
                 model=self.ema_model)
+            if cfg.training.resume:
+                ema.optimization_step = max(
+                    (int(state['step']) for state in self.optimizer.state.values() if 'step' in state),
+                    default=0,
+                ) * cfg.training.gradient_accumulate_every
 
         cfg.logging.name = str(cfg.logging.name)
         # Only initialize wandb on main process
         wandb_run = None
+        wandb_step_offset = 0
         if self.accelerator.is_main_process and cfg.logging.mode != "disabled":
             cprint("-----------------------------", "yellow")
             cprint(f"[WandB] group: {cfg.logging.group}", "yellow")
@@ -198,6 +208,11 @@ class TrainDP3Workspace:
                 config=OmegaConf.to_container(cfg, resolve=True),
                 **cfg.logging
             )
+            wandb_next_step = wandb_run.step
+            if cfg.logging.resume:
+                previous_run = wandb.Api().run(f"{wandb_run.entity}/{wandb_run.project}/{wandb_run.id}")
+                wandb_next_step = max(wandb_next_step, previous_run.lastHistoryStep + 1)
+            wandb_step_offset = max(0, wandb_next_step - self.global_step)
             wandb.config.update(
                 {
                     "output_dir": self.output_dir,
@@ -219,7 +234,7 @@ class TrainDP3Workspace:
         
         # training loop
         log_path = os.path.join(self.output_dir, 'logs.json.txt')
-        for local_epoch_idx in range(cfg.training.num_epochs):
+        for local_epoch_idx in range(self.epoch, cfg.training.num_epochs):
             step_log = dict()
             # ========= train for this epoch ==========
             self.model.train()
@@ -283,7 +298,7 @@ class TrainDP3Workspace:
                         # log of last step is combined with validation and rollout
                         # Only log on main process
                         if self.accelerator.is_main_process and wandb_run is not None:
-                            wandb_run.log(step_log, step=self.global_step)
+                            wandb_run.log(step_log, step=self.global_step + wandb_step_offset)
                         self.global_step += 1
 
                     if (cfg.training.max_train_steps is not None) \
@@ -423,7 +438,7 @@ class TrainDP3Workspace:
             # log of last step is combined with validation and rollout
             step_log = _sanitize_log(step_log)
             if self.accelerator.is_main_process and wandb_run is not None:
-                wandb_run.log(step_log, step=self.global_step)
+                wandb_run.log(step_log, step=self.global_step + wandb_step_offset)
             if self.accelerator.is_main_process:
                 with open(log_path, "a", encoding="utf-8") as log_file:
                     log_file.write(json.dumps(step_log) + "\n")

@@ -295,6 +295,7 @@ class CondEncoder(nn.Module):
         shared_mask_dim: int = 0,
         cond_pc_mask_idx: int = -1,
         use_pointcloud_source_mask: bool = True,
+        mask_vis_cond: bool = False,
     ):
         """Initialize condition encoder.
         
@@ -313,7 +314,8 @@ class CondEncoder(nn.Module):
         """
         super().__init__()
         self.hand_cond_shape = cond_space["motion_condition"]
-        self.cond_pc_shape = cond_space["condition_pointcloud"]
+        self.mask_vis_cond = bool(mask_vis_cond)
+        self.cond_pc_shape = cond_space.get("condition_pointcloud")
         
         cfg = dict(pointcloud_encoder_cfg) if pointcloud_encoder_cfg else {}
         self.num_points = cfg.get("num_points", -1)
@@ -325,7 +327,11 @@ class CondEncoder(nn.Module):
         logger.info(f"[CondEncoder] use_pointcloud_source_mask: {use_pointcloud_source_mask}")
         
         # Point cloud encoder
-        if shared_encoder is not None:
+        if self.mask_vis_cond:
+            self.pc_encoder = None
+            self.mask_dim = 0
+            self.cond_pc_mask_idx = -1
+        elif shared_encoder is not None:
             self.pc_encoder = shared_encoder
             self.mask_dim = shared_mask_dim if use_pointcloud_source_mask else 0
             self.cond_pc_mask_idx = cond_pc_mask_idx if use_pointcloud_source_mask else -1
@@ -347,7 +353,7 @@ class CondEncoder(nn.Module):
             self.hand_cond_shape[0], state_out_dim, net_arch, state_mlp_activation_fn
         ))
         
-        self.n_output_channels = out_channel + state_out_dim
+        self.n_output_channels = (0 if self.mask_vis_cond else out_channel) + state_out_dim
         logger.info(f"[CondEncoder] output dim: {self.n_output_channels}")
     
     def forward(self, cond: Dict) -> torch.Tensor:
@@ -359,6 +365,8 @@ class CondEncoder(nn.Module):
         Returns:
             Feature tensor [B, n_output_channels]
         """
+        if self.mask_vis_cond:
+            return self.state_mlp(cond["motion_condition"])
         cond_pc = cond["condition_pointcloud"]  # [B, K, 3]
         B, K, _ = cond_pc.shape
         
@@ -396,6 +404,7 @@ def create_obs_cond_encoders(
     use_observation_pointcloud: bool = True,
     use_depth: bool = False,
     depth_encoder_cfg: Dict = None,
+    mask_vis_cond: bool = False,
 ) -> Tuple[ObsEncoder, CondEncoder]:
     """Factory function to create ObsEncoder and CondEncoder.
     
@@ -491,6 +500,7 @@ def create_obs_cond_encoders(
     )
     
     cond_encoder = CondEncoder(
+        mask_vis_cond=mask_vis_cond,
         cond_space=cond_space,
         out_channel=out_channel,
         state_mlp_size=state_mlp_size,

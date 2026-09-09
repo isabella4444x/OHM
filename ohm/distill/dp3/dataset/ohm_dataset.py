@@ -82,9 +82,11 @@ class OHMDP3Dataset(BaseDataset):
         expected_use_actual_condition: bool | None = None,
         joints_relative_base: bool = False,
         joints_condition_mode: str = "q_qvel",
+        condition_rotation_anchor: str = "actual",
     ) -> None:
         self.joints_relative_base = bool(joints_relative_base)
         self.joints_condition_mode = joints_condition_mode
+        self.condition_rotation_anchor = condition_rotation_anchor
         if self.joints_relative_base and not expected_use_joints_condition:
             raise ValueError("joints_relative_base requires joint conditions")
         self.horizon = int(horizon)
@@ -685,6 +687,7 @@ class OHMDP3Dataset(BaseDataset):
                 data['obs'], data['cond'], data.get('future_cond'),
                 reference_anchor_index=0,
                 joints_condition_mode=self.joints_condition_mode,
+                condition_rotation_anchor=self.condition_rotation_anchor,
             )
             data['obs'], data['cond'] = obs, cond
             if future is not None:
