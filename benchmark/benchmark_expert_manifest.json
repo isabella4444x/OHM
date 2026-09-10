@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "defaults": {
+    "env": {
+      "num_envs": 32,
+      "num_eval_steps": 500,
+      "headless": true,
+      "video_enabled": false,
+      "randomization_mode": "none",
+      "randomize_trajectory": false,
+      "validate_trajectory": false,
+      "contact_enabled": true,
+      "benchmark_contact_force_threshold": 1,
+      "object_urdf_file": "assets/objects/largebox/largebox.urdf",
+      "object_pointcloud_path": "assets/objects/largebox/largebox_pc.npz",
+      "robot_pointcloud_path": "assets/robots/g1/pointclouds/main_mesh_collision_halfspherehand_links_pc.npz"
+    }
+  },
+  "methods": {
+    "rl_expert": {
+      "checkpoint": "../logs/rl/WholeBodyTracking/20260824_063716-g1_29dof_wbt_largebox_multi_10seq_traj_dr-locomotion/model_08000.pt"
+    }
+  },
+  "groups": {
+    "largebox_seen": [
+      {
+        "name": "sub7_8",
+        "motion_files": [
+          "../data/retargeting/converted_res/object_interaction/sub7_largebox_042_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub7_largebox_043_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub7_largebox_045_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub7_largebox_046_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub7_largebox_047_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub8_largebox_042_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub8_largebox_043_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub8_largebox_045_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub8_largebox_046_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub8_largebox_047_mj_w_obj.npz"
+        ]
+      }
+    ],
+    "largebox_unseen": [
+      {
+        "name": "sub3_003_004_005_sub7_8_044",
+        "motion_files": [
+          "../data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub3_largebox_004_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub3_largebox_005_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub7_largebox_044_mj_w_obj.npz",
+          "../data/retargeting/converted_res/object_interaction/sub8_largebox_044_mj_w_obj.npz"
+        ]
+      }
+    ]
+  }
+}
