@@ -490,14 +490,21 @@ class TrainDP3Workspace:
                     payload['state_dicts'][key] = _copy_to_cpu(state_dict) if use_thread else state_dict
             elif key in include_keys:
                 payload['pickles'][key] = dill.dumps(value)
+        def write_checkpoint():
+            temporary = path.with_name(f'{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
+            with temporary.open('wb') as handle:
+                torch.save(payload, handle, pickle_module=dill)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+
         if use_thread:
             self._saving_thread = threading.Thread(
-                target=lambda : torch.save(payload, path.open('wb'), pickle_module=dill))
+                target=write_checkpoint)
             self._saving_thread.start()
         else:
-            torch.save(payload, path.open('wb'), pickle_module=dill)
+            write_checkpoint()
         
-        del payload
         torch.cuda.empty_cache()
         return str(path.absolute())
     

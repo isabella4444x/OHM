@@ -686,7 +686,12 @@ def _build_policy_state(
                 with_base=with_base,
                 relative_pose_to_base=relative_pose_to_base,
                 use_joints_condition=use_joints_condition,
+                with_key_pose=bool(getattr(cfg.policy, "with_key_pose", False)),
             )
+            if bool(getattr(cfg.policy, "mask_vis_cond", False)):
+                return step_motion_condition, np.zeros(
+                    (env.num_envs, cond_object_points + cond_terrain_points, 3), dtype=np.float32
+                )
             # Object conditions are rollout goals, so eval always reads them from
             # the motion/reference trajectory. The processed dataset may align an
             # expert actual pose from t + 1 with sample t; preserve that temporal
@@ -1290,6 +1295,7 @@ def main() -> None:
         if bool(getattr(cfg.policy, 'joints_relative_base', False)):
             expected_proprio_dim = 93
             expected_motion_condition_dim = 38 if getattr(cfg.policy, 'joints_condition_mode', 'q_qvel') == 'q_only' else 67
+        expected_motion_condition_dim += 28 if getattr(cfg.policy, 'with_key_pose', False) else 0
     configured_proprio_dim = _shape_first_dim(cfg, "policy.shape_meta.obs.proprio")
     configured_motion_condition_dim = _shape_first_dim(
         cfg, "policy.shape_meta.cond.motion_condition"

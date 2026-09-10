@@ -22,13 +22,10 @@ results/
 # Local datasets
 assets/
 data/
-datasets/
 assets/*
-assets/
-data/
 data/*
-datasets/
-datasets/*
+dataset/
+dataset/*
 !data/README.md
 !data/raw/
 data/raw/*

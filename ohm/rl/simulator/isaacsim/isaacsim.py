@@ -233,9 +233,13 @@ class IsaacSim(BaseSimulator):
             asset_path = robot_asset_cfg.urdf_file
             full_urdf_path = os.path.abspath(os.path.join(asset_root, asset_path))
 
-            # Get local rank to avoid race conditions in multi-GPU setups
+            # Reuse local USDs across collection rounds. Isolate concurrent
+            # trainers by parent PID and their workers by rank.
             local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-            usd_conversion_dir = os.path.abspath(os.path.join(asset_root, f"converted_rank{local_rank}"))
+            usd_conversion_dir = os.path.join(
+                "/tmp", f"ohm_robot_usd_{os.getppid()}", f"rank{local_rank}"
+            )
+            logger.info(f"Robot USD conversion cache: {usd_conversion_dir}")
 
             spawn = sim_utils.UrdfFileCfg(
                 usd_dir=usd_conversion_dir,
@@ -243,7 +247,7 @@ class IsaacSim(BaseSimulator):
                 fix_base=robot_asset_cfg.fix_base_link,
                 merge_fixed_joints=robot_asset_cfg.collapse_fixed_joints,
                 replace_cylinders_with_capsules=robot_asset_cfg.replace_cylinder_with_capsule,
-                force_usd_conversion=True,
+                force_usd_conversion=False,
                 joint_drive=sim_utils.UrdfConverterCfg.JointDriveCfg(
                     gains=sim_utils.UrdfConverterCfg.JointDriveCfg.PDGainsCfg(
                         stiffness=0,

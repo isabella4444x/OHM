@@ -12,14 +12,17 @@ JOINTS_CONDITION_VERSION = "base_joint_q_qvel_v1"
 RELATIVE_JOINTS_VERSION = "reference_position_actual_rotation_v2"
 
 
-def relative_joint_inputs(obs, cond, future=None, *, reference_anchor_index=0, joints_condition_mode="q_qvel", condition_rotation_anchor="actual"):
+def relative_joint_inputs(obs, cond, future=None, *, reference_anchor_index=0, joints_condition_mode="q_qvel", condition_rotation_anchor="actual", with_key_pose=False, n_obs_steps=2):
     """Convert raw transport tensors to 93D/67D model inputs (NumPy or Torch).
 
     The selected reference slot anchors position, including extra-future slots.
     OHM deliberately uses dense slot zero, unlike InstinctLab's current-time
     reference_frame. This includes the historical slot when n_obs_steps > 1.
-    Rotation uses the same window anchor in window_start mode; legacy actual
-    mode uses the last proprio observation. Quaternions are xyzw.
+    window_start anchors both to the target window. actual_window_start anchors
+    both to actual robot pose at that timestamp, retaining tracking error.
+    Legacy actual mode anchors only rotation to the last proprio observation.
+    Optional key poses are already relative to each timestamp's target torso.
+    Quaternions are xyzw.
     Raw pose channels are conversion metadata, never proprio encoder inputs.
     """
     import torch
@@ -30,10 +33,11 @@ def relative_joint_inputs(obs, cond, future=None, *, reference_anchor_index=0, j
     p = tensor(obs["proprio"])
     dense = tensor(cond["motion_condition"])
     q_only = joints_condition_mode == "q_only"
-    if p.shape[-1] == 93 and dense.shape[-1] == (38 if q_only else 67):
+    key_dim = 28 if with_key_pose else 0
+    if p.shape[-1] == 93 and dense.shape[-1] == (38 if q_only else 67) + key_dim:
         return obs, cond, future
-    if dense.shape[-1] != 65 or p.shape[-1] != 100:
-        raise ValueError("Relative joints expects raw proprio100 + motion65 or converted93/67")
+    if dense.shape[-1] != 65 + key_dim or p.shape[-1] != 100:
+        raise ValueError(f"Relative joints expects raw proprio100 + motion{65 + key_dim}, or converted proprio93 + motion{(38 if q_only else 67) + key_dim}")
     if not 0 <= reference_anchor_index < dense.shape[-2]:
         raise ValueError("Reference anchor must lie inside the dense condition window")
     actual_quat = p[..., -1, 3:7]
@@ -50,8 +54,14 @@ def relative_joint_inputs(obs, cond, future=None, *, reference_anchor_index=0, j
     anchor = dense[..., reference_anchor_index:reference_anchor_index + 1, :7]
     anchor_position = anchor[..., :3]
     reference_rotation = rotation(anchor[..., 3:7])
+    if condition_rotation_anchor == "actual_window_start":
+        # Proprio and visual histories end at the same t. Select actual(s),
+        # s = t - (n_obs_steps - 1) * stride, not the oldest proprio slot.
+        actual_anchor = p[..., -int(n_obs_steps), :7].unsqueeze(-2)
+        anchor_position = actual_anchor[..., :3]
+        reference_rotation = rotation(actual_anchor[..., 3:7])
     rotation_anchor = (
-        reference_rotation if condition_rotation_anchor == "window_start"
+        reference_rotation if condition_rotation_anchor in ("window_start", "actual_window_start")
         else rotation(actual_quat).unsqueeze(-3)
     )
     def convert(values):
@@ -60,8 +70,11 @@ def relative_joint_inputs(obs, cond, future=None, *, reference_anchor_index=0, j
         rot = rotation_anchor.transpose(-1, -2) @ rotation(values[..., 3:7])
         # InstinctLab tan/normal: rotated x and z axes, NOT first two rows.
         rot6 = torch.cat((rot[..., :, 0], rot[..., :, 2]), dim=-1)
-        joints = values[..., 7:36] if q_only else values[..., 7:]
-        result = torch.cat((pos, rot6, joints), dim=-1)
+        joints = values[..., 7:36] if q_only else values[..., 7:65]
+        parts = [pos, rot6, joints]
+        if with_key_pose:
+            parts.append(values[..., 65:93])
+        result = torch.cat(parts, dim=-1)
         return result.numpy() if numpy_input else result
     result_obs = {k: v for k, v in obs.items() if k != "actual_base_quaternion"}
     result_obs["proprio"] = obs["proprio"][..., 7:] if p.shape[-1] == 100 else obs["proprio"]
@@ -83,7 +96,7 @@ def validate_joints_options(with_base: bool, include_vel: bool, include_prev: bo
         )
 
 
-def build_joint_motion_condition(channels, metadata, *, actual: bool = False):
+def build_joint_motion_condition(channels, metadata, *, actual: bool = False, with_key_pose: bool = False):
     prefix = "robot" if actual else "reference"
     names_key = "body_names" if actual else "tracked_body_names"
     names = list(metadata[names_key])
@@ -99,10 +112,20 @@ def build_joint_motion_condition(channels, metadata, *, actual: bool = False):
     if pos.shape != (len(q), len(names), 3) or quat.shape != (len(q), len(names), 4):
         raise ValueError("Joint condition base poses must align with q/qvel and body names")
     values = np.concatenate([pos[:, torso], quat[:, torso], q, qvel], axis=-1)
+    if with_key_pose:
+        from ohm.distill.dp3.pointcloud_utils import transform_poses_to_base
+        endpoints = [names.index(name) for name in (
+            "left_wrist_yaw_link", "right_wrist_yaw_link",
+            "left_ankle_roll_link", "right_ankle_roll_link",
+        )]
+        key_pos, key_quat = transform_poses_to_base(
+            pos[:, endpoints], quat[:, endpoints], pos[:, torso], quat[:, torso]
+        )
+        values = np.concatenate([values, np.concatenate([key_pos, key_quat], axis=-1).reshape(len(q), 28)], axis=-1)
     if not np.isfinite(values).all():
         raise ValueError("Joint motion condition contains non-finite values")
     return values, {
-        "dimension": 65,
+        "dimension": values.shape[-1],
         "representation": JOINTS_CONDITION_VERSION,
         "source": "actual" if actual else "reference",
         "slices": {"base": [0, 7], "joint_pos": [7, 36], "joint_vel": [36, 65]},

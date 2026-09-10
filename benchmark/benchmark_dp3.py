@@ -8,8 +8,8 @@ No shell script or external evaluator process is invoked.
 /root/.holosoma_deps/miniconda3/envs/hssim/bin/python \
   benchmark/benchmark_dp3.py run \
   --manifest benchmark/benchmark_manifest.json \
-  --output-dir results/benchmark/0908_dp3_p6_rel \
-  --gpus 0 \
+  --output-dir results/benchmark/0910_dagger_w_wrists \
+  --gpus 0,1 \
   --num-workers 2 \
   --video \
   --video-length 500 \
@@ -832,7 +832,12 @@ def _build_policy_state(
                 with_base=with_base,
                 relative_pose_to_base=relative_pose_to_base,
                 use_joints_condition=use_joints_condition,
+                with_key_pose=bool(getattr(cfg.policy, "with_key_pose", False)),
             )
+            if bool(getattr(cfg.policy, "mask_vis_cond", False)):
+                return step_motion_condition, np.zeros(
+                    (env.num_envs, cond_object_points + cond_terrain_points, 3), dtype=np.float32
+                )
             # Object conditions are rollout goals, so eval always reads them from
             # the motion/reference trajectory. The processed dataset may align an
             # expert actual pose from t + 1 with sample t; preserve that temporal
@@ -1429,6 +1434,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
         if bool(getattr(cfg.policy, 'joints_relative_base', False)):
             expected_proprio_dim = 93
             expected_motion_condition_dim = 38 if getattr(cfg.policy, 'joints_condition_mode', 'q_qvel') == 'q_only' else 67
+        expected_motion_condition_dim += 28 if getattr(cfg.policy, 'with_key_pose', False) else 0
     configured_proprio_dim = _shape_first_dim(cfg, "policy.shape_meta.obs.proprio")
     configured_motion_condition_dim = _shape_first_dim(
         cfg, "policy.shape_meta.cond.motion_condition"
@@ -2190,6 +2196,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                         reference_anchor_index=0,
                         joints_condition_mode=policy.joints_condition_mode,
                         condition_rotation_anchor=policy.condition_rotation_anchor,
+                        with_key_pose=policy.with_key_pose, n_obs_steps=policy.n_obs_steps,
                     )
                 expected_input_shapes = {
                     "obs.proprio": (n_prio_steps, configured_proprio_dim),
@@ -2596,6 +2603,8 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
             "include_hands": bool(aligned_ego_cfg.include_hands),
             "include_foots": bool(aligned_ego_cfg.include_foots),
             "object_condition_source": "motion_reference",
+            "mask_vis_cond": bool(getattr(cfg.policy, "mask_vis_cond", False)),
+            "condition_pc_built": not bool(getattr(cfg.policy, "mask_vis_cond", False)),
             "object_condition_timestep_offset": object_condition_timestep_offset,
             "obs_point_budget_components": {
                 "object": obs_object_points,

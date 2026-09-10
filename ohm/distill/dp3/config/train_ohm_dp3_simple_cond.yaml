@@ -9,6 +9,8 @@ exp_name: ohm_dp3_simple_cond
 
 # True: exclude all dense/extra-future visual goals; retain motion and observations.
 mask_vis_cond: true
+with_key_pose: true  # Four same-time torso-relative endpoint poses: 4 * (pos3 + quat4).
+dagger_normalizer: fixed  # Identity observations/conditions; action_clip range maps to [-1,1]. No offline data.
 
 horizon: 8
 n_obs_steps: 2
@@ -49,12 +51,13 @@ use_joints_condition: ${task.use_joints_condition}
 use_actual_condition: ${task.use_actual_condition}
 joints_relative_base: true
 joints_condition_mode: q_only  # q_only (38D) or q_qvel (67D); proprio retains qvel.
-condition_rotation_anchor: window_start  # Both pos/rot relative to dense condition slot 0.
+condition_rotation_anchor: actual_window_start  # All target base poses relative to actual base at dense slot 0.
 
-# Processed files remain reusable raw transport data (proprio100/motion65).
-# At each sampled window: proprio drops absolute torso pose (93D); condition
-# becomes pos3 + tan-normal6 + q29 (38D in q_only mode). Position is relative to the
-# dense window's condition slot0, as is rotation (actual or reference source).
+# Online raw transport: proprio100; motion65 plus optional 28D key poses.
+# Model input: proprio93; relative base9 + q29 (+qvel29) + optional key poses28.
+# Base goals share actual torso at the first dense timestamp as their anchor.
+# Key poses use each target timestamp's own torso frame. Old motion65 datasets
+# do not contain these additional measured/reference endpoint poses.
 task:
   joints_relative_base: ${joints_relative_base}
   shape_meta:
@@ -63,13 +66,14 @@ task:
         shape: [93]
     cond:
       motion_condition:
-        shape: ["${eval:'38 if \"${joints_condition_mode}\" == \"q_only\" else 67'}"]
+        shape: ["${eval:'(38 if \"${joints_condition_mode}\" == \"q_only\" else 67) + (28 if ${with_key_pose} else 0)'}"]
   dataset:
     joints_relative_base: ${joints_relative_base}
     joints_condition_mode: ${joints_condition_mode}
     condition_rotation_anchor: ${condition_rotation_anchor}
 
 policy:
+  with_key_pose: ${with_key_pose}
   mask_vis_cond: ${mask_vis_cond}
   _target_: ohm.distill.dp3.policy.dp3.DP3
   shape_meta: ${shape_meta}

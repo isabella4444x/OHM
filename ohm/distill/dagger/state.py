@@ -389,6 +389,7 @@ class PolicyStateBuilder:
             if bool(getattr(student_cfg.policy, 'joints_relative_base', False)):
                 expected_proprio_dim = 93
                 expected_motion_dim = 38 if getattr(student_cfg.policy, 'joints_condition_mode', 'q_qvel') == 'q_only' else 67
+            expected_motion_dim += 28 if getattr(student_cfg.policy, 'with_key_pose', False) else 0
         actual_motion_dim = int(
             student_cfg.policy.shape_meta.cond.motion_condition.shape[0]
         )
@@ -639,8 +640,14 @@ class PolicyStateBuilder:
                     with_base=self.with_base,
                     relative_pose_to_base=self.relative_pose_to_base,
                     use_joints_condition=self.use_joints_condition,
+                    with_key_pose=bool(getattr(self.cfg.policy, "with_key_pose", False)),
                 )
 
+                if bool(getattr(self.cfg.policy, "mask_vis_cond", False)):
+                    return motion_condition, np.zeros(
+                        (env.num_envs, self.contract.cond_object_points + self.contract.cond_terrain_points, 3),
+                        dtype=np.float32,
+                    )
                 if use_actual_condition:
                     # Diagnostic-only path. DAgGER policy inference uses the
                     # reference branch below; the collector obtains the
@@ -787,7 +794,8 @@ class PolicyStateBuilder:
             "robot_joint_pos": _numpy(sim.dof_pos),
             "robot_joint_vel": _numpy(sim.dof_vel),
         }
-        values, _ = build_joint_motion_condition(channels, _metadata(env, self.motion), actual=True)
+        values, _ = build_joint_motion_condition(channels, _metadata(env, self.motion), actual=True,
+            with_key_pose=bool(getattr(self.cfg.policy, "with_key_pose", False)))
         return torch.as_tensor(values, device=env.device, dtype=torch.float32)
 
     def build_actual_object_condition_pointcloud(self) -> torch.Tensor:
@@ -800,6 +808,11 @@ class PolicyStateBuilder:
         Vid2Dex. Policy inference itself always uses reference conditions.
         """
         env = self.env
+        if bool(getattr(self.cfg.policy, "mask_vis_cond", False)):
+            return torch.zeros(
+                (env.num_envs, self.contract.cond_object_points + self.contract.cond_terrain_points, 3),
+                device=env.device, dtype=torch.float32,
+            )
         simulator = env.simulator
         origins = _env_origins(env)
         body_names = [

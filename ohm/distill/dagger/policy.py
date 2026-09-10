@@ -152,11 +152,24 @@ def load_student(
             raise KeyError(f"Student checkpoint has no model state: {checkpoint}")
         model.load_state_dict(state_dicts[state_key])
     else:
-        dataset = hydra.utils.instantiate(cfg.task.dataset)
-        if not isinstance(dataset, BaseDataset):
-            raise TypeError(f"Expected BaseDataset, got {type(dataset)}")
-        model.set_normalizer(dataset.get_normalizer())
-        del dataset
+        if cfg.get("dagger_normalizer", "dataset") == "fixed":
+            from ohm.distill.dp3.model.common.normalizer import LinearNormalizer, SingleFieldLinearNormalizer
+            normalizer = LinearNormalizer()
+            keys = set(cfg.shape_meta.obs) | set(cfg.shape_meta.cond) | {"action"}
+            for key in keys:
+                normalizer[key] = SingleFieldLinearNormalizer.create_identity()
+            # Diffusion clips normalized predictions to [-1,1]. Cover the
+            # configured executable label range rather than clipping actions
+            # accidentally to [-1,1] in physical policy-output units.
+            bounds = torch.tensor(list(cfg.task.dataset.action_clip), dtype=torch.float32)
+            normalizer.fit({"action": bounds[:, None].expand(-1, model.action_dim)}, mode="limits")
+            model.set_normalizer(normalizer)
+        else:
+            dataset = hydra.utils.instantiate(cfg.task.dataset)
+            if not isinstance(dataset, BaseDataset):
+                raise TypeError(f"Expected BaseDataset, got {type(dataset)}")
+            model.set_normalizer(dataset.get_normalizer())
+            del dataset
 
     model.to(device)
     return model, cfg, payload

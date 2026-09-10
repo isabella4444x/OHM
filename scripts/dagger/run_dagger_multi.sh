@@ -14,12 +14,15 @@ cd "$PROJECT_ROOT"
 OPEN_FILE_LIMIT="${OPEN_FILE_LIMIT:-65536}"
 ulimit -Sn "$OPEN_FILE_LIMIT"
 
+# Conda activation hooks inspect optional, unset CUDA environment variables.
+set +u
 if [[ -f "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh" ]]; then
   source "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh"
   conda activate hssim
 elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
+set -u
 
 # RL teacher/expert checkpoint. Student and expert are intentionally separate.
 # EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260731_142914-g1_29dof_wbt_largebox_multi_3seq_traj_dr-locomotion/model_29999.pt}"
@@ -27,15 +30,17 @@ fi
 EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260824_063716-g1_29dof_wbt_largebox_multi_10seq_traj_dr-locomotion/model_08000.pt}"
 
 # Empty means initialize a new student. A non-empty path loads that student.
-# STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-}"
+STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-}"
 # STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-logs/dp3/2026.08.31/11.56.39_train_ohm_dp3_with_dynamics_aug_ohm_processed_dynamics/checkpoints/best.ckpt}"
-STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-logs/dp3/2026.09.07/18.07.24_train_ohm_dp3_joint_relative_ohm_processed_joints/checkpoints/best.ckpt}"
+# Stable initialization snapshot; best.ckpt may be replaced by a concurrent distill run.
+# STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-logs/dp3/2026.09.09/11.47.12_train_ohm_dp3_simple_cond_ohm_processed_joints/checkpoints/best.ckpt}"
 
 [[ "${STUDENT_CHECKPOINT,,}" == "null" ]] && STUDENT_CHECKPOINT=""
-# Hydra student architecture/training config.  The augmented dynamics config
-# keeps the finalized 128-D proprio contract and applies condition augmentation
-# only during student updates; collection rollout and evaluation remain clean.
-STUDENT_CONFIG_NAME="${STUDENT_CONFIG_NAME:-train_ohm_dp3_with_dynamics_aug}"
+# Student architecture is explicit. Fresh simple-cond: proprio93, motion66
+# with four key poses (38 without), no target visual condition by default.
+STUDENT_CONFIG_NAME="${STUDENT_CONFIG_NAME:-train_ohm_dp3_simple_cond}"
+WITH_KEY_POSE="${WITH_KEY_POSE:-True}"
+MASK_VIS_COND="${MASK_VIS_COND:-True}"
 DEFAULT_MOTION_FILES="data/retargeting/converted_res/object_interaction/sub7_largebox_042_mj_w_obj.npz"
 DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub7_largebox_043_mj_w_obj.npz"
 DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub7_largebox_045_mj_w_obj.npz"
@@ -141,8 +146,8 @@ case "$ROLLOUT_MODE" in
     EXPERT_PROB_DECAY=1.0
     ;;
   teacher_mix)
-    EXPERT_PROB_START="${EXPERT_PROB_START:-0.9}"
-    EXPERT_PROB_END="${EXPERT_PROB_END:-0.2}"
+    EXPERT_PROB_START="${EXPERT_PROB_START:-0.95}"
+    EXPERT_PROB_END="${EXPERT_PROB_END:-0.4}"
     EXPERT_PROB_DECAY="${EXPERT_PROB_DECAY:-0.98}"
     ;;
   half_half)
@@ -173,7 +178,7 @@ OBJECT_CONDITION_TIMESTEP_OFFSET="${OBJECT_CONDITION_TIMESTEP_OFFSET:-1}"
 # True: Stage-2 Vid2Dex-style hindsight relabeling. Rollout inference still
 # uses the reference motion condition, while replay pairs actual
 # object(t+offset) with the action that was really executed at t.
-USE_ACTUAL_CONDITION="${USE_ACTUAL_CONDITION:-True}"
+USE_ACTUAL_CONDITION="${USE_ACTUAL_CONDITION:-False}"
 ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-2.5}"
 VIEWER_ENABLE_TRACKING="${VIEWER_ENABLE_TRACKING:-True}"
 OUTPUT_DIR="${OUTPUT_DIR:-logs/dagger/$(date +%Y.%m.%d/%H.%M.%S)_largebox_dp3_multi_dagger}"
@@ -313,6 +318,8 @@ ARGS=(
   --robot-pointcloud-path "$ROBOT_POINTCLOUD_PATH"
   --object-condition-timestep-offset "$OBJECT_CONDITION_TIMESTEP_OFFSET"
   --student-override "camera.use_d435_camera=$USE_D435_CAMERA_HYDRA"
+  --student-override "with_key_pose=${WITH_KEY_POSE,,}"
+  --student-override "mask_vis_cond=${MASK_VIS_COND,,}"
 )
 [[ -n "$COLLECT_STEPS_BEFORE_TRAINING" ]] && ARGS+=(--collect-steps-before-training "$COLLECT_STEPS_BEFORE_TRAINING")
 if [[ -n "$WORKER_DEVICES" ]]; then

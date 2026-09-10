@@ -520,6 +520,7 @@ def _build_motion_condition(
     relative_pose_to_base: bool = False,
     use_joints_condition: bool = False,
     use_actual_condition: bool = False,
+    with_key_pose: bool = False,
 ) -> tuple[np.ndarray, dict[str, object]]:
     """Build a reference base/endpoint target from retargeted body poses.
 
@@ -530,7 +531,7 @@ def _build_motion_condition(
     if use_joints_condition:
         if not with_base:
             raise ValueError("Joint motion condition requires with_base=True")
-        return build_joint_motion_condition(channels, metadata, actual=use_actual_condition)
+        return build_joint_motion_condition(channels, metadata, actual=use_actual_condition, with_key_pose=with_key_pose)
     positions = channels.get("reference_body_pos_w")
     quaternions = channels.get("reference_body_quat_w")
     tracked_names = [str(name) for name in metadata.get("tracked_body_names", [])]
