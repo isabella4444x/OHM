@@ -133,20 +133,29 @@ The default failure profile is task/interaction oriented rather than a copy of
 `BadTrackingZOnly`:
 
 - non-finite simulator/action state terminates immediately;
-- robot root height below 0.30 m or robot-root tilt error relative to the
-  per-environment reference above 60 degrees is a stability failure. The tilt
-  error is the angle between the reference and actual root up axes, so pure yaw
-  error does not count as a fall;
-- task-object translation above 0.25 m or rotation above 90 degrees from the
+- absolute actual-vs-reference base height error above 0.30 m or the norm of
+  the reference-vs-actual base projected-gravity difference above 0.8 is a
+  stability failure. The gravity metric uses the same reference link as DAgger;
+  pure world-yaw differences do not change projected gravity. Adjust the latter
+  with `--reference-gravity-error`. The old root-up-axis angle is diagnostic only by default;
+- task-object absolute z error above 0.25 m or rotation above 90 degrees from the
   final per-environment task reference is an interaction/task-state failure;
+- choose object position failure mode with `--object-pos-error-mode`:
+  `xyz` uses Euclidean xyz distance, `z` (default) uses absolute z
+  difference, and `xy` uses Euclidean xy distance. All use the single
+  threshold `--object-translation-m 0.25` (`none` disables position failure).
+  New traces record all three metrics for later recomputation. Old traces with
+  only 3D distance support `xyz` but cannot recover z/xy errors;
 - ordinary failures must persist for 3 steps and no termination is eligible
   before step 3;
 - absolute world-upright tilt remains recorded as `robot_tilt_rad` for
   diagnostics and can be enabled with `--robot-tilt-max-rad`, but is disabled
   by default;
-- reference root/key-body tracking thresholds are disabled by default, but can
-  be enabled with `--reference-height-m`, `--reference-gravity-z`, and
-  `--key-body-height-m` for a BadTracking-style ablation.
+- base height error is `abs(ref_pos_w.z - robot_ref_pos_w.z)`, comparing the
+  same configured reference link. Adjust it with `--reference-height-m`;
+  fixed minimum root height is disabled by default (`--robot-root-height-min-m none`);
+- reference gravity/key-body tracking thresholds remain disabled by default;
+  enable them with `--reference-gravity-z` and `--key-body-height-m`.
 
 Contact mismatch termination is disabled by default. Set it explicitly with
 `--use_contact_mismatch_terminate=True` or

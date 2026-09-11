@@ -147,3 +147,36 @@ class BadTrackingZOnly(BadTracking):
             motion_command.body_pos_relative_w[:, body_idx, -1] - motion_command.robot_body_pos_w[:, body_idx, -1]
         )
         return torch.any(error > self.bad_motion_body_pos_threshold, dim=-1)
+
+
+class DAggerBadTracking(BadTrackingZOnly):
+    """DAgger tracking failures with a consecutive-step buffer; RL is unchanged."""
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.object_pos_error_mode = cfg.params["object_pos_error_mode"]
+        self.consecutive_failure_steps = cfg.params["consecutive_failure_steps"]
+        self.failure_count = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+
+    def bad_ref_ori(self, motion_command):
+        gravity = gravity_vector(self.env)
+        target = quat_rotate_inverse(motion_command.ref_quat_w, gravity, w_last=True)
+        actual = quat_rotate_inverse(motion_command.robot_ref_quat_w, gravity, w_last=True)
+        return torch.linalg.vector_norm(target - actual, dim=-1) > self.bad_ref_ori_threshold
+
+    def bad_object_pos(self, motion_command):
+        delta = motion_command.object_pos_w - motion_command.simulator_object_pos_w
+        axes = {"xyz": [0, 1, 2], "z": [2], "xy": [0, 1]}[self.object_pos_error_mode]
+        return torch.linalg.vector_norm(delta[..., axes], dim=-1) > self.bad_object_pos_threshold
+
+    def __call__(self, env, **kwargs):
+        failure = super().__call__(env, **kwargs)
+        self.failure_count[:] = torch.where(failure, self.failure_count + 1, 0)
+        return self.failure_count >= self.consecutive_failure_steps
+
+    def reset(self, env_ids=None):
+        super().reset(env_ids)
+        if env_ids is None:
+            self.failure_count.zero_()
+        else:
+            self.failure_count[env_ids] = 0

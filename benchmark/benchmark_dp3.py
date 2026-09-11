@@ -1947,10 +1947,13 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
         temporal_trace_rows: list[dict[str, Any]] = []
         benchmark_extra_error_names = (
             "object_translation_error_m",
+            "object_height_error_m",
+            "object_xy_error_m",
             "object_rotation_error_rad",
             "reference_robot_tilt_error_rad",
             "reference_height_error_m",
             "reference_gravity_z_error",
+            "reference_gravity_error",
             "key_body_height_error_max_m",
         )
         benchmark_stability_names = (
@@ -2020,6 +2023,13 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                         eval_motion.object_pos_w - eval_motion.simulator_object_pos_w,
                         dim=-1,
                     ).reshape(env.num_envs, -1).mean(dim=1)
+                    benchmark_step_metrics["object_height_error_m"] = torch.abs(
+                        eval_motion.object_pos_w[..., 2] - eval_motion.simulator_object_pos_w[..., 2]
+                    ).reshape(env.num_envs, -1).mean(dim=1)
+                    benchmark_step_metrics["object_xy_error_m"] = torch.norm(
+                        eval_motion.object_pos_w[..., :2] - eval_motion.simulator_object_pos_w[..., :2],
+                        dim=-1,
+                    ).reshape(env.num_envs, -1).mean(dim=1)
                     benchmark_step_metrics["object_rotation_error_rad"] = quat_error_magnitude(
                         eval_motion.object_quat_w,
                         eval_motion.simulator_object_quat_w,
@@ -2044,6 +2054,9 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                     )
                     benchmark_step_metrics["reference_gravity_z_error"] = torch.abs(
                         motion_projected_gravity[:, 2] - robot_projected_gravity[:, 2]
+                    )
+                    benchmark_step_metrics["reference_gravity_error"] = torch.linalg.vector_norm(
+                        motion_projected_gravity - robot_projected_gravity, dim=-1
                     )
                     tracked_names = list(eval_motion.motion_cfg.body_names_to_track)
                     key_names = (
@@ -2781,13 +2794,15 @@ RESULTS_NAME = "benchmark_results.json"
 @dataclass(frozen=True)
 class Thresholds:
     nan_terminate: bool = True
-    robot_root_height_min_m: float | None = 0.30
-    reference_robot_tilt_error_max_rad: float | None = 1.0471975512
+    robot_root_height_min_m: float | None = None
+    reference_robot_tilt_error_max_rad: float | None = None
     robot_tilt_max_rad: float | None = None
+    object_pos_error_mode: str = "z"
     object_translation_m: float | None = 0.25
     object_rotation_rad: float | None = 1.5707963268
-    reference_height_m: float | None = None
+    reference_height_m: float | None = 0.30
     reference_gravity_z: float | None = None
+    reference_gravity_error: float | None = 0.8
     key_body_height_m: float | None = None
     use_contact_mismatch_terminate: bool = False
     contact_mismatch_fraction: float = 0.0
@@ -3123,10 +3138,14 @@ def summarize_raw(path: Path, thresholds: Thresholds, include_partial: bool = Fa
             thresholds.reference_robot_tilt_error_max_rad,
         ),
         ("robot_tilt_rad", thresholds.robot_tilt_max_rad),
-        ("object_translation_error_m", thresholds.object_translation_m),
+        ({"xyz": "object_translation_error_m",
+          "z": "object_height_error_m",
+          "xy": "object_xy_error_m"}[thresholds.object_pos_error_mode],
+         thresholds.object_translation_m),
         ("object_rotation_error_rad", thresholds.object_rotation_rad),
         ("reference_height_error_m", thresholds.reference_height_m),
         ("reference_gravity_z_error", thresholds.reference_gravity_z),
+        ("reference_gravity_error", thresholds.reference_gravity_error),
         ("key_body_height_error_max_m", thresholds.key_body_height_m),
     )
     minimum_fields = (("robot_root_height_m", thresholds.robot_root_height_min_m),)
@@ -3573,9 +3592,11 @@ def _thresholds_from_args(args: argparse.Namespace) -> Thresholds:
         reference_robot_tilt_error_max_rad=args.reference_robot_tilt_error_max_rad,
         robot_tilt_max_rad=args.robot_tilt_max_rad,
         object_translation_m=args.object_translation_m,
+        object_pos_error_mode=args.object_pos_error_mode,
         object_rotation_rad=args.object_rotation_rad,
         reference_height_m=args.reference_height_m,
         reference_gravity_z=args.reference_gravity_z,
+        reference_gravity_error=args.reference_gravity_error,
         key_body_height_m=args.key_body_height_m,
         use_contact_mismatch_terminate=args.use_contact_mismatch_terminate,
         contact_mismatch_fraction=args.contact_mismatch_fraction,
@@ -3874,14 +3895,14 @@ def _optional_float(value: str) -> float | None:
 
 def _add_threshold_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--nan-terminate", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--robot-root-height-min-m", type=_optional_float, default=0.30)
+    parser.add_argument("--robot-root-height-min-m", type=_optional_float, default=None)
     parser.add_argument(
         "--reference-robot-tilt-error-max-rad",
         type=_optional_float,
-        default=1.0471975512,
+        default=None,
         help=(
             "Maximum angle between the current robot-root up axis and the "
-            "per-environment reference-root up axis; default 60 degrees. "
+            "per-environment reference-root up axis; disabled by default. "
             "Pure yaw error is ignored."
         ),
     )
@@ -3891,10 +3912,16 @@ def _add_threshold_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Optional absolute world-upright tilt threshold; disabled by default.",
     )
-    parser.add_argument("--object-translation-m", type=_optional_float, default=0.25)
+    parser.add_argument("--object-pos-error-mode", choices=("xyz", "z", "xy"),
+                        default="z", help="Object position pre-termination metric.")
+    parser.add_argument("--object-translation-m", type=_optional_float, default=0.25,
+                        help="Object position error threshold in meters for the selected mode; 'none' disables it.")
     parser.add_argument("--object-rotation-rad", type=_optional_float, default=1.5707963268)
-    parser.add_argument("--reference-height-m", type=_optional_float, default=None)
+    parser.add_argument("--reference-height-m", type=_optional_float, default=0.30,
+                        help="Maximum absolute actual-vs-reference base height error in meters; default 0.30.")
     parser.add_argument("--reference-gravity-z", type=_optional_float, default=None)
+    parser.add_argument("--reference-gravity-error", type=_optional_float, default=0.8,
+                        help="Maximum norm of reference-vs-actual projected gravity difference.")
     parser.add_argument("--key-body-height-m", type=_optional_float, default=None)
     parser.add_argument(
         "--use_contact_mismatch_terminate", "--use-contact-mismatch-terminate",

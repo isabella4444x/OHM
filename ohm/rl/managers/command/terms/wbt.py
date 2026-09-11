@@ -1111,6 +1111,10 @@ class MotionCommand(CommandTermBase):
             source_end,
         )
         ended_env_ids = torch.where(self.time_steps >= per_motion_end)[0]
+        if self._env.full_fill:
+            # Do not start another motion while the collector drains this round.
+            self.time_steps.copy_(torch.minimum(self.time_steps, per_motion_end - 1))
+            ended_env_ids = ended_env_ids[:0]
         if ended_env_ids.numel() > 0:
             self.reset(ended_env_ids)
             # Flush the mutated root/dof state into the simulator so that

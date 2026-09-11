@@ -50,6 +50,13 @@ def _state_metrics(env, eval_motion, args, device):
             eval_motion.object_pos_w - eval_motion.simulator_object_pos_w,
             dim=-1,
         ).reshape(env.num_envs, -1).mean(dim=1)
+        benchmark_step_metrics["object_height_error_m"] = torch.abs(
+            eval_motion.object_pos_w[..., 2] - eval_motion.simulator_object_pos_w[..., 2]
+        ).reshape(env.num_envs, -1).mean(dim=1)
+        benchmark_step_metrics["object_xy_error_m"] = torch.norm(
+            eval_motion.object_pos_w[..., :2] - eval_motion.simulator_object_pos_w[..., :2],
+            dim=-1,
+        ).reshape(env.num_envs, -1).mean(dim=1)
         benchmark_step_metrics["object_rotation_error_rad"] = quat_error_magnitude(
             eval_motion.object_quat_w,
             eval_motion.simulator_object_quat_w,
@@ -74,6 +81,9 @@ def _state_metrics(env, eval_motion, args, device):
         )
         benchmark_step_metrics["reference_gravity_z_error"] = torch.abs(
             motion_projected_gravity[:, 2] - robot_projected_gravity[:, 2]
+        )
+        benchmark_step_metrics["reference_gravity_error"] = torch.linalg.vector_norm(
+            motion_projected_gravity - robot_projected_gravity, dim=-1
         )
         tracked_names = list(eval_motion.motion_cfg.body_names_to_track)
         key_names = (

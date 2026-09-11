@@ -159,7 +159,12 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
     parser.add_argument("--buffer-capacity", type=int, default=200_000)
     parser.add_argument("--bc-prefill-steps", type=int, default=10_000)
     parser.add_argument("--min-buffer-size-before-training", type=int, default=1_000)
-    parser.add_argument("--min-episode-len-to-save", type=int, default=1)
+    parser.add_argument("--min-episode-len-to-save", type=int, default=None)
+    parser.add_argument("--object-pos-error-mode", choices=("xyz", "z", "xy"), default=None)
+    parser.add_argument("--consecutive-failure-steps", type=int, default=None)
+    parser.add_argument("--object-translation-m", type=float, default=None)
+    parser.add_argument("--object-rotation-rad", type=float, default=None)
+    parser.add_argument("--reference-gravity-error", type=float, default=None)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument(
         "--train-passes-per-collection",
@@ -254,6 +259,21 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
         ),
     )
     return parser.parse_known_args(argv)
+
+
+def _resolve_collection_defaults(args, student_cfg):
+    defaults = {
+        "min_episode_len_to_save": 3,
+        "object_pos_error_mode": "z",
+        "consecutive_failure_steps": 3,
+        "object_translation_m": 0.25,
+        "object_rotation_rad": 1.5707963267948966,
+        "reference_gravity_error": 0.8,
+    }
+    collection_cfg = student_cfg.get("dagger", {})
+    for key, default in defaults.items():
+        if getattr(args, key) is None:
+            setattr(args, key, collection_cfg.get(key, default))
 
 
 def build_dagger_config(args: argparse.Namespace) -> DAggerConfig:
@@ -453,6 +473,11 @@ def _collection_worker_command(
         "--steps-per-epoch", str(worker_steps),
         "--buffer-capacity", str(args.buffer_capacity),
         "--min-episode-len-to-save", str(args.min_episode_len_to_save),
+        "--object-pos-error-mode", args.object_pos_error_mode,
+        "--consecutive-failure-steps", str(args.consecutive_failure_steps),
+        "--object-translation-m", str(args.object_translation_m),
+        "--object-rotation-rad", str(args.object_rotation_rad),
+        "--reference-gravity-error", str(args.reference_gravity_error),
         "--bc-prefill-steps", "0", "--min-buffer-size-before-training", "0",
         "--logging-backend", "none", "--eval-interval-epochs", "0",
         "--eval-video-interval-epochs", "0",
@@ -935,6 +960,11 @@ def _evaluation_worker_command(
         "1",
         "--eval-num-episodes",
         str(args.eval_num_episodes),
+        "--object-pos-error-mode", args.object_pos_error_mode,
+        "--consecutive-failure-steps", str(args.consecutive_failure_steps),
+        "--object-translation-m", str(args.object_translation_m),
+        "--object-rotation-rad", str(args.object_rotation_rad),
+        "--reference-gravity-error", str(args.reference_gravity_error),
         "--eval-video-interval-epochs",
         str(args.eval_video_interval_epochs),
         "--video-interval-epochs",
@@ -1118,6 +1148,7 @@ def main() -> None:
     requested_student_cfg = compose_student_config(
         args.student_config_name, args.student_override
     )
+    _resolve_collection_defaults(args, requested_student_cfg)
     expert_overrides = _merge_student_camera_overrides(
         expert_overrides, requested_student_cfg
     )
@@ -1168,6 +1199,20 @@ def main() -> None:
             description="Override the saved OHM expert/environment config for DAgger.",
             config=TYRO_CONIFG,
         )
+        tracking = config.termination.terms["bad_tracking"]
+        tracking = replace(
+            tracking,
+            func="ohm.rl.managers.termination.terms.wbt:DAggerBadTracking",
+            params={**tracking.params,
+                    "bad_object_ori_threshold": args.object_rotation_rad,
+                    "bad_object_pos_threshold": args.object_translation_m,
+                    "bad_ref_ori_threshold": args.reference_gravity_error,
+                    "object_pos_error_mode": args.object_pos_error_mode,
+                    "consecutive_failure_steps": args.consecutive_failure_steps},
+        )
+        config = replace(config, termination=replace(
+            config.termination, terms={**config.termination.terms, "bad_tracking": tracking}
+        ))
         config = replace(config, logger=build_simulation_logger(args, dagger_cfg))
         object.__setattr__(config, "use_pc", True)
         object.__setattr__(config.training, "num_envs", args.num_envs)

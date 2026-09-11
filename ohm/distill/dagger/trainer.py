@@ -279,18 +279,20 @@ class DAggerTrainer:
         return obs, stats
 
     def collect_epoch(self, epoch: int) -> dict[str, Any]:
-        """Collect a fixed transition budget without waiting for full episodes.
+        """Collect to a transition target, then finish all in-flight episodes.
 
         Controller assignment follows GR00T: ``half_half`` uses a fixed env
         split, while ``teacher_mix`` keeps a fixed expert anchor and samples
         the remaining envs at every policy decision. Storage follows the
         temporal requirement of DP3/Vid2Dex: every env owns an independent
         contiguous segment, a finished env is flushed immediately, and the
-        unfinished segments are flushed as soon as the transition budget is
-        available. No temporal window can cross an environment reset.
+        budget sets full_fill before env.step; completed envs then stop resetting
+        and collecting while the remaining episodes finish. Whole episodes may
+        exceed the target. No temporal window can cross an environment reset.
         """
         self.student_model.eval()
         env = self.env
+        env.full_fill = False
         num_envs = int(env.num_envs)
         all_env_ids = torch.arange(num_envs, device=self.device, dtype=torch.long)
 
@@ -401,6 +403,8 @@ class DAggerTrainer:
         }
         episode_buffers = [defaultdict(list) for _ in range(num_envs)]
         episode_steps = torch.zeros(num_envs, device=self.device, dtype=torch.long)
+        active_envs = torch.ones(num_envs, device=self.device, dtype=torch.bool)
+        full_fill_step = None
         takeover_steps = torch.zeros_like(episode_steps)
         if self.cfg.use_student_prefix_expert_takeover:
             takeover_steps = self._sample_takeover_steps(all_env_ids)
@@ -416,36 +420,16 @@ class DAggerTrainer:
                 raw_length = max(raw_length - actual_offset, 0)
             return raw_length
 
-        def pending_usable_steps(controller: str) -> int:
+        def pending_usable_steps() -> int:
             total = 0
             for env_id in range(num_envs):
-                if controller_for_env(env_id) != controller:
-                    continue
                 length = pending_aligned_length(env_id)
                 if length >= min_segment_len:
                     total += length
             return total
 
-        def controller_has_budget(controller: str) -> bool:
-            target = int(controller_targets[controller])
-            available = int(saved_controller_steps[controller]) + pending_usable_steps(
-                controller
-            )
-            return available < target
-
-        def collection_has_available_budget() -> bool:
-            return all(
-                int(saved_controller_steps[controller])
-                + pending_usable_steps(controller)
-                >= int(target)
-                for controller, target in controller_targets.items()
-            )
-
         def collection_is_saved() -> bool:
-            return all(
-                int(saved_controller_steps[controller]) >= int(target)
-                for controller, target in controller_targets.items()
-            )
+            return saved_steps >= target_steps
 
         def flush_env_segment(env_id: int) -> None:
             nonlocal saved_steps, saved_episodes
@@ -475,19 +459,6 @@ class DAggerTrainer:
                 return
 
             controller = controller_for_env(env_id)
-            remaining = max(
-                int(controller_targets[controller])
-                - int(saved_controller_steps[controller]),
-                0,
-            )
-            if remaining <= 0:
-                return
-            if length > remaining:
-                episode = {
-                    field: values[:remaining].copy()
-                    for field, values in episode.items()
-                }
-                length = remaining
             added_steps = self.replay.add_episode(
                 episode,
                 provenance="online",
@@ -519,7 +490,7 @@ class DAggerTrainer:
             leave=False,
         )
 
-        while not collection_is_saved() and sim_steps < max_steps_limit:
+        while bool(active_envs.any()) and (env.full_fill or sim_steps < max_steps_limit):
             pre_motion_steps, _, pre_motion_ends = self.state_builder.motion_bounds()
             current_obs, policy_cond, future_cond = self.state_builder.build(
                 episode_start_steps=episode_start_steps,
@@ -577,18 +548,7 @@ class DAggerTrainer:
                 else executed_action
             )
 
-            controller_record_flags = {
-                controller: controller_has_budget(controller)
-                for controller in controller_targets
-            }
-            record_mask = torch.as_tensor(
-                [
-                    controller_record_flags[controller_for_env(env_id)]
-                    for env_id in range(num_envs)
-                ],
-                device=self.device,
-                dtype=torch.bool,
-            )
+            record_mask = active_envs.clone()
             condition_index = self.n_obs_steps - 1
             for env_id in record_mask.nonzero(
                 as_tuple=False
@@ -621,25 +581,38 @@ class DAggerTrainer:
                     np.ones((self.action_dim,), dtype=np.float32)
                 )
 
+            if not env.full_fill and saved_steps + pending_usable_steps() >= target_steps:
+                env.full_fill = True
+                full_fill_step = sim_steps
+                # Reserve enough steps to finish the currently running motions.
+                max_steps_limit = max(
+                    max_steps_limit,
+                    sim_steps + int((pre_motion_ends - pre_motion_steps).max().item()) + 1,
+                )
+                pbar.total = max_steps_limit
+
             obs, _, dones, extras = env.step({"actions": executed_action})
             del extras, future_cond
             episode_steps += 1
             expert_exec_count += int((use_expert & record_mask).sum().item())
             executed_count += int(record_mask.sum().item())
             motion_ended = pre_motion_steps + 1 >= pre_motion_ends
-            finished = dones.bool() | motion_ended.bool()
+            finished = (dones.bool() | motion_ended.bool()) & active_envs
             finished_ids = finished.nonzero(as_tuple=False).flatten()
 
             for env_id in finished_ids.detach().cpu().tolist():
                 flush_env_segment(env_id)
 
+            if env.full_fill:
+                active_envs[finished_ids] = False
+
             manual_reset_ids = (motion_ended.bool() & ~dones.bool()).nonzero(
                 as_tuple=False
             ).flatten()
-            if manual_reset_ids.numel() > 0:
+            if manual_reset_ids.numel() > 0 and not env.full_fill:
                 obs = refresh_observations_after_manual_reset(env, manual_reset_ids)
 
-            if finished_ids.numel() > 0:
+            if finished_ids.numel() > 0 and not env.full_fill:
                 episode_steps[finished_ids] = 0
                 current_steps, _, _ = self.state_builder.motion_bounds()
                 episode_start_steps[finished_ids] = current_steps[finished_ids]
@@ -658,25 +631,15 @@ class DAggerTrainer:
             sim_steps += 1
             pbar.update(1)
 
-            if collection_has_available_budget():
-                for env_id in sorted(
-                    range(num_envs),
-                    key=lambda item: -pending_aligned_length(item),
-                ):
-                    flush_env_segment(env_id)
-
             pbar.set_postfix(
                 saved=saved_steps,
                 pending=sum(pending_aligned_length(i) for i in range(num_envs)),
+                full_fill=env.full_fill,
+                active=int(active_envs.sum().item()),
             )
 
-        if not collection_is_saved():
-            for env_id in sorted(
-                range(num_envs),
-                key=lambda item: -pending_aligned_length(item),
-            ):
-                flush_env_segment(env_id)
         pbar.close()
+        env.full_fill = False
 
         if not collection_is_saved():
             raise RuntimeError(
@@ -719,6 +682,8 @@ class DAggerTrainer:
                 }
             ],
             "collection_sim_steps": sim_steps,
+            "collection_full_fill_step": full_fill_step,
+            "collection_drain_steps": sim_steps - full_fill_step if full_fill_step is not None else 0,
             "min_episode_len_to_save": min_segment_len,
             "trajectory_validation_stats": trajectory_validation_stats,
             **validation_scalars,

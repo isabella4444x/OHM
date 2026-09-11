@@ -184,6 +184,8 @@ class BaseTask:
 
         self.rew_buf = torch.zeros(self.num_envs, device=self.device, dtype=torch.float)
         self.reset_buf = torch.ones(self.num_envs, device=self.device, dtype=torch.long)
+        # DAgger drains in-flight episodes after filling its collection budget.
+        self.full_fill = False
         self.episode_length_buf = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
         self.time_out_buf = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         self.extras = {}
@@ -438,7 +440,8 @@ class BaseTask:
         if env_ids.numel() > 0:
             final_obs_dict = self._compute_final_observations()
 
-        self.reset_envs_idx(env_ids)
+        if not self.full_fill:
+            self.reset_envs_idx(env_ids)
 
         refresh_env_ids = self._ensure_long_tensor(self._get_envs_to_refresh())
         if refresh_env_ids.numel() > 0:

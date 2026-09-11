@@ -184,3 +184,17 @@ The multi manager keeps the reference assignment `env_id % num_sequences`.
 collection epoch the parent deterministically shuffles the paired motion and
 contact lists, then gives the same order to every worker. Evaluation does not
 shuffle the lists.
+# Collection budget and episode completion
+
+Each collection worker starts with `env.full_fill=False`. It collects complete
+episodes, discards those shorter than `min_episode_len_to_save` after actual
+condition alignment, and resets finished environments individually.
+When saved transitions plus usable in-flight transitions reach the worker's
+target, it sets `full_fill=True` before stepping the simulator. Automatic done
+resets and motion-end resampling are disabled until collection finishes. Each
+environment stops recording at its next done/reference end; the worker waits
+for all in-flight episodes and saves them without budget truncation.
+The step target is therefore a lower target, not an exact final count. The
+teacher/student environment split is unchanged, but transition proportions may
+differ due to episode lengths. The pre-fill simulation budget does not cut off
+the drain phase. Normal reset behavior is restored when collection returns.

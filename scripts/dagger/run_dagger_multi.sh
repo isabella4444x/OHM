@@ -57,7 +57,7 @@ STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-}"
 # Student architecture is explicit. Fresh simple-cond: proprio93, motion66
 # with four key poses (38 without), no target visual condition by default.
 STUDENT_CONFIG_NAME="${STUDENT_CONFIG_NAME:-train_ohm_dp3_simple_cond}"
-WITH_KEY_POSE="${WITH_KEY_POSE:-True}"
+WITH_KEY_POSE="${WITH_KEY_POSE:-False}"
 MASK_VIS_COND="${MASK_VIS_COND:-True}"
 DEFAULT_MOTION_FILES="data/retargeting/converted_res/object_interaction/sub7_largebox_042_mj_w_obj.npz"
 DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub7_largebox_043_mj_w_obj.npz"
@@ -97,7 +97,7 @@ if [[ -z "${WORKER_DEVICES+x}" ]]; then
     WORKER_DEVICES="cuda:0,cuda:1"
   fi
 fi
-NUM_EPOCHS="${NUM_EPOCHS:-200}"
+NUM_EPOCHS="${NUM_EPOCHS:-250}"
 STEPS_PER_EPOCH="${STEPS_PER_EPOCH:-10000}"
 MAX_SIM_STEPS_PER_EPOCH="${MAX_SIM_STEPS_PER_EPOCH:-}"
 # Optional one-time online bootstrap before epoch 0. Empty disables it.
@@ -118,7 +118,13 @@ esac
 # Optional offline replay prefill; data_mode=fresh requires 0.
 BC_PREFILL_STEPS="${BC_PREFILL_STEPS:-0}"
 MIN_BUFFER_SIZE_BEFORE_TRAINING="${MIN_BUFFER_SIZE_BEFORE_TRAINING:-1000}"
-MIN_EPISODE_LEN_TO_SAVE="${MIN_EPISODE_LEN_TO_SAVE:-2}"
+# Empty means use the selected student YAML's dagger section.
+MIN_EPISODE_LEN_TO_SAVE="${MIN_EPISODE_LEN_TO_SAVE:-}"
+OBJECT_POS_ERROR_MODE="${OBJECT_POS_ERROR_MODE:-}"
+CONSECUTIVE_FAILURE_STEPS="${CONSECUTIVE_FAILURE_STEPS:-}"
+OBJECT_TRANSLATION_M="${OBJECT_TRANSLATION_M:-}"
+OBJECT_ROTATION_RAD="${OBJECT_ROTATION_RAD:-}"
+REFERENCE_GRAVITY_ERROR="${REFERENCE_GRAVITY_ERROR:-}"
 UPDATE_BATCHES_RATIO="${UPDATE_BATCHES_RATIO:-1.0}"
 TRAIN_PASSES_PER_COLLECTION="${TRAIN_PASSES_PER_COLLECTION:-1}"
 
@@ -314,7 +320,6 @@ ARGS=(
   --buffer-capacity "$BUFFER_CAPACITY"
   --bc-prefill-steps "$BC_PREFILL_STEPS"
   --min-buffer-size-before-training "$MIN_BUFFER_SIZE_BEFORE_TRAINING"
-  --min-episode-len-to-save "$MIN_EPISODE_LEN_TO_SAVE"
   --expert-prob-start "$EXPERT_PROB_START"
   --expert-prob-end "$EXPERT_PROB_END"
   --expert-prob-decay "$EXPERT_PROB_DECAY"
@@ -343,6 +348,12 @@ ARGS=(
   --student-override "with_key_pose=${WITH_KEY_POSE,,}"
   --student-override "mask_vis_cond=${MASK_VIS_COND,,}"
 )
+[[ -n "$MIN_EPISODE_LEN_TO_SAVE" ]] && ARGS+=(--min-episode-len-to-save "$MIN_EPISODE_LEN_TO_SAVE")
+[[ -n "$OBJECT_POS_ERROR_MODE" ]] && ARGS+=(--object-pos-error-mode "$OBJECT_POS_ERROR_MODE")
+[[ -n "$CONSECUTIVE_FAILURE_STEPS" ]] && ARGS+=(--consecutive-failure-steps "$CONSECUTIVE_FAILURE_STEPS")
+[[ -n "$OBJECT_TRANSLATION_M" ]] && ARGS+=(--object-translation-m "$OBJECT_TRANSLATION_M")
+[[ -n "$OBJECT_ROTATION_RAD" ]] && ARGS+=(--object-rotation-rad "$OBJECT_ROTATION_RAD")
+[[ -n "$REFERENCE_GRAVITY_ERROR" ]] && ARGS+=(--reference-gravity-error "$REFERENCE_GRAVITY_ERROR")
 [[ -n "$COLLECT_STEPS_BEFORE_TRAINING" ]] && ARGS+=(--collect-steps-before-training "$COLLECT_STEPS_BEFORE_TRAINING")
 if [[ -n "$WORKER_DEVICES" ]]; then
   IFS=',' read -r -a worker_devices <<< "$WORKER_DEVICES"
@@ -424,7 +435,7 @@ if [[ ${USE_ACTUAL_CONDITION,,} =~ ^(true|1|yes|y)$ ]]; then
 else
   echo "Training contract: Stage 1 reference/motion condition -> RL expert action"
 fi
-echo "Fresh collection per epoch: $STEPS_PER_EPOCH transitions; train passes: $TRAIN_PASSES_PER_COLLECTION"
+echo "Collection target per epoch: $STEPS_PER_EPOCH transitions; finish in-flight episodes after full_fill; train passes: $TRAIN_PASSES_PER_COLLECTION"
 worker_base_steps=$((STEPS_PER_EPOCH / NUM_WORKERS))
 worker_remainder_steps=$((STEPS_PER_EPOCH % NUM_WORKERS))
 worker_target_summary=""
@@ -436,7 +447,7 @@ for ((worker_id = 0; worker_id < NUM_WORKERS; worker_id++)); do
   worker_target_summary+=" worker_$(printf '%02d' "$worker_id")=$worker_target"
 done
 echo "Per-worker epoch targets:${worker_target_summary} (global total=$STEPS_PER_EPOCH)"
-echo "Collection segment minimum: $MIN_EPISODE_LEN_TO_SAVE transition(s) (no full-episode requirement)"
+echo "Completed episode minimum after alignment: ${MIN_EPISODE_LEN_TO_SAVE:-<student YAML>} transition(s); no budget truncation"
 echo "Logging: $LOGGING_BACKEND (TensorBoard: $OUTPUT_DIR/tensorboard)"
 echo "Training video: every $VIDEO_INTERVAL_EPOCHS epoch(s), $VIDEO_STEPS steps (0 disables)"
 echo "Student eval: every $EVAL_INTERVAL_EPOCHS epoch(s), $EVAL_NUM_EPISODES episodes; eval video every $EVAL_VIDEO_INTERVAL_EPOCHS epoch(s)"

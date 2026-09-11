@@ -12,6 +12,19 @@ mask_vis_cond: true
 with_key_pose: true  # Four same-time torso-relative endpoint poses: 4 * (pos3 + quat4).
 dagger_normalizer: fixed  # Identity observations/conditions; action_clip range maps to [-1,1]. No offline data.
 
+# DAgger collect/eval defaults. Explicit CLI/shell overrides take precedence.
+# These do not alter offline distillation or RL expert training.
+dagger:
+  min_episode_len_to_save: 3  # After actual-condition alignment; save complete episodes.
+  object_pos_error_mode: z  # xyz: 3D norm; z: abs dz; xy: horizontal norm.
+  object_translation_m: 0.25
+  object_rotation_rad: 1.5707963267948966  # 90 degrees.
+  reference_gravity_error: 0.8  # Norm of target-minus-actual projected gravity (not z only).
+  consecutive_failure_steps: 3  # Consecutive combined tracking failures; reset clears count.
+# full_fill is runtime state, not a user configuration: False initially, True
+# once saved + usable pending transitions meet the target; then drain episodes
+# without new resets or budget truncation.
+
 horizon: 8
 n_obs_steps: 2
 n_action_steps: 1
@@ -50,12 +63,12 @@ motion_condition_remaining_coordinate_frame: ${task.motion_condition_remaining_c
 use_joints_condition: ${task.use_joints_condition}
 use_actual_condition: ${task.use_actual_condition}
 joints_relative_base: true
-joints_condition_mode: q_only  # q_only (38D) or q_qvel (67D); proprio retains qvel.
-condition_rotation_anchor: actual_window_start  # All target base poses relative to actual base at dense slot 0.
+joints_condition_mode: q_qvel  # q_only (38D) or q_qvel (67D); proprio retains qvel.
+condition_rotation_anchor: target_position_actual_window_rotation
 
 # Online raw transport: proprio100; motion65 plus optional 28D key poses.
 # Model input: proprio93; relative base9 + q29 (+qvel29) + optional key poses28.
-# Base goals share actual torso at the first dense timestamp as their anchor.
+# Position uses target torso at dense slot 0; rotation uses actual torso there.
 # Key poses use each target timestamp's own torso frame. Old motion65 datasets
 # do not contain these additional measured/reference endpoint poses.
 task:

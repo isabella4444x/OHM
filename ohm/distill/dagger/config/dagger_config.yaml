@@ -65,7 +65,7 @@ dagger:
   collect_steps_before_training: null
   max_sim_steps_per_epoch: null
   # Sanity filter only; never scale this with the reference-motion length.
-  min_episode_len_to_save: 1
+  min_episode_len_to_save: 3
 
   # Rollout policy and expert mixing
   # half_half: fixed first half expert, remaining half student. With actual

@@ -20,6 +20,9 @@ def relative_joint_inputs(obs, cond, future=None, *, reference_anchor_index=0, j
     reference_frame. This includes the historical slot when n_obs_steps > 1.
     window_start anchors both to the target window. actual_window_start anchors
     both to actual robot pose at that timestamp, retaining tracking error.
+    target_position_actual_window_rotation anchors position to target slot zero
+    and rotation to the actual robot at that slot. Old modes stay unchanged
+    so checkpoint-owned input semantics remain reproducible.
     Legacy actual mode anchors only rotation to the last proprio observation.
     Optional key poses are already relative to each timestamp's target torso.
     Quaternions are xyzw.
@@ -64,6 +67,8 @@ def relative_joint_inputs(obs, cond, future=None, *, reference_anchor_index=0, j
         reference_rotation if condition_rotation_anchor in ("window_start", "actual_window_start")
         else rotation(actual_quat).unsqueeze(-3)
     )
+    if condition_rotation_anchor == "target_position_actual_window_rotation":
+        rotation_anchor = rotation(p[..., -int(n_obs_steps), 3:7]).unsqueeze(-3)
     def convert(values):
         values = tensor(values)
         pos = (reference_rotation.transpose(-1, -2) @ (values[..., :3] - anchor_position).unsqueeze(-1)).squeeze(-1)
