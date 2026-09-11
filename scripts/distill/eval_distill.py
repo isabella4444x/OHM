@@ -2013,7 +2013,7 @@ def main() -> None:
                 else:
                     action_chunk = result["action_pred"][
                         :,
-                        observation_history_span : observation_history_span + n_action_steps,
+                        policy.prediction_start_index : policy.prediction_start_index + n_action_steps,
                     ]
                 if int(action_chunk.shape[1]) != n_action_steps:
                     raise RuntimeError(
@@ -2164,7 +2164,7 @@ def main() -> None:
                     ),
                     "executed_chunk_slot": executed_chunk_slot,
                     "executed_action_pred_index": (
-                        observation_history_span + executed_chunk_slot
+                        policy.prediction_start_index + executed_chunk_slot
                     ),
                 }
                 if needs_policy:

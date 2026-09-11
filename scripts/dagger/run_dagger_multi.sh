@@ -23,6 +23,24 @@ elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
   source "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh"
 fi
 set -u
+# Stage1:
+# STUDENT_CHECKPOINT="" \
+# DATA_MODE=fresh \
+# ROLLOUT_MODE=teacher_mix \
+# USE_ACTUAL_CONDITION=False \
+# EXPERT_PROB_START=0.95 \
+# EXPERT_PROB_END=0.4 \
+# EXPERT_PROB_DECAY=0.98 \
+
+# Stage2:
+# STUDENT_CHECKPOINT="logs/dagger/2026.09.09/20.31.18_largebox_dp3_multi_dagger/checkpoints/best.ckpt" \
+# DATA_MODE=buffer_sample \
+# ROLLOUT_MODE=teacher_mix \
+# USE_ACTUAL_CONDITION=True \
+# EXPERT_PROB_START=0.9 \
+# EXPERT_PROB_END=0.2 \
+# EXPERT_PROB_DECAY=0.95 \
+
 
 # RL teacher/expert checkpoint. Student and expert are intentionally separate.
 # EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260731_142914-g1_29dof_wbt_largebox_multi_3seq_traj_dr-locomotion/model_29999.pt}"
@@ -33,7 +51,7 @@ EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260824_06371
 STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-}"
 # STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-logs/dp3/2026.08.31/11.56.39_train_ohm_dp3_with_dynamics_aug_ohm_processed_dynamics/checkpoints/best.ckpt}"
 # Stable initialization snapshot; best.ckpt may be replaced by a concurrent distill run.
-# STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-logs/dp3/2026.09.09/11.47.12_train_ohm_dp3_simple_cond_ohm_processed_joints/checkpoints/best.ckpt}"
+# STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-logs/dagger/2026.09.09/20.31.18_largebox_dp3_multi_dagger/checkpoints/best.ckpt}"
 
 [[ "${STUDENT_CHECKPOINT,,}" == "null" ]] && STUDENT_CHECKPOINT=""
 # Student architecture is explicit. Fresh simple-cond: proprio93, motion66
@@ -86,7 +104,7 @@ MAX_SIM_STEPS_PER_EPOCH="${MAX_SIM_STEPS_PER_EPOCH:-}"
 COLLECT_STEPS_BEFORE_TRAINING="${COLLECT_STEPS_BEFORE_TRAINING:-}"
 BATCH_SIZE="${BATCH_SIZE:-32}"
 STUDENT_LR="${STUDENT_LR:-8.0e-5}"
-CHECKPOINT_EVERY_EPOCHS="${CHECKPOINT_EVERY_EPOCHS:-40}"
+CHECKPOINT_EVERY_EPOCHS="${CHECKPOINT_EVERY_EPOCHS:-50}"
 SEED="${SEED:-42}"
 BUFFER_CAPACITY="${BUFFER_CAPACITY:-100000}"
 # Training-data mode is independent of rollout mode:
@@ -100,7 +118,7 @@ esac
 # Optional offline replay prefill; data_mode=fresh requires 0.
 BC_PREFILL_STEPS="${BC_PREFILL_STEPS:-0}"
 MIN_BUFFER_SIZE_BEFORE_TRAINING="${MIN_BUFFER_SIZE_BEFORE_TRAINING:-1000}"
-MIN_EPISODE_LEN_TO_SAVE="${MIN_EPISODE_LEN_TO_SAVE:-1}"
+MIN_EPISODE_LEN_TO_SAVE="${MIN_EPISODE_LEN_TO_SAVE:-2}"
 UPDATE_BATCHES_RATIO="${UPDATE_BATCHES_RATIO:-1.0}"
 TRAIN_PASSES_PER_COLLECTION="${TRAIN_PASSES_PER_COLLECTION:-1}"
 
@@ -138,7 +156,7 @@ OVERALL_NOISE_SCALE="${OVERALL_NOISE_SCALE:-0.0}"
 # expert action for reference conditions, executed action for hindsight actual
 # conditions.
 ROLLOUT_MODE="${ROLLOUT_MODE:-teacher_mix}"
-KEEP_RATIO="${KEEP_RATIO:-0.10}"
+KEEP_RATIO="${KEEP_RATIO:-0.50}"
 case "$ROLLOUT_MODE" in
   pure_student)
     EXPERT_PROB_START=0.0
@@ -149,8 +167,12 @@ case "$ROLLOUT_MODE" in
     EXPERT_PROB_START="${EXPERT_PROB_START:-0.95}"
     EXPERT_PROB_END="${EXPERT_PROB_END:-0.4}"
     EXPERT_PROB_DECAY="${EXPERT_PROB_DECAY:-0.98}"
+    # EXPERT_PROB_START="${EXPERT_PROB_START:-0.90}"
+    # EXPERT_PROB_END="${EXPERT_PROB_END:-0.2}"
+    # EXPERT_PROB_DECAY="${EXPERT_PROB_DECAY:-0.95}"
     ;;
   half_half)
+    KEEP_RATIO="${KEEP_RATIO:-0.50}"
     # These values are recorded for clarity; half_half uses a fixed env split
     # and does not sample the scheduled Bernoulli probability.
     EXPERT_PROB_START=0.5

@@ -1422,7 +1422,7 @@ class DAggerTrainer:
                 predicted = self.student_model.predict_action(
                     batch["obs"], batch["cond"], batch.get("future_cond")
                 )["action_pred"]
-                target = batch["action"]
+                target = self.student_model.action_target(batch["action"])
                 action_mses.append(float(F.mse_loss(predicted, target).item()))
                 action_mse_per_sample = F.mse_loss(
                     predicted, target, reduction="none"

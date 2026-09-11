@@ -345,7 +345,7 @@ class TrainDP3Workspace:
                     obs_dict = batch['obs']
                     cond_dict = batch['cond']
                     future_cond_dict = batch.get('future_cond')
-                    gt_action = batch['action']
+                    gt_action = policy.action_target(batch['action'])
                     
                     result = policy.predict_action(obs_dict, cond_dict, future_cond_dict)
                     pred_action = result['action_pred']

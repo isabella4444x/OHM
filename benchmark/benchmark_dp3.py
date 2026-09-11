@@ -8,7 +8,7 @@ No shell script or external evaluator process is invoked.
 /root/.holosoma_deps/miniconda3/envs/hssim/bin/python \
   benchmark/benchmark_dp3.py run \
   --manifest benchmark/benchmark_manifest.json \
-  --output-dir results/benchmark/0910_dagger_w_wrists \
+  --output-dir results/benchmark/0911_dagger_mlp \
   --gpus 0,1 \
   --num-workers 2 \
   --video \
@@ -2258,7 +2258,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                 else:
                     action_chunk = result["action_pred"][
                         :,
-                        observation_history_span : observation_history_span + n_action_steps,
+                        policy.prediction_start_index : policy.prediction_start_index + n_action_steps,
                     ]
                 if int(action_chunk.shape[1]) != n_action_steps:
                     raise RuntimeError(
@@ -2409,7 +2409,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                     ),
                     "executed_chunk_slot": executed_chunk_slot,
                     "executed_action_pred_index": (
-                        observation_history_span + executed_chunk_slot
+                        policy.prediction_start_index + executed_chunk_slot
                     ),
                 }
                 if needs_policy:

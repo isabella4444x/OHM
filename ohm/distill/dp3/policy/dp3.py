@@ -162,7 +162,7 @@ class DP3(BasePolicy):
         logger.info(f"[DP3] obs_feature_dim: {obs_feature_dim}, cond_feature_dim: {cond_feature_dim}")
         logger.info(f"[DP3] history frames: proprio={n_prio_steps}, visual={n_obs_steps}; global_cond_dim={global_cond_dim}")
 
-        model = ConditionalUnet1D(
+        model = self._create_action_model(
             input_dim=input_dim,
             local_cond_dim=local_cond_dim,
             global_cond_dim=global_cond_dim,
@@ -221,6 +221,7 @@ class DP3(BasePolicy):
         self.temporal_stride = temporal_stride
         self.apply_action_loss_mask = bool(apply_action_loss_mask)
         self.action_start_index = (self.n_obs_steps - 1) * self.temporal_stride
+        self.prediction_start_index = self.action_start_index
         if self.action_start_index + self.n_action_steps > self.horizon:
             raise ValueError(
                 "Dense action horizon is too short for the strided observation history and "
@@ -236,6 +237,12 @@ class DP3(BasePolicy):
         self.num_inference_steps = num_inference_steps
 
         print_params(self)
+
+    def _create_action_model(self, **kwargs):
+        return ConditionalUnet1D(**kwargs)
+
+    def action_target(self, actions):
+        return actions
 
     def forward(self, batch: Dict[str, torch.Tensor]):
         """DDP-visible training forward; delegates to the diffusion objective."""
