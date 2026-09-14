@@ -170,8 +170,9 @@ case "$ROLLOUT_MODE" in
     EXPERT_PROB_DECAY=1.0
     ;;
   teacher_mix)
+    KEEP_RATIO="${KEEP_RATIO:-0.20}"
     EXPERT_PROB_START="${EXPERT_PROB_START:-0.95}"
-    EXPERT_PROB_END="${EXPERT_PROB_END:-0.4}"
+    EXPERT_PROB_END="${EXPERT_PROB_END:-0.3}"
     EXPERT_PROB_DECAY="${EXPERT_PROB_DECAY:-0.98}"
     # EXPERT_PROB_START="${EXPERT_PROB_START:-0.90}"
     # EXPERT_PROB_END="${EXPERT_PROB_END:-0.2}"
@@ -425,13 +426,13 @@ echo "Rollout mode: $ROLLOUT_MODE (expert_prob_start=$EXPERT_PROB_START expert_p
 echo "BC prefill: $BC_PREFILL_STEPS transitions; dataset: $OHM_DP3_DATA"
 echo "Training data mode: $DATA_MODE (independent of rollout mode: $ROLLOUT_MODE)"
 echo "Online bootstrap before epoch 0: ${COLLECT_STEPS_BEFORE_TRAINING:-<disabled>} transitions"
-if [[ ${USE_ACTUAL_CONDITION,,} =~ ^(true|1|yes|y)$ && "$ROLLOUT_MODE" == teacher_mix ]]; then
+if [[ ${USE_ACTUAL_CONDITION,,} =~ ^(true|1|yes|y)$ && ( "$ROLLOUT_MODE" == teacher_mix || "$ROLLOUT_MODE" == half_half ) ]]; then
   echo "Saved condition: keep_ratio=$KEEP_RATIO reference anchors; remaining envs use actual object(t+$OBJECT_CONDITION_TIMESTEP_OFFSET) @ matching pelvis"
 else
   echo "Saved condition: $([[ ${USE_ACTUAL_CONDITION,,} =~ ^(true|1|yes|y)$ ]] && echo actual || echo reference) object(t+$OBJECT_CONDITION_TIMESTEP_OFFSET) @ matching pelvis(t+$OBJECT_CONDITION_TIMESTEP_OFFSET)"
 fi
 if [[ ${USE_ACTUAL_CONDITION,,} =~ ^(true|1|yes|y)$ ]]; then
-  echo "Training contract: Stage 2 actual/hindsight condition -> executed action"
+  echo "Training contract: kept expert envs -> reference condition + teacher action; remaining envs -> actual/hindsight condition + executed action"
 else
   echo "Training contract: Stage 1 reference/motion condition -> RL expert action"
 fi

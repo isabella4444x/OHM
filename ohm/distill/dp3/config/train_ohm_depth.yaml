@@ -1,26 +1,35 @@
 defaults:
-  - task: ohm_processed_dynamics
+  - task: ohm_processed_joints
   - _self_
 
 name: train_ohm_depth
 task_name: ${task.name}
 shape_meta: ${task.shape_meta}
-exp_name: ohm_depth_distill
+exp_name: ohm_depth_simple_cond
 
-# Depth-only visual observation ablation. Keep the PC baseline's temporal
-# layout, proprio, reference conditions, action head and optimizer unchanged.
-# Condition object PC remains enabled; only the observation representation
-# changes to the camera-frame depth image (CNN below).
-task:
-  use_observation_pointcloud: false
-  use_depth: true
-  use_synthetic_robot_pointcloud: false
+# True: exclude all dense/extra-future visual goals; retain motion and observations.
+mask_vis_cond: true
+with_key_pose: true  # Four same-time torso-relative endpoint poses: 4 * (pos3 + quat4).
+dagger_normalizer: fixed  # Identity observations/conditions; action_clip range maps to [-1,1]. No offline data.
 
-horizon: 12
-n_obs_steps: 6
+# DAgger collect/eval defaults. Explicit CLI/shell overrides take precedence.
+# These do not alter offline distillation or RL expert training.
+dagger:
+  min_episode_len_to_save: 3  # After actual-condition alignment; save complete episodes.
+  object_pos_error_mode: z  # xyz: 3D norm; z: abs dz; xy: horizontal norm.
+  object_translation_m: 0.25
+  object_rotation_rad: 1.5707963267948966  # 90 degrees.
+  reference_gravity_error: 0.8  # Norm of target-minus-actual projected gravity (not z only).
+  consecutive_failure_steps: 3  # Consecutive combined tracking failures; reset clears count.
+# full_fill is runtime state, not a user configuration: False initially, True
+# once saved + usable pending transitions meet the target; then drain episodes
+# without new resets or budget truncation.
+
+horizon: 8
+n_obs_steps: 2
 n_action_steps: 1
-future_cond_offsets: [12, 24]
-
+n_prio_steps: 2  # Independent cheap history, ending at the same current t.
+future_cond_offsets: [10, 20]
 message: ""
 # future_cond_offsets: [12, 17, 22, 27]
 # Stored in the checkpoint and consumed by the DAgGER/eval simulator launchers.
@@ -51,12 +60,43 @@ condition_pointcloud_coordinate_frame: ${task.condition_pointcloud_coordinate_fr
 actual_condition_timestep_offset: ${task.actual_condition_timestep_offset}
 object_condition_frame_timestep_offset: ${task.object_condition_frame_timestep_offset}
 motion_condition_remaining_coordinate_frame: ${task.motion_condition_remaining_coordinate_frame}
+use_joints_condition: ${task.use_joints_condition}
+use_actual_condition: ${task.use_actual_condition}
+joints_relative_base: true
+joints_condition_mode: q_qvel  # q_only (38D) or q_qvel (67D); proprio retains qvel.
+condition_rotation_anchor: target_position_actual_window_rotation
+
+# Online raw transport: proprio100; motion65 plus optional 28D key poses.
+# Model input: proprio93; relative base9 + q29 (+qvel29) + optional key poses28.
+# Position uses target torso at dense slot 0; rotation uses actual torso there.
+# Key poses use each target timestamp's own torso frame. Old motion65 datasets
+# do not contain these additional measured/reference endpoint poses.
+task:
+  # Depth-only observations; reference visual condition remains masked.
+  use_observation_pointcloud: false
+  use_depth: true
+  use_synthetic_robot_pointcloud: false
+  joints_relative_base: ${joints_relative_base}
+  shape_meta:
+    obs:
+      proprio:
+        shape: [93]
+    cond:
+      motion_condition:
+        shape: ["${eval:'(38 if \"${joints_condition_mode}\" == \"q_only\" else 67) + (28 if ${with_key_pose} else 0)'}"]
+  dataset:
+    joints_relative_base: ${joints_relative_base}
+    joints_condition_mode: ${joints_condition_mode}
+    condition_rotation_anchor: ${condition_rotation_anchor}
 
 policy:
+  with_key_pose: ${with_key_pose}
+  mask_vis_cond: ${mask_vis_cond}
   _target_: ohm.distill.dp3.policy.dp3.DP3
   shape_meta: ${shape_meta}
   horizon: ${horizon}
   n_obs_steps: ${n_obs_steps}
+  n_prio_steps: ${n_prio_steps}
   n_action_steps: ${n_action_steps}
   future_cond_offsets: ${future_cond_offsets}
   condition_type: film
@@ -74,6 +114,10 @@ policy:
   use_synthetic_robot_pointcloud: ${task.use_synthetic_robot_pointcloud}
   use_observation_pointcloud: ${use_observation_pointcloud}
   use_depth: ${use_depth}
+  use_joints_condition: ${use_joints_condition}
+  joints_relative_base: ${joints_relative_base}
+  joints_condition_mode: ${joints_condition_mode}
+  condition_rotation_anchor: ${condition_rotation_anchor}
   depth_encoder_cfg:
     channels: [32, 32]
     kernel_sizes: [3, 3]
@@ -100,21 +144,27 @@ policy:
     prediction_type: sample
   num_inference_steps: 10
 
-# Online, training-only condition augmentation.  The magnitudes follow the
-# Vid2Dex DP3 defaults, while the enabled fields are restricted to OHM's WBT
-# reference condition.  Humanoid proprioception, dynamics, previous_action,
-# actions, and observation point clouds remain untouched in this experiment.
+# On-the-fly, training-only augmentation. PC magnitudes follow the lightweight
+# Vid2Dex defaults; joint noise is shared over dense and extra-future frames.
 augmentation:
   # Left/right mirroring in Vid2Dex assumes two symmetric dexterous hands.
   # OHM has a 29-DoF whole-body action layout, so that transform is not valid.
   augment_left_right_mirror: false
+  left_right_mirror_prob: 0.50
 
   # Do not mask or perturb the actual closed-loop observation/dynamics.
   mask_proprio: false
+  mask_proprio_prob: 0.05
   mask_motion_condition_fingers: false
+  mask_motion_condition_fingers_prob: 0.25
   mask_inactive_hand: false
+  mask_inactive_hand_prob: 0.85
   augment_proprio: false
-  augment_obs_pointcloud: false
+  hand_pos_jitter_std: 0.0075
+  hand_quat_jitter_std: 0.03
+  robot_qpos_jitter_std: 0.02
+  augment_obs_pointcloud: false  # No observation PC in this depth-only configuration.
+  obs_aug_prob: 0.50
 
   # Apply one augmentation decision per training sample.  Geometric bias is
   # shared over its horizon and future offsets; point jitter/dropout remains
@@ -129,12 +179,14 @@ augmentation:
   point_cloud_scale_range: [0.98, 1.02]
   point_cloud_drop_rate: 0.05
 
-  # OHM motion_condition is not a two-hand vector.  With with_base=true its
-  # layout is base[7] + (left/right wrist + left/right ankle)[4x7] + tracked
-  # body positions[27].  Keep the env-local base pose clean and perturb only
-  # pelvis-heading-relative reference targets.
-  augment_motion_condition: true
+  # Relative joint layout: relative_pos3 + relative_rot6 + q29 + qvel29.
+  # Keep base targets clean and perturb q/qvel only.
+  augment_motion_condition: false
   motion_condition_with_base: ${with_base}
+  motion_condition_joint_pos_jitter_std: 0.02
+  motion_condition_joint_vel_jitter_std: 0.10
+  # Listed for schema completeness; joint-condition augmentation uses the two
+  # joint-specific values above rather than legacy endpoint/link slices.
   motion_condition_pos_jitter_std: 0.0075
   motion_condition_quat_jitter_std: 0.03
   motion_condition_remaining_pos_jitter_std: 0.0075
@@ -174,7 +226,7 @@ training:
   device: cuda:0
   seed: 42
   debug: false
-  resume: true
+  resume: false
   lr_scheduler: cosine
   lr_warmup_steps: 500
   num_epochs: 500
@@ -195,8 +247,8 @@ logging:
   mode: online
   name: ${now:%Y.%m.%d-%H.%M.%S}_${name}_${task_name}_${message}
   project: ohm_dp3
-  resume: true
-  tags: [dp3, depth_only, ohm, dynamics, condition_augmentation]
+  resume: false
+  tags: [dp3, depth_only, ohm, joints, relative_base, condition_augmentation]
 
 checkpoint:
   save_ckpt: true

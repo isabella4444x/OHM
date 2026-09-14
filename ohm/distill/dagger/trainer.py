@@ -312,6 +312,7 @@ class DAggerTrainer:
             teacher_mix_clean_mask[:clean_count] = True
 
         half_half_student_count = int((~half_half_expert_mask).sum().item())
+        clean_expert_mask = half_half_expert_mask | teacher_mix_clean_mask
         teacher_mix_clean_env_count = int(teacher_mix_clean_mask.sum().item())
         schedule_epoch = max(int(epoch), 0)
         expert_probability = (
@@ -374,7 +375,7 @@ class DAggerTrainer:
 
         def uses_actual_condition(env_id: int) -> bool:
             return bool(self.cfg.use_actual_condition) and not bool(
-                teacher_mix_clean_mask[env_id].item()
+                clean_expert_mask[env_id].item()
             )
 
         saved_steps = 0
@@ -517,7 +518,7 @@ class DAggerTrainer:
                 student_action = student_result["action"][:, 0].detach()
 
             if self.cfg.use_student_prefix_expert_takeover:
-                use_expert = (episode_steps >= takeover_steps) | teacher_mix_clean_mask
+                use_expert = (episode_steps >= takeover_steps) | clean_expert_mask
             elif self.cfg.rollout_mode == "half_half":
                 use_expert = half_half_expert_mask
             elif self.cfg.rollout_mode == "pure_student":
@@ -549,6 +550,8 @@ class DAggerTrainer:
             )
 
             record_mask = active_envs.clone()
+            if expert_action is not None:
+                label_action = torch.where(clean_expert_mask.unsqueeze(-1), expert_action, label_action)
             condition_index = self.n_obs_steps - 1
             for env_id in record_mask.nonzero(
                 as_tuple=False
@@ -558,12 +561,12 @@ class DAggerTrainer:
                     buffer[key].append(value[env_id].detach().cpu().numpy())
                 for key, value in policy_cond.items():
                     condition_value = value
-                    if key == "motion_condition" and actual_motion_condition is not None and not bool(teacher_mix_clean_mask[env_id].item()):
+                    if key == "motion_condition" and actual_motion_condition is not None and uses_actual_condition(env_id):
                         condition_value = actual_motion_condition.unsqueeze(1).expand(-1, value.shape[1], -1)
                     if (
                         key == "condition_pointcloud"
                         and actual_condition_pc is not None
-                        and not bool(teacher_mix_clean_mask[env_id].item())
+                        and uses_actual_condition(env_id)
                     ):
                         condition_value = actual_condition_pc.unsqueeze(1).expand(
                             -1, policy_cond[key].shape[1], -1, -1
@@ -704,8 +707,7 @@ class DAggerTrainer:
                 "reference_anchor_plus_actual_hindsight_condition"
                 if (
                     self.cfg.use_actual_condition
-                    and self.cfg.rollout_mode == "teacher_mix"
-                    and teacher_mix_clean_env_count > 0
+                    and bool(clean_expert_mask.any())
                 )
                 else "actual_hindsight_condition"
                 if self.cfg.use_actual_condition
@@ -792,6 +794,7 @@ class DAggerTrainer:
         teacher_mix_clean_env_count = int(teacher_mix_clean_mask.sum().item())
 
         schedule_epoch = max(int(epoch), 0)
+        clean_expert_mask = half_half_expert_mask | teacher_mix_clean_mask
         expert_probability = (
             float(half_half_expert_mask.float().mean().item())
             if self.cfg.rollout_mode == "half_half"
@@ -920,7 +923,7 @@ class DAggerTrainer:
                     student_action = student_result["action"][:, 0].detach()
 
                 if self.cfg.use_student_prefix_expert_takeover:
-                    use_expert = (episode_steps >= takeover_steps) | teacher_mix_clean_mask
+                    use_expert = (episode_steps >= takeover_steps) | clean_expert_mask
                 elif self.cfg.rollout_mode == "half_half":
                     use_expert = half_half_expert_mask
                 elif self.cfg.rollout_mode == "pure_student":
@@ -960,6 +963,8 @@ class DAggerTrainer:
                     )
 
                 active_before_step = ~round_finished
+                if expert_action is not None:
+                    label_action = torch.where(clean_expert_mask.unsqueeze(-1), expert_action, label_action)
                 condition_index = self.n_obs_steps - 1
                 for env_id in active_before_step.nonzero(
                     as_tuple=False
@@ -968,12 +973,12 @@ class DAggerTrainer:
                     for key, value in current_obs.items():
                         buffer[key].append(value[env_id].detach().cpu().numpy())
                     for key, value in policy_cond.items():
-                        if key == "motion_condition" and actual_motion_condition is not None and not bool(teacher_mix_clean_mask[env_id].item()):
+                        if key == "motion_condition" and actual_motion_condition is not None and not bool(clean_expert_mask[env_id].item()):
                             value = actual_motion_condition.unsqueeze(1).expand(-1, value.shape[1], -1)
                         if (
                             key == "condition_pointcloud"
                             and actual_condition_pc is not None
-                            and not bool(teacher_mix_clean_mask[env_id].item())
+                            and not bool(clean_expert_mask[env_id].item())
                         ):
                             value = actual_condition_pc.unsqueeze(1).expand(
                                 -1, policy_cond[key].shape[1], -1, -1
@@ -1029,7 +1034,7 @@ class DAggerTrainer:
                 }
                 use_actual_for_episode = (
                     self.cfg.use_actual_condition
-                    and not bool(teacher_mix_clean_mask[env_id].item())
+                    and not bool(clean_expert_mask[env_id].item())
                 )
                 episode = (
                     align_online_actual_object_condition(

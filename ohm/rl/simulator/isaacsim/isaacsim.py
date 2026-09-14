@@ -4,6 +4,7 @@ import builtins
 import copy
 import dataclasses
 import os
+import tempfile
 import xml.etree.ElementTree as ET
 from typing import Any
 
@@ -488,10 +489,15 @@ class IsaacSim(BaseSimulator):
             object_asset_urdf_path = resolve_data_file_path(self.robot_config.object.object_urdf_path)
             object_name = "object"  # hardcoded object name
             object_is_terrain = self.robot_config.object.is_terrain
+            # IsaacLab's default name uses second-resolution time and seeded
+            # random; simultaneous benchmark workers can otherwise collide.
+            object_usd_dir = tempfile.mkdtemp(prefix=f"ohm_object_usd_{os.getpid()}_")
+            logger.info(f"Object USD conversion directory: {object_usd_dir}")
             asset_cfg_cls = ArticulationCfg if object_is_terrain else RigidObjectCfg
             object_cfg = asset_cfg_cls(
                 prim_path=f"/World/envs/env_.*/Object",
                 spawn=sim_utils.UrdfFileCfg(
+                    usd_dir=object_usd_dir,
                     fix_base=object_is_terrain,
                     merge_fixed_joints=not object_is_terrain,
                     replace_cylinders_with_capsules=True,
