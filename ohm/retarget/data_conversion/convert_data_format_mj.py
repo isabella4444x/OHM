@@ -133,7 +133,15 @@ class MotionLoader:
         """Loads the motion from the csv file."""
         if self.motion_file.endswith(".npz"):
             data = np.load(self.motion_file)
-            self.input_fps = round(1 / data.get("fps", 1 / self.input_fps))
+            # Current OHM and HF files store Hz; legacy files may store dt.
+            default_rate = self.input_fps
+            stored_rate = float(data.get("fps", default_rate))
+            if not np.isfinite(stored_rate) or stored_rate <= 0:
+                raise ValueError(f"Invalid stored fps/time step: {stored_rate}")
+            self.input_fps = round(stored_rate if stored_rate >= 1 else 1 / stored_rate)
+            if self.input_fps <= 0:
+                raise ValueError("Input FPS must be positive; check --use-omniretarget-data")
+            self.input_dt = 1.0 / self.input_fps
             motion = torch.from_numpy(data["qpos"]).to(torch.float32)
         else:
             raise ValueError("Unsupported motion file format. Use .csv or .npz.")
@@ -382,7 +390,9 @@ def run_simulator(args_cli: DataConversionConfig):
     # Load Mujoco model
     object_name = constants.OBJECT_NAME
     robot_model_path = constants.ROBOT_URDF_FILE
-    if object_name == "ground":
+    if args_cli.scene_xml_path is not None:
+        robot_xml_path = args_cli.scene_xml_path
+    elif object_name == "ground":
         robot_xml_path = robot_model_path.replace(".urdf", ".xml")
     elif object_name == "multi_boxes":
         robot_xml_path = constants.SCENE_XML_FILE

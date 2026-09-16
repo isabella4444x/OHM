@@ -62,6 +62,9 @@ class DataConversionConfig:
     object_name: str | None = None
     """Override object name (default depends on robot and data type)."""
 
+    scene_xml_path: str | None = None
+    """Explicit MuJoCo scene, including the exact per-sequence terrain scaling."""
+
     input_fps: int = 30
     """FPS of the input motion."""
 
