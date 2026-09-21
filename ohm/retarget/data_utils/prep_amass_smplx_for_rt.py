@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import torch
 import tyro
+# The vendored repository uses pyproject.toml and contains a nested Python
+# package. Resolve relative to this file, independent of the caller's cwd.
+_local_hbp = Path(__file__).resolve().parent / "human_body_prior"
+if (_local_hbp / "human_body_prior/body_model/body_model.py").is_file():
+    sys.path.insert(0, str(_local_hbp))
 from human_body_prior.body_model.body_model import BodyModel  # type: ignore[import-not-found]
 
 
@@ -40,6 +46,7 @@ def load_ori_npz_file(npz_file_path, dest_fps=30):
     }
 
 
+@torch.no_grad()
 def run_smplx_model(
     root_trans,
     aa_rot_rep,
@@ -51,6 +58,8 @@ def run_smplx_model(
     # aa_rot_rep: BS X T X 22 X 3
     # betas: BS X 16
     # gender: BS
+    device = next(next(iter(bm_dict.values())).buffers()).device
+    root_trans, aa_rot_rep, betas = (x.to(device) for x in (root_trans, aa_rot_rep, betas))
     bs, num_steps, num_joints, _ = aa_rot_rep.shape
     if num_joints != 52:
         padding_zeros_hand = torch.zeros(bs, num_steps, 30, 3).to(aa_rot_rep.device)  # BS X T X 30 X 3
@@ -223,7 +232,7 @@ def get_npz_files(amass_root_folder, subdataset_folder=None):
     else:
         # Load from amass_root_folder/**/*.npz (recursive)
         npz_files = [str(p) for p in amass_path.rglob("*_stageii.npz")]
-    return npz_files
+    return sorted(npz_files)
 
 
 @dataclass
@@ -244,6 +253,15 @@ class Config:
     amass_root_folder/subdataset_folder/*/*.npz. If None, loads from
     amass_root_folder/**/*.npz (recursive)."""
 
+    device: str = "cpu"
+    """FK compute device, e.g. cpu or cuda:0."""
+
+    batch_frames: int = 256
+    """Maximum frames per model call, bounding memory for long motions."""
+
+    skip_existing: bool = True
+    """Skip outputs after validating their shape and finite values."""
+
 
 def main(cfg: Config):
     # Get all the npz file paths in the amass-smplx folder
@@ -252,10 +270,25 @@ def main(cfg: Config):
     # Prepare desired output folder
     os.makedirs(cfg.output_folder, exist_ok=True)
 
-    bm_dict = prep_smplx_model(cfg.model_root_folder)
+    if not npz_file_paths:
+        raise ValueError(f"No *_stageii.npz files under {cfg.amass_root_folder}")
+    if cfg.batch_frames < 1:
+        raise ValueError("batch_frames must be positive")
+    torch.set_num_threads(4)
+    bm_dict = {key: model.to(cfg.device).eval() for key, model in prep_smplx_model(cfg.model_root_folder).items()}
+    print(f"Processing {len(npz_file_paths)} motions on {cfg.device}, batch_frames={cfg.batch_frames}", flush=True)
 
     num_body_joints = 22
-    for npz_file_path in npz_file_paths:
+    for index, npz_file_path in enumerate(npz_file_paths, 1):
+        npz_path = Path(npz_file_path)
+        output_file_path = Path(cfg.output_folder) / ("_".join(npz_path.parts[-3:]))
+        if cfg.skip_existing and output_file_path.is_file():
+            with np.load(output_file_path) as saved:
+                joints = saved["global_joint_positions"]
+                if joints.ndim != 3 or joints.shape[1:] != (22,3) or not len(joints) or not np.isfinite(joints).all() or not np.isfinite(saved["height"]).all():
+                    raise ValueError(f"Invalid existing output: {output_file_path}")
+            print(f"[{index}/{len(npz_file_paths)}] Skip {output_file_path.name}", flush=True)
+            continue
         data = load_ori_npz_file(npz_file_path)
         gender = data["gender"]
         betas = data["betas"]  # 16
@@ -268,26 +301,29 @@ def main(cfg: Config):
         aa_rot_52 = torch.from_numpy(aa_rot_52).float()[None]  # 1 X T X 52 X 3
         betas = torch.from_numpy(betas).float()[None]  # 1 X 16
 
-        # Run FK to obtain global joint positions and global joint rotations
-        global_joint_positions, global_joint_verts, mesh_faces = run_smplx_model(
-            root_trans=root_trans, aa_rot_rep=aa_rot_52, betas=betas, gender=[gender], bm_dict=bm_dict
-        )
-
-        global_joint_positions = (
-            global_joint_positions.squeeze(0).detach().cpu().numpy()[:, :num_body_joints, :]
-        )  # T X 55 X 3
+        # Only retain the joints required by retargeting; free per-chunk vertices.
+        joint_chunks = []
+        for start in range(0, root_trans.shape[1], cfg.batch_frames):
+            joints, verts, faces = run_smplx_model(
+                root_trans=root_trans[:, start:start+cfg.batch_frames],
+                aa_rot_rep=aa_rot_52[:, start:start+cfg.batch_frames],
+                betas=betas, gender=[gender], bm_dict=bm_dict)
+            joint_chunks.append(joints[0, :, :num_body_joints].cpu().numpy())
+            del joints, verts, faces
+        global_joint_positions = np.concatenate(joint_chunks)
 
         # Compute height based on min_z and max_z value of all the vertices
         height = compute_height(bm_dict, betas, gender=[gender])
         print(f"Height: {height}")
 
-        # Save the processed data to the output folder
-        npz_path = Path(npz_file_path)
-        subset_data_name = npz_path.parts[-3]
-        sub_name = npz_path.parts[-2]
-        output_file_path = os.path.join(cfg.output_folder, subset_data_name + "_" + sub_name + "_" + npz_path.name)
-        np.savez(output_file_path, global_joint_positions=global_joint_positions, height=height)
-        print(f"Saved processed data to {output_file_path}")
+        if not np.isfinite(global_joint_positions).all() or not np.isfinite(height) or height <= 0:
+            raise ValueError(f"Non-finite output or invalid height: {npz_file_path}")
+        # Atomic replacement prevents interrupted runs leaving a partial NPZ.
+        temporary = str(output_file_path) + ".tmp"
+        with open(temporary, "wb") as stream:
+            np.savez(stream, global_joint_positions=global_joint_positions, height=height)
+        os.replace(temporary, output_file_path)
+        print(f"[{index}/{len(npz_file_paths)}] Saved {output_file_path.name}: {len(global_joint_positions)} frames", flush=True)
 
         # break
 

@@ -617,6 +617,12 @@ class SimulatorInitConfig:
     )
     """Per-axis object scale factors relative to the authored object size."""
 
+    object_scale_excluded_links: list[str] = field(default_factory=list)
+    """Terrain rigid-body link names left at their authored scale (e.g. floor slabs)."""
+
+    terrain_scale_anchor_bottom: bool = False
+    """Scale terrain geometry about its local bounding-box bottom center."""
+
     contact_sensor_force_threshold: float = 1.0
     """Fallback force threshold in newtons for targets without an explicit threshold."""
 

@@ -10,11 +10,12 @@ QPOS_DIR="${QPOS_DIR:-data/retargeting/demo_results/g1/object_interaction}"
 WBT_DIR="${WBT_DIR:-data/retargeting/converted_res/object_interaction}"
 CONTACT_DIR="${CONTACT_DIR:-data/retargeting/contact_res/object_interaction}"
 OBJECT_DIR="${OBJECT_DIR:-assets/objects}"
-OBJECT_NAME="${OBJECT_NAME:-largebox}"
+OBJECT_NAME="${OBJECT_NAME:-monitor}"
 MAX_WORKERS="${MAX_WORKERS:-8}"
 POSTPROCESS_WORKERS="${POSTPROCESS_WORKERS:-8}"
 OVERWRITE=0
 SKIP_ERROR=0
+POSTPROCESS_ONLY=0
 SEQ_NAMES=()
 declare -A SEEN_SEQ_NAMES=()
 
@@ -27,16 +28,18 @@ Existing outputs are skipped by default.
 
 Options:
   --file-list NAME [NAME ...] Sequence names to process.
+  --object-name NAME           Object name, e.g. smallbox, plasticbox, trashcan.
   --max-workers N              Parallel retarget workers (default: 8).
   --postprocess-workers N      Parallel conversion/contact workers (default: 8).
+  --postprocess-only           Skip retarget and only fill converted/contact results.
   --overwrite                  Rebuild retarget, converted, and contact outputs.
   --skip-exist, --skip_exist   Skip existing outputs (default).
   --skip-error, --skip_error   Skip missing inputs and failed tasks.
   -h, --help                   Show this help.
 
 Example:
-  scripts/retarget/run_omomo_batch_retarget_obj_interact.sh --skip-error \
-    --file-list sub12_largebox_045 sub12_largebox_046 sub12_largebox_047 sub12_largebox_048 sub12_largebox_049 sub12_largebox_050
+  bash scripts/retarget/run_omomo_batch_retarget_obj_interact.sh --skip-error \
+    --file-list sub2_monitor_002 sub2_monitor_005 sub2_monitor_007 sub2_monitor_009 sub3_monitor_006 sub3_monitor_015 sub3_monitor_016 sub4_suitcase_003 sub3_monitor_018 sub3_monitor_026 sub3_monitor_029 sub9_monitor_002 sub9_monitor_005 sub9_monitor_006 sub9_monitor_008 sub9_monitor_009
 
 The data/output/object directories can also be overridden with RAW_DATA_DIR,
 QPOS_DIR, WBT_DIR, CONTACT_DIR, OBJECT_DIR, and OBJECT_NAME.
@@ -69,6 +72,11 @@ while (($#)); do
         shift
       done
       ;;
+    --object-name)
+      (($# >= 2)) || { echo "Missing value for --object-name" >&2; exit 2; }
+      OBJECT_NAME="$2"
+      shift 2
+      ;;
     --max-workers)
       (($# >= 2)) || { echo "Missing value for --max-workers" >&2; exit 2; }
       MAX_WORKERS="$2"
@@ -91,6 +99,10 @@ while (($#)); do
       SKIP_ERROR=1
       shift
       ;;
+    --postprocess-only|--postprocess_only)
+      POSTPROCESS_ONLY=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -109,7 +121,9 @@ done
   exit 2
 }
 ((${#SEQ_NAMES[@]})) || { echo "At least one sequence name is required via --file-list" >&2; exit 2; }
-[[ -d "$RAW_DATA_DIR" ]] || { echo "Raw data directory not found: $RAW_DATA_DIR" >&2; exit 2; }
+if ((!POSTPROCESS_ONLY)); then
+  [[ -d "$RAW_DATA_DIR" ]] || { echo "Raw data directory not found: $RAW_DATA_DIR" >&2; exit 2; }
+fi
 
 mkdir -p "$QPOS_DIR" "$WBT_DIR" "$CONTACT_DIR"
 
@@ -137,14 +151,6 @@ if ((SKIP_ERROR)); then
 fi
 retarget_args+=(--file-list "${SEQ_NAMES[@]}")
 
-echo "=== Parallel retargeting ==="
-echo "SEQUENCES=${#SEQ_NAMES[@]}"
-printf '  %s\n' "${SEQ_NAMES[@]}"
-echo "MAX_WORKERS=$MAX_WORKERS"
-echo "OVERWRITE=$OVERWRITE"
-echo "SKIP_ERROR=$SKIP_ERROR"
-python -m ohm.retarget.examples.parallel_robot_retarget "${retarget_args[@]}"
-
 postprocess_one() {
   local task_name="$1"
   local raw_file="$RAW_DATA_DIR/${task_name}.pt"
@@ -152,7 +158,7 @@ postprocess_one() {
   local converted_file="$WBT_DIR/${task_name}_mj_w_obj.npz"
   local contact_file="$CONTACT_DIR/${task_name}_mj_w_obj.npz"
 
-  if [[ ! -f "$raw_file" ]]; then
+  if ((!POSTPROCESS_ONLY)) && [[ ! -f "$raw_file" ]]; then
     if ((SKIP_ERROR)); then
       echo "[$task_name] skipping: raw input is missing: $raw_file" >&2
       return 0
@@ -211,10 +217,28 @@ emit_task_names() {
 }
 
 export -f postprocess_one
-export RAW_DATA_DIR QPOS_DIR WBT_DIR CONTACT_DIR OBJECT_NAME OVERWRITE SKIP_ERROR
+export RAW_DATA_DIR QPOS_DIR WBT_DIR CONTACT_DIR OBJECT_NAME OVERWRITE SKIP_ERROR POSTPROCESS_ONLY
 
-echo "=== Parallel conversion and contact processing ==="
-echo "POSTPROCESS_WORKERS=$POSTPROCESS_WORKERS"
-emit_task_names | xargs -0 -r -n 1 -P "$POSTPROCESS_WORKERS" bash -c 'postprocess_one "$1"' _
+main() {
+  echo "SEQUENCES=${#SEQ_NAMES[@]}"
+  printf '  %s\n' "${SEQ_NAMES[@]}"
+  echo "OBJECT_NAME=$OBJECT_NAME"
+  echo "OVERWRITE=$OVERWRITE"
+  echo "SKIP_ERROR=$SKIP_ERROR"
 
-echo "=== Batch processing complete ==="
+  if ((POSTPROCESS_ONLY)); then
+    echo "=== Retargeting skipped (--postprocess-only) ==="
+  else
+    echo "=== Parallel retargeting ==="
+    echo "MAX_WORKERS=$MAX_WORKERS"
+    python -m ohm.retarget.examples.parallel_robot_retarget "${retarget_args[@]}"
+  fi
+
+  echo "=== Parallel conversion and contact processing ==="
+  echo "POSTPROCESS_WORKERS=$POSTPROCESS_WORKERS"
+  emit_task_names | xargs -0 -r -n 1 -P "$POSTPROCESS_WORKERS" bash -c 'postprocess_one "$1"' _
+
+  echo "=== Batch processing complete ==="
+}
+
+main

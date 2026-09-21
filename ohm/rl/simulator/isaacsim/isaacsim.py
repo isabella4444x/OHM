@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import builtins
+import json
 import copy
 import dataclasses
 import os
@@ -493,6 +494,27 @@ class IsaacSim(BaseSimulator):
             # random; simultaneous benchmark workers can otherwise collide.
             object_usd_dir = tempfile.mkdtemp(prefix=f"ohm_object_usd_{os.getpid()}_")
             logger.info(f"Object USD conversion directory: {object_usd_dir}")
+            if object_is_terrain:
+                # HF assets may reference an undeclared world parent. Repair a
+                # runtime copy; preserve the source asset and its provenance.
+                source_urdf = pathlib.Path(object_asset_urdf_path).resolve()
+                terrain_tree = ET.parse(source_urdf)
+                terrain_root = terrain_tree.getroot()
+                links = {link.get("name") for link in terrain_root.findall("link")}
+                parents = {joint.find("parent").get("link") for joint in terrain_root.findall("joint")}
+                missing = parents - links
+                if missing == {"world"}:
+                    terrain_root.insert(0, ET.Element("link", name="world"))
+                    for mesh in terrain_root.findall(".//mesh"):
+                        filename = mesh.get("filename", "")
+                        if filename and not pathlib.Path(filename).is_absolute() and "://" not in filename:
+                            mesh.set("filename", str((source_urdf.parent / filename).resolve()))
+                    normalized = pathlib.Path(object_usd_dir) / "terrain_with_world.urdf"
+                    terrain_tree.write(normalized, encoding="utf-8", xml_declaration=True)
+                    object_asset_urdf_path = str(normalized)
+                    logger.info("Added missing world link in runtime terrain URDF: {}", normalized)
+                elif missing:
+                    raise ValueError(f"Undeclared terrain parent links {missing}: {source_urdf}")
             asset_cfg_cls = ArticulationCfg if object_is_terrain else RigidObjectCfg
             object_cfg = asset_cfg_cls(
                 prim_path=f"/World/envs/env_.*/Object",
@@ -565,26 +587,85 @@ class IsaacSim(BaseSimulator):
                         if prim.HasAPI(UsdPhysics.RigidBodyAPI)
                         and prim.GetName() != "world"
                     ]
+                excluded_paths = []
+                if object_is_terrain:
+                    excluded_names = set(self.simulator_config.object_scale_excluded_links)
+                    excluded_paths = [path for path in object_paths
+                                      if stage.GetPrimAtPath(path).GetName() in excluded_names]
+                    object_paths = [path for path in object_paths if path not in excluded_paths]
+                    logger.info("Terrain scale excluded links: {} ({} bodies)",
+                                sorted(excluded_names), len(excluded_paths))
+                if not object_paths:
+                    raise ValueError("Object scale randomization has no eligible bodies")
                 bounds = torch.tensor(
                     [scale_range[axis] for axis in ("x", "y", "z")], dtype=torch.float32
                 )
+                if not torch.isfinite(bounds).all() or torch.any(bounds[:, 0] <= 0) or torch.any(bounds[:, 1] < bounds[:, 0]):
+                    raise ValueError("Object scale bounds must be finite, positive, ordered pairs")
+                bbox_cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default", "render", "proxy"])
+                audit = []
+                for path in excluded_paths:
+                    box = bbox_cache.ComputeWorldBound(stage.GetPrimAtPath(path)).ComputeAlignedRange()
+                    audit.append(dict(path=path, excluded=True, factors=[1.0]*3,
+                                      before=[list(box.GetMin()), list(box.GetMax())],
+                                      after=[list(box.GetMin()), list(box.GetMax())]))
                 samples = bounds[:, 0] + torch.rand((len(object_paths), 3)) * (
                     bounds[:, 1] - bounds[:, 0]
                 )
+                # Clone USDs inherit env_0 opinions. Snapshot every authored value
+                # before modifying env_0 so later samples never compound its scale.
+                originals = {}
+                for path in object_paths:
+                    prim = stage.GetPrimAtPath(path)
+                    scale_ops = [op for op in UsdGeom.Xformable(prim).GetOrderedXformOps()
+                                 if op.GetOpType() == UsdGeom.XformOp.TypeScale]
+                    originals[path] = (
+                        bbox_cache.ComputeWorldBound(prim).ComputeAlignedRange(),
+                        bbox_cache.ComputeUntransformedBound(prim).ComputeAlignedRange(),
+                        (scale_ops[-1].Get() if scale_ops else None) or Gf.Vec3d(1.0),
+                    )
                 realized_scales = []
                 for path, sample in zip(object_paths, samples.tolist(), strict=True):
-                    xformable = UsdGeom.Xformable(stage.GetPrimAtPath(path))
-                    scale_ops = [
-                        op for op in xformable.GetOrderedXformOps()
-                        if op.GetOpType() == UsdGeom.XformOp.TypeScale
-                    ]
-                    scale_op = scale_ops[-1] if scale_ops else xformable.AddScaleOp()
-                    authored_scale = scale_op.Get() or Gf.Vec3d(1.0, 1.0, 1.0)
-                    value = [float(authored_scale[i]) * sample[i] for i in range(3)]
-                    if scale_op.GetPrecision() == UsdGeom.XformOp.PrecisionFloat:
-                        scale_op.Set(Gf.Vec3f(*value))
+                    prim = stage.GetPrimAtPath(path)
+                    before, local_box, authored_scale = originals[path]
+                    xformable = UsdGeom.Xformable(prim)
+                    if object_is_terrain and self.simulator_config.terrain_scale_anchor_bottom:
+                        lo, hi = local_box.GetMin(), local_box.GetMax()
+                        anchor = [(lo[0]+hi[0])/2, (lo[1]+hi[1])/2, lo[2]]
+                        # Transform visual/collision geometry below the rigid link.
+                        # Changing the link pose would fight its fixed-joint frames.
+                        delta = [anchor[i] * (1-sample[i]) for i in range(3)]
+                        transform = Gf.Matrix4d(1.0)
+                        transform.SetScale(Gf.Vec3d(*sample))
+                        transform.SetTranslateOnly(Gf.Vec3d(*delta))
+                        children = [child for child in prim.GetChildren()
+                                    if child.GetName() in ("visuals", "collisions")]
+                        if not children:
+                            raise ValueError(f"Terrain link has no visual/collision containers: {path}")
+                        for child in children:
+                            geometry = UsdGeom.Xformable(child)
+                            transform_op = next((op for op in geometry.GetOrderedXformOps()
+                                                 if op.GetOpName() == "xformOp:transform:terrainScale"), None)
+                            if transform_op is None:
+                                transform_op = geometry.AddTransformOp(opSuffix="terrainScale")
+                            transform_op.Set(transform)
+                            ops = [op for op in geometry.GetOrderedXformOps() if op != transform_op]
+                            geometry.SetXformOpOrder([transform_op, *ops])
+                        value = sample
                     else:
-                        scale_op.Set(Gf.Vec3d(*value))
+                        scale_ops = [op for op in xformable.GetOrderedXformOps()
+                                     if op.GetOpType() == UsdGeom.XformOp.TypeScale]
+                        scale_op = scale_ops[-1] if scale_ops else xformable.AddScaleOp()
+                        value = [float(authored_scale[i]) * sample[i] for i in range(3)]
+                        if scale_op.GetPrecision() == UsdGeom.XformOp.PrecisionFloat:
+                            scale_op.Set(Gf.Vec3f(*value))
+                        else:
+                            scale_op.Set(Gf.Vec3d(*value))
+                    bbox_cache.Clear()
+                    after = bbox_cache.ComputeWorldBound(prim).ComputeAlignedRange()
+                    audit.append(dict(path=path, excluded=False, factors=sample,
+                                      before=[list(before.GetMin()), list(before.GetMax())],
+                                      after=[list(after.GetMin()), list(after.GetMax())]))
                     realized_scales.append(value)
                 self.object_scale_factors = torch.tensor(
                     realized_scales,
@@ -592,6 +673,16 @@ class IsaacSim(BaseSimulator):
                     device=self.device,
                 )
                 self.object_scale_paths = list(object_paths)
+                # Re-read after every edit, including excluded slabs, to catch
+                # cross-environment inheritance rather than logging assumed values.
+                bbox_cache.Clear()
+                for row in audit:
+                    final_box = bbox_cache.ComputeWorldBound(stage.GetPrimAtPath(row["path"])).ComputeAlignedRange()
+                    row["after"] = [list(final_box.GetMin()), list(final_box.GetMax())]
+                self.object_scale_audit = audit
+                audit_path = pathlib.Path(object_usd_dir) / "scale_audit.json"
+                audit_path.write_text(json.dumps(audit, indent=2))
+                logger.info("Object scale geometry audit: {}", audit_path)
                 logger.info(
                     "Applied per-body object/terrain XYZ scales: min={} max={} samples={}",
                     self.object_scale_factors.amin(dim=0).tolist(),

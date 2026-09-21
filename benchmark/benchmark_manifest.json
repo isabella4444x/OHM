@@ -19,7 +19,7 @@
   },
   "methods": {
     "dagger_student": {
-      "checkpoint": "../logs/dagger/2026.09.11/21.14.24_largebox_dp3_multi_dagger/checkpoints/best.ckpt"
+      "checkpoint": "../logs/dagger/2026.09.14/15.43.10_largebox_dp3_multi_dagger/checkpoints/best.ckpt"
     }
   },
   "groups": {
