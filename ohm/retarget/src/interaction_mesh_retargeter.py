@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 import time
 from pathlib import Path
@@ -61,6 +62,8 @@ class InteractionMeshRetargeter:
         debug: bool = False,
         w_nominal_tracking_init: float = 5.0,
         nominal_tracking_tau: float = 10.0,
+        static_scene_xml: str | None = None,
+        sitting_support_json: str | None = None,
     ):
         """This kinematic retargeter solves the diffIK problem with hard constraints in SQP style.
         During each SQP iteration, the problem is solved with the following constraints and costs:
@@ -122,9 +125,31 @@ class InteractionMeshRetargeter:
         else:
             robot_xml_path = self.robot_model_path.replace(".urdf", "_w_" + self.object_name + ".xml")
 
+        if static_scene_xml is not None:
+            robot_xml_path = static_scene_xml
         self.robot_model = mujoco.MjModel.from_xml_path(robot_xml_path)
+        self._static_scene_robot_bodies = None
+        if static_scene_xml is not None:
+            if self.robot_model.nq != 7 + self.task_constants.ROBOT_DOF:
+                raise ValueError("static_scene_xml must contain one robot and only fixed furniture")
+            pelvis = mujoco.mj_name2id(self.robot_model, mujoco.mjtObj.mjOBJ_BODY, "pelvis")
+            if pelvis < 1:
+                raise ValueError("static_scene_xml is missing the robot pelvis")
+            bodies = {pelvis}
+            for body_id in range(pelvis + 1, self.robot_model.nbody):
+                if int(self.robot_model.body_parentid[body_id]) in bodies:
+                    bodies.add(body_id)
+            self._static_scene_robot_bodies = bodies
         print("Loading robot model from: ", robot_xml_path)
 
+        self.sitting_support = None
+        if sitting_support_json is not None:
+            self.sitting_support = json.loads(Path(sitting_support_json).read_text())
+            if static_scene_xml is None:
+                raise ValueError("sitting_support_json requires static_scene_xml")
+            self.robot_model.geom(self.sitting_support["seat_geom"])
+            for name in self.sitting_support["support_geoms"]:
+                self.robot_model.geom(name)
         self.robot_data = mujoco.MjData(self.robot_model)
         self._init_self_collision(self._self_collision_config)
 
@@ -673,12 +698,15 @@ class InteractionMeshRetargeter:
                     ]
 
         # Non-penetration constraints
+        collision_constraints = []
         Js, phis = self._update_jacobians_and_phis_from_q(q)
         for key, phi in phis.items():
             Ja_n_full = Js[key]
             Ja_n = Ja_n_full[self.q_a_indices]
             rhs = -phi - self.penetration_tolerance
-            constraints += [Ja_n @ dqa >= rhs]
+            collision_constraint = Ja_n @ dqa >= rhs
+            constraints.append(collision_constraint)
+            collision_constraints.append((collision_constraint, Ja_n, rhs))
 
         # Self-collision constraints
         Js_sc, phis_sc = self._compute_self_collision_constraints(frame_idx)
@@ -703,6 +731,35 @@ class InteractionMeshRetargeter:
         obj_terms = []
 
         obj_terms.append(cp.sum_squares(cp.multiply(sqrt_w3, lap_var - target_lap_vec)))
+
+        # During annotated sitting only, attract the underside of the pelvis/hips
+        # to the seat and softly anchor pelvis XY. Non-penetration remains active.
+        if self.sitting_support is not None and frame_idx is not None:
+            cfg = self.sitting_support
+            weight = 0.0
+            for start, end in cfg["windows"]:
+                if start <= frame_idx <= end:
+                    weight = min(1.0, (frame_idx-start+1)/8.0, (end-frame_idx+1)/8.0)
+                    break
+            if weight > 0:
+                m, d = self.robot_model, self.robot_data
+                seat = m.geom(cfg["seat_geom"])
+                candidates = []
+                for name in cfg["support_geoms"]:
+                    geom = m.geom(name)
+                    segment = np.zeros(6)
+                    dist = mujoco.mj_geomDistance(m, d, geom.id, seat.id, 1.0, segment)
+                    candidates.append((dist, name, segment))
+                dist, name, segment = min(candidates, key=lambda entry: entry[0])
+                J = self._compute_jacobian_for_contact_relative(
+                    m.geom(name), seat, name, cfg["seat_geom"], segment, dist
+                )[self.q_a_indices]
+                obj_terms.append(weight * 2000.0 * cp.square(dist + J @ dqa - 0.002))
+                pelvis = m.body("pelvis").id
+                Jp = self._calc_contact_jacobian_from_point(pelvis, np.zeros(3))
+                error = d.xpos[pelvis, :2] - np.asarray(cfg["pelvis_xy"])
+                obj_terms.append(weight * 100.0 * cp.sum_squares(
+                    error + Jp[:2, self.q_a_indices] @ dqa))
 
         # nominal tracking for selected indices
         if (w_nominal_tracking > 0) and (q_a_nominal is not None):
@@ -737,6 +794,22 @@ class InteractionMeshRetargeter:
             problem = cp.Problem(cp.Minimize(cp.sum(obj_terms)), constraints)
             problem.solve(solver=cp.CLARABEL, **solver_kwargs)
 
+        if problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE) and self.sitting_support is not None:
+            # A linearized collision/trust-region subproblem can be infeasible
+            # during sitting transitions. Recover with heavily penalized collision
+            # slack; the resulting sequence must pass geometric validation.
+            collision_ids = {id(c) for c, _, _ in collision_constraints}
+            recovery_constraints = [
+                c for c in constraints
+                if id(c) not in collision_ids and not isinstance(c, cp.constraints.second_order.SOC)
+            ]
+            recovery_terms = list(obj_terms)
+            for _, jac, rhs in collision_constraints:
+                recovery_terms.append(1e6 * cp.square(cp.pos(rhs - jac @ dqa)))
+            recovery = cp.Problem(cp.Minimize(cp.sum(recovery_terms)), recovery_constraints)
+            recovery.solve(solver=cp.CLARABEL, **solver_kwargs)
+            print(f"Sitting recovery frame={frame_idx}: {problem.status} -> {recovery.status}")
+            problem = recovery
         if problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
             raise RuntimeError(f"CVXPY solve failed: {problem.status}")
 
@@ -1103,6 +1176,12 @@ class InteractionMeshRetargeter:
                 return False
             if contype[g2] == 0 and conaff[g2] == 0:
                 return False
+            if self._static_scene_robot_bodies is not None:
+                # Only robot-vs-fixed-scene pairs; exclude furniture-floor and
+                # furniture-furniture pairs with no optimizable Jacobian.
+                robot1 = int(m.geom_bodyid[g1]) in self._static_scene_robot_bodies
+                robot2 = int(m.geom_bodyid[g2]) in self._static_scene_robot_bodies
+                return robot1 != robot2
             if self.object_name in self._geom_names[g1] and "ground" in self._geom_names[g2]:
                 return False
             if "ground" in self._geom_names[g1] and self.object_name in self._geom_names[g2]:

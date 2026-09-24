@@ -605,6 +605,9 @@ class SimulatorInitConfig:
     use_contact_match: bool = False
     """Create per-link sensors used by reference contact rewards and diagnostics."""
 
+    sitting_randomization_manifest: str | None = None
+    """Validated paired stool/reference bank; env i uses bank entry i modulo bank size."""
+
     randomize_object_scale: bool = False
     """Apply independent per-environment XYZ object scaling before PhysX starts."""
 

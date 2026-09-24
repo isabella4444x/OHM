@@ -185,11 +185,20 @@ def compute_contacts(
     object_contact_threshold: float,
     terrain_contact_threshold: float,
     distance_limit: float,
+    static_object_bodies: tuple[str, ...] = (),
 ) -> dict[str, np.ndarray]:
     """Compute bool contacts for semantic parts and their constituent keypoint bodies."""
     model = _load_model(scene_xml)
     data = mujoco.MjData(model)
     robot_body_ids, object_body_ids, terrain_body_ids = _find_robot_and_target_bodies(model)
+    # Fixed support furniture is an object target, distinct from the floor.
+    for name in static_object_bodies:
+        body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, name)
+        if body_id <= 0 or body_id in robot_body_ids:
+            raise ValueError(f"Invalid static object body: {name}")
+        bodies = _descendants(model, body_id)
+        object_body_ids.update(bodies)
+        terrain_body_ids.difference_update(bodies)
     keypoint_body_ids, keypoint_body_names = _contact_body_map(model, robot_body_ids)
     if not keypoint_body_ids:
         raise ValueError("No hand/arm/foot/leg contact bodies were found in the scene model")
@@ -521,6 +530,7 @@ def main() -> None:
     )
     parser.add_argument("--motion-file", required=True)
     parser.add_argument("--scene-xml", default=None)
+    parser.add_argument("--static-object-body", action="append", default=[], help="Fixed MJCF body classified as object instead of terrain; repeatable")
     parser.add_argument("--human-motion-file", default=None)
     parser.add_argument("--object-mesh", default=None)
     parser.add_argument("--no-human-contact", action="store_true", default=False)
@@ -563,6 +573,7 @@ def main() -> None:
         object_contact_threshold=object_threshold,
         terrain_contact_threshold=terrain_threshold,
         distance_limit=args.distance_limit,
+        static_object_bodies=tuple(args.static_object_body),
     )
     human_motion_file = (
         Path(args.human_motion_file).resolve()

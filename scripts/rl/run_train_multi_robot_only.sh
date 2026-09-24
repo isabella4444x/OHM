@@ -8,7 +8,7 @@ cd "$PROJECT_ROOT"
 # ===== Experiment name: edit this value freely (e.g. getup-v1, crawl-v2) =====
 # Priority: --training-name NAME > TRAINING_NAME environment variable > default below.
 # Used as training.name in the run/log directory and logger configuration.
-TRAINING_NAME="${TRAINING_NAME:-ACCAD_run-multi}"
+TRAINING_NAME="${TRAINING_NAME:-CMU_GetUp-multi}"
 
 
 CONTACT_ENABLED="${CONTACT_ENABLED:-False}"
@@ -57,27 +57,12 @@ TRAJECTORY_ORIGINAL_REFERENCE_FRACTION="${TRAJECTORY_ORIGINAL_REFERENCE_FRACTION
 MOTION_DIR="${MOTION_DIR:-data/retargeting/converted_res/robot_only}"
 CONTACT_DIR="${CONTACT_DIR:-data/retargeting/contact_res/robot_only}"
 # Bash assignment: no spaces around =.
-DEFAULT_MOTION_FILES="ACCAD_run1_Female1_mj_fps50.npz"
-DEFAULT_MOTION_FILES+=",ACCAD_run2_Female1_mj_fps50.npz"
-DEFAULT_MOTION_FILES+=",ACCAD_run3_Female1_mj_fps50.npz"
-DEFAULT_MOTION_FILES+=",ACCAD_run4_Female1_mj_fps50.npz"
-DEFAULT_MOTION_FILES+=",ACCAD_run5_Female1_mj_fps50.npz"
-# DEFAULT_MOTION_FILES+=",ACCAD_run6_Female1_mj_fps50.npz"
-# DEFAULT_MOTION_FILES+=",ACCAD_run7_Female1_mj_fps50.npz"
-# DEFAULT_MOTION_FILES+=",ACCAD_run8_Female1_mj_fps50.npz"
-# DEFAULT_MOTION_FILES+=",ACCAD_run13_Male2_mj_fps50.npz"
-# DEFAULT_MOTION_FILES+=",ACCAD_run14_Male2_mj_fps50.npz"
-# DEFAULT_MOTION_FILES+=",ACCAD_run15_Male2_mj_fps50.npz"
-DEFAULT_MOTION_FILES+=",ACCAD_run16_Male2_mj_fps50.npz"
-DEFAULT_MOTION_FILES+=",ACCAD_run17_Male2_mj_fps50.npz"
-DEFAULT_MOTION_FILES+=",ACCAD_run18_Male2_mj_fps50.npz"
-DEFAULT_MOTION_FILES+=",ACCAD_run19_Male2_mj_fps50.npz"
-DEFAULT_MOTION_FILES+=",ACCAD_run20_Male2_mj_fps50.npz"
-
-# DEFAULT_MOTION_FILES+=",ACCAD_crawl3_Male1_mj_fps50.npz"
-# DEFAULT_MOTION_FILES+=",ACCAD_crawl4_Male1_mj_fps50.npz"
-# DEFAULT_MOTION_FILES+=",ACCAD_crawl5_Male2_mj_fps50.npz"
-# DEFAULT_MOTION_FILES+=",ACCAD_crawl6_Male2_mj_fps50.npz"
+DEFAULT_MOTION_FILES="CMU_GetUpProne_140_01_mj_fps50.npz"
+DEFAULT_MOTION_FILES+=",CMU_GetUpProne_140_02_mj_fps50.npz"
+DEFAULT_MOTION_FILES+=",CMU_GetUpSide_140_04_mj_fps50.npz"
+DEFAULT_MOTION_FILES+=",CMU_GetUpSupine_140_08_mj_fps50.npz"
+DEFAULT_MOTION_FILES+=",CMU_GetUpSupine_140_08_mj_fps50.npz"
+DEFAULT_MOTION_FILES+=",CMU_GetUpSupine_140_09_mj_fps50.npz"
 
 
 MOTION_FILES="${MOTION_FILES:-$DEFAULT_MOTION_FILES}"
@@ -93,6 +78,13 @@ VIDEO_RECORD_ENV_ID="${VIDEO_RECORD_ENV_ID:-0}"
 # Ground skills intentionally make non-foot contacts. Set a negative weight for locomotion if desired.
 UNDESIRED_CONTACT_WEIGHT="${UNDESIRED_CONTACT_WEIGHT:-0.0}"
 PYTHON="${PYTHON:-/root/miniconda3/envs/hssim/bin/python}"
+# Ground-motion checks always compare with the current reference frame.
+TRACKING_MODE="${TRACKING_MODE:-ground_motion}" # ground_motion | z_only
+GROUND_Z_THRESHOLD="${GROUND_Z_THRESHOLD:-0.25}"
+GROUND_XY_THRESHOLD="${GROUND_XY_THRESHOLD:-0.5}"
+GROUND_GRAVITY_THRESHOLD="${GROUND_GRAVITY_THRESHOLD:-0.8}"
+GROUND_BODY_THRESHOLD="${GROUND_BODY_THRESHOLD:-0.3}"
+GROUND_FAILURE_STEPS="${GROUND_FAILURE_STEPS:-3}"
 DRY_RUN=0
 extra_args=()
 while (($#)); do
@@ -112,6 +104,9 @@ Multi-motion G1 robot-only tracking on flat ground (no object).
   --viewer-enable-tracking True|False
   --viewer-camera-pos X,Y,Z / --viewer-camera-target X,Y,Z
   --video-camera-offset X,Y,Z / --video-camera-target-offset X,Y,Z
+  --tracking-mode ground_motion|z_only (default: ground_motion)
+  --ground-z-threshold / --ground-xy-threshold / --ground-gravity-threshold
+  --ground-body-threshold / --ground-failure-steps
   --dry-run  Validate files and print command without launching IsaacSim.
 All editable defaults above/below accept matching uppercase environment variables.
 Additional native train_agent arguments can be supplied after --.
@@ -133,7 +128,7 @@ HELP
         NUM_ENVS) key=TRAINING_NUM_ENVS;; HEADLESS) key=TRAINING_HEADLESS;; LOGGER) key=LOGGER_PRESET;;
       esac
       case "$key" in
-        MOTION_DIR|CONTACT_DIR|TRAINING_NUM_ENVS|TRAINING_HEADLESS|TRAINING_NAME|MAX_ITERATIONS|LOGGER_PRESET|CONTACT_ENABLED|RANDOMIZATION_MODE|RANDOMIZE_TRAJECTORY|VALIDATE_TRAJECTORY|VIDEO_*|VIEWER_*|TRAJECTORY_*|ROBOT_*|UNDESIRED_CONTACT_WEIGHT|ISAAC_ENV_SPACING)
+        TRACKING_MODE|GROUND_*|MOTION_DIR|CONTACT_DIR|TRAINING_NUM_ENVS|TRAINING_HEADLESS|TRAINING_NAME|MAX_ITERATIONS|LOGGER_PRESET|CONTACT_ENABLED|RANDOMIZATION_MODE|RANDOMIZE_TRAJECTORY|VALIDATE_TRAJECTORY|VIDEO_*|VIEWER_*|TRAJECTORY_*|ROBOT_*|UNDESIRED_CONTACT_WEIGHT|ISAAC_ENV_SPACING)
           [[ $# -ge 2 && "$2" != --* ]] || { echo "Missing value: $1" >&2; exit 2; }
           [[ -v "$key" ]] || { echo "Unknown option: $1" >&2; exit 2; }
           printf -v "$key" '%s' "$2"; shift 2 ;;
@@ -190,6 +185,16 @@ motion_files_literal="${checked[2]}"; contact_files_literal="${checked[3]}"
 set -- "${extra_args[@]}"
 
 variant_args=()
+case "$TRACKING_MODE" in
+  ground_motion)
+    variant_args+=(--termination.terms.bad-tracking.func ohm.rl.managers.termination.terms.wbt:BadTrackingGroundMotion)
+    for field in z_threshold xy_threshold gravity_threshold body_threshold failure_steps; do
+      variable="GROUND_${field^^}"
+      variant_args+=("--termination.terms.bad-tracking.params.ground-${field//_/-}" "${!variable}")
+    done ;;
+  z_only) ;; 
+  *) echo "Invalid TRACKING_MODE: $TRACKING_MODE" >&2; exit 2 ;;
+esac
 case "${CONTACT_ENABLED,,}" in
   true|1)
     if [[ -z "$CONTACT_FILE" ]]; then

@@ -8,7 +8,7 @@ cd "$PROJECT_ROOT"
 source "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh"
 conda activate hsretargeting
 
-TASK="${TASK:-object_interaction}"
+TASK="${TASK:-sitting}"
 
 case "$TASK" in
   object_interaction)
@@ -41,11 +41,54 @@ case "$TASK" in
     VIS_CONTACT="${VIS_CONTACT:-False}"
     ASSUME_OBJECT_IN_QPOS="${ASSUME_OBJECT_IN_QPOS:-False}"
     ;;
+  sitting|sit)
+    OBJECT="${OBJECT:-four_leg_stool}"
+    case "$OBJECT" in
+      four_leg_stool_raised) OBJECT=four_leg_stool ;;
+      woodchair_raised) OBJECT=woodchair ;;
+      whitechair_raised) OBJECT=whitechair ;;
+    esac
+    SIT_SEQ="${SIT_SEQ:-CMU_SitStool_141_17}"
+    # SIT_SEQ accepts a source name or converted filename (with/without .npz).
+    if [[ -n "${QPOS_NPZ:-}" ]]; then
+      SIT_SEQ="$(basename -- "$QPOS_NPZ")"
+    fi
+    SIT_SEQ="${SIT_SEQ%.npz}"
+    [[ "$SIT_SEQ" == *_mj_fps50 ]] || SIT_SEQ="${SIT_SEQ}_mj_fps50"
+    ROBOT_URDF="${ROBOT_URDF:-assets/robots/g1/main_mesh_collision_halfspherehand.urdf}"
+    QPOS_NPZ="${QPOS_NPZ:-data/retargeting/converted_res/sitting/${OBJECT}/${SIT_SEQ}.npz}"
+    CONTACT_NPZ="${CONTACT_NPZ:-data/retargeting/contact_res/sitting/${OBJECT}/${SIT_SEQ}.npz}"
+    case "$OBJECT" in
+      four_leg_stool)
+        if [[ -z "${OBJECT_URDF:-}" ]]; then
+          OBJECT_URDF="assets/scenes/sitting/${SIT_SEQ}/four_leg_stool/four_leg_stool.urdf"
+          if [[ ! -f "$OBJECT_URDF" ]]; then
+            OBJECT_URDF="assets/scenes/sitting/${SIT_SEQ}/four_leg_stool.urdf"
+          fi
+        fi
+        ;;
+      woodchair|whitechair)
+        OBJECT_URDF="${OBJECT_URDF:-assets/scenes/sitting/${SIT_SEQ}/${OBJECT}_candidate/${OBJECT}_fixed_decomposed.urdf}"
+        ;;
+      *)
+        echo "Unknown OBJECT=$OBJECT. Use four_leg_stool, woodchair, or whitechair." >&2
+        exit 2
+        ;;
+    esac
+    VIS_CONTACT="${VIS_CONTACT:-True}"
+    ASSUME_OBJECT_IN_QPOS="False"
+    ;;
   *)
-    echo "Unknown TASK=$TASK. Use object_interaction, climbing, or robot_only." >&2
+    echo "Unknown TASK=$TASK. Use object_interaction, climbing, robot_only, or sitting." >&2
     exit 2
     ;;
 esac
+
+[[ -f "$QPOS_NPZ" ]] || { echo "Missing motion file: $QPOS_NPZ" >&2; exit 3; }
+[[ -z "${OBJECT_URDF:-}" || -f "$OBJECT_URDF" ]] || { echo "Missing object URDF: $OBJECT_URDF" >&2; exit 3; }
+
+[[ -f "$ROBOT_URDF" ]] || { echo "Missing robot URDF: $ROBOT_URDF" >&2; exit 3; }
+[[ -z "${CONTACT_NPZ:-}" || -f "$CONTACT_NPZ" ]] || { echo "Missing contact file: $CONTACT_NPZ" >&2; exit 3; }
 
 args=(
   --robot-urdf "$ROBOT_URDF"
@@ -77,4 +120,22 @@ echo "Robot: $ROBOT_URDF"
 echo "Object/terrain: ${OBJECT_URDF:-none}"
 echo "Contact visualization: $VIS_CONTACT"
 
+# Validate assets and motion loading without opening a server.
+if [[ "${CHECK_ONLY:-0}" == "1" ]]; then
+  python - "$ROBOT_URDF" "$OBJECT_URDF" "$QPOS_NPZ" "$CONTACT_NPZ" <<'PY_CHECK'
+import sys
+import yourdfpy
+from ohm.retarget.viser_player import load_npz
+robot, obj, motion, contact = sys.argv[1:]
+yourdfpy.URDF.load(robot, load_meshes=True, build_scene_graph=True)
+if obj:
+    yourdfpy.URDF.load(obj, load_meshes=True, build_scene_graph=True)
+qpos, fps, _, contacts = load_npz(motion, contact or None)
+for source, data in contacts.items():
+    if len(data["contact"]) != len(qpos):
+        raise ValueError(f"{source} contact/motion frame count mismatch")
+print(f"Validated: {len(qpos)} frames, {fps} FPS, qpos={qpos.shape}")
+PY_CHECK
+  exit 0
+fi
 python -m ohm.retarget.viser_player "${args[@]}"

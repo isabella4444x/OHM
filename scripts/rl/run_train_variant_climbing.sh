@@ -39,8 +39,10 @@ done
 [[ "$(awk -F',' '{print NF}' <<< "$VIEWER_CAMERA_POS")" -eq 3 ]] || { echo "Invalid VIEWER_CAMERA_POS" >&2; exit 2; }
 [[ "$(awk -F',' '{print NF}' <<< "$VIEWER_CAMERA_TARGET")" -eq 3 ]] || { echo "Invalid VIEWER_CAMERA_TARGET" >&2; exit 2; }
 
+set +u  # Conda CUDA activation hooks read optional unset variables.
 source "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh"
 conda activate hssim
+set -u
 
 variant_args=()
 case "${CONTACT_ENABLED,,}" in

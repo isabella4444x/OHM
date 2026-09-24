@@ -9,7 +9,12 @@ cd "$PROJECT_ROOT"
 # Command-line selection replaces this array. Use --all for the entire input dir.
 # Names are relative to RAW_DATA_DIR; quote names containing spaces or parentheses.
 MOTION_FILES=(
-  # ACCAD_Male2General_c3d_A3-_Swing_arms_stageii
+  ACCAD/ACCAD_crouch1_Female1
+  ACCAD/ACCAD_crouch2_Female1
+  ACCAD/ACCAD_crouch3_Male1
+  ACCAD/ACCAD_crouch4_Male1
+  ACCAD/ACCAD_crouch5_Male2
+  ACCAD/ACCAD_crouch6_Male2
 )
 
 # Editable defaults; environment variables override these defaults, CLI wins last.

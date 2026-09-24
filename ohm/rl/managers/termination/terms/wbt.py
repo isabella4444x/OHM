@@ -180,3 +180,73 @@ class DAggerBadTracking(BadTrackingZOnly):
             self.failure_count.zero_()
         else:
             self.failure_count[env_ids] = 0
+
+
+class BadTrackingGroundMotion(TerminationTermBase):
+    """Reference-relative termination for lying, crawling, sitting and getting up.
+
+    No absolute minimum height or upright requirement. Body offsets retain world
+    axes (no rotation alignment), independently of trajectory augmentation mode.
+    Each failure reason has its own consecutive-step counter.
+    """
+
+    reason_names = ('torso_z', 'torso_xy', 'gravity', 'body_xyz')
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        p = cfg.params
+        self.thresholds = torch.tensor([
+            p.get('ground_z_threshold', 0.25),
+            p.get('ground_xy_threshold', 0.5),
+            p.get('ground_gravity_threshold', 0.8),
+            p.get('ground_body_threshold', 0.3),
+        ], device=env.device)
+        if not torch.isfinite(self.thresholds).all() or (self.thresholds <= 0).any():
+            raise ValueError('Ground-motion thresholds must be finite and positive')
+        self.steps = int(p.get('ground_failure_steps', 3))
+        if self.steps < 1:
+            raise ValueError('ground_failure_steps must be >= 1')
+        self.body_names = p.get('ground_body_names', [
+            'pelvis', 'left_knee_link', 'right_knee_link',
+            'left_elbow_link', 'right_elbow_link',
+            'left_wrist_yaw_link', 'right_wrist_yaw_link',
+            'left_ankle_roll_link', 'right_ankle_roll_link',
+        ])
+        self.failure_counts = torch.zeros((env.num_envs, 4), dtype=torch.long, device=env.device)
+        self.last_errors = torch.zeros_like(self.failure_counts, dtype=torch.float)
+        self.last_failures = torch.zeros_like(self.failure_counts, dtype=torch.bool)
+
+    def __call__(self, env, **kwargs):
+        command = env.command_manager.get_state('motion_command')
+        if command.motion.has_object:
+            raise ValueError('BadTrackingGroundMotion is for robot-only tasks; use an object-aware mode')
+        names = command.motion_cfg.body_names_to_track
+        ids = [names.index(name) for name in self.body_names]
+        delta = command.ref_pos_w - command.robot_ref_pos_w
+        gravity = gravity_vector(env)
+        ref_g = quat_rotate_inverse(command.ref_quat_w, gravity, w_last=True)
+        actual_g = quat_rotate_inverse(command.robot_ref_quat_w, gravity, w_last=True)
+        ref_offsets = command.body_pos_w[:, ids] - command.ref_pos_w[:, None]
+        actual_offsets = command.robot_body_pos_w[:, ids] - command.robot_ref_pos_w[:, None]
+        errors = torch.stack((
+            delta[:, 2].abs(), torch.linalg.vector_norm(delta[:, :2], dim=-1),
+            torch.linalg.vector_norm(ref_g - actual_g, dim=-1),
+            torch.linalg.vector_norm(ref_offsets - actual_offsets, dim=-1).amax(dim=-1),
+        ), dim=-1)
+        invalid = ~torch.isfinite(errors).all(dim=-1)
+        failure = errors > self.thresholds
+        self.failure_counts[:] = torch.where(failure, self.failure_counts + 1, 0)
+        self.last_errors.copy_(errors)
+        self.last_failures.copy_(self.failure_counts >= self.steps)
+        # Per-reason metrics integrate with the existing training logger.
+        if hasattr(env, 'log_dict'):
+            for i, name in enumerate(self.reason_names):
+                env.log_dict[f'ground_tracking/{name}_error'] = errors[:, i].mean()
+                env.log_dict[f'ground_tracking/{name}_failed_fraction'] = self.last_failures[:, i].float().mean()
+        return self.last_failures.any(dim=-1) | invalid
+
+    def reset(self, env_ids=None):
+        ids = slice(None) if env_ids is None else env_ids
+        self.failure_counts[ids] = 0
+        self.last_errors[ids] = 0
+        self.last_failures[ids] = False

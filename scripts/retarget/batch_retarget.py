@@ -71,6 +71,7 @@ def run(argv=None):
         setattr(args, key, Path(getattr(args, key) or os.getenv(key.upper(), default)).absolute())
     args.object_dir = Path(args.object_dir).absolute()
     extension = '.npy' if args.dataset == 'lafan' else '.npz'
+    input_paths = {}
     if args.all:
         if not args.raw_data_dir.is_dir():
             p.error(f'Cannot discover sequences: {args.raw_data_dir} is missing (check symlinks)')
@@ -81,11 +82,20 @@ def run(argv=None):
     else:
         names = []
         for value in args.file_list:
-            name = Path(value.strip().strip(',').strip('"\'').rstrip('/')).name
+            selected = Path(value.strip().strip(',').strip('"\'').rstrip('/'))
+            name = selected.name
             if not climbing and name.endswith(extension):
                 name = name[:-len(extension)]
             if not name or name in ('.', '..'):
                 p.error(f'Invalid sequence name: {value!r}')
+            if args.dataset == 'amass':
+                source = selected if selected.is_absolute() else args.raw_data_dir / selected
+                if not source.name.endswith(extension):
+                    source = source.with_name(source.name + extension)
+                source = source.absolute()
+                if name in input_paths and input_paths[name] != source:
+                    p.error(f'Duplicate output basename {name}: {input_paths[name]} and {source}')
+                input_paths[name] = source
             names.append(name)
         names = list(dict.fromkeys(names))
     if not names:
@@ -108,7 +118,7 @@ def run(argv=None):
                  asset_dir / f'g1_29dof_spherehand_w_multi_boxes_scaled_{scale_tag}.xml') if climbing else ROOT / 'assets/robots/g1/g1_29dof.xml'
         stem = f'{name}_mj' if climbing else f'{name}_mj_fps{args.output_fps}'
         return {
-            'raw': args.raw_data_dir / name if climbing else args.raw_data_dir / (name + extension),
+            'raw': args.raw_data_dir / name if climbing else input_paths.get(name, args.raw_data_dir / (name + extension)),
             'qpos': args.qpos_dir / (name + ('_original.npz' if climbing else '.npz')),
             'converted': args.wbt_dir / (stem + '.npz'),
             'contact': args.contact_dir / (stem + '.npz'),
@@ -190,7 +200,7 @@ def run(argv=None):
                         raise FileNotFoundError(files['source_assets'] / filename)
         prepare_scene(name)
         cmd = [python, '-m', 'ohm.retarget.examples.robot_retarget', '--task-type', 'climbing' if climbing else 'robot_only',
-               '--robot', 'g1', '--data-format', data_format, '--data-path', args.raw_data_dir,
+               '--robot', 'g1', '--data-format', data_format, '--data-path', files['raw'].parent if args.dataset == 'amass' else args.raw_data_dir,
                '--task-name', name, '--save-dir', args.qpos_dir]
         if climbing:
             cmd += ['--task-config.object-name', 'multi_boxes', '--task-config.object-dir', files['assets'], '--robot-config.robot-urdf-file', robot_urdf]

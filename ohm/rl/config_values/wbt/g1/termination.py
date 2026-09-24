@@ -11,6 +11,12 @@ g1_29dof_wbt_termination = TerminationManagerCfg(
         "bad_tracking": TerminationTermCfg(
             func="ohm.rl.managers.termination.terms.wbt:BadTrackingZOnly",
             params={
+                # Optional BadTrackingGroundMotion parameters; legacy mode ignores these.
+                "ground_z_threshold": 0.25,
+                "ground_xy_threshold": 0.5,
+                "ground_gravity_threshold": 0.8,
+                "ground_body_threshold": 0.3,
+                "ground_failure_steps": 3,
                 # robot tracking
                 "bad_ref_pos_threshold": 0.5,
                 "bad_ref_ori_threshold": 0.8,

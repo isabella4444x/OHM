@@ -6,15 +6,13 @@ cd "$SCRIPT_DIR/../.."
 # Edit this ordered list, or replace it with --motion-files PATH [PATH ...].
 # All entries must share terrain geometry. Known compatible group:
 # hf_climb_15 / hf_climb_16 / hf_climb_18 (309 / 284 / 280 steps).
-
-    # data/retargeting/converted_res/climbing/hf_robot_terrain/climb_22_z_scale_1.0_mj.npz
-    # data/retargeting/converted_res/climbing/hf_robot_terrain/climb_23_z_scale_1.0_mj.npz
-    # data/retargeting/converted_res/climbing/hf_robot_terrain/climb_24_z_scale_1.0_mj.npz
+#   data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_25_mj.npz
+#   data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_26_mj.npz
+#   data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_27_mj.npz
+  
 DEFAULT_MOTION_FILES=(
-  data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_25_mj.npz
-  data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_26_mj.npz
-  data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_27_mj.npz
-
+    data/retargeting/converted_res/climbing/mocap_climb_seq_0_mj.npz
+    data/retargeting/converted_res/climbing/hf_robot_terrain/climb_02_z_scale_1.0_mj.npz
 )
 # Optional environment CSV list, like run_train_multi_trajs_randomization.sh.
 export MOTION_FILES="${MOTION_FILES:-$(IFS=,; echo "${DEFAULT_MOTION_FILES[*]}")}"

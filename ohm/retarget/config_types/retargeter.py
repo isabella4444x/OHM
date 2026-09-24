@@ -50,6 +50,12 @@ class RetargeterConfig:
     These parameters control the retargeting optimization process.
     """
 
+    sitting_support_json: str | None = None
+    """Optional seated-frame windows and pelvis/seat attraction targets."""
+
+    static_scene_xml: str | None = None
+    """Optional robot + fixed furniture MJCF for scene-aware AMASS/LAFAN retargeting."""
+
     q_a_init_idx: int = -7
     """Index in robot's configuration where optimization variables start.
     -7: starts from floating base, -3: starts from translation of floating base,

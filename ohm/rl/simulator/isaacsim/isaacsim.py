@@ -68,6 +68,7 @@ class IsaacSim(BaseSimulator):
 
         # Add device attribute for base simulator compatibility
         self.device = device
+        self._fatal_physics_error = None
 
         sim_config: SimulationCfg = SimulationCfg(
             dt=1.0 / self.simulator_config.sim.fps,
@@ -145,6 +146,16 @@ class IsaacSim(BaseSimulator):
             logger.info("Starting the simulation. This may take a few seconds. Please wait...")
             with Timer("[INFO]: Time taken for simulation start", "simulation_start"):
                 self.sim.reset()
+
+        if self.simulator_config.sitting_randomization_manifest:
+            import carb.logging
+            def physics_log(source, level, filename, line_number, message):
+                if 'physx' in source.lower() and any(s in message.lower() for s in
+                    ('failed to allocate memory', 'cuda error', 'scene state is corrupted', 'fail to launch kernel')):
+                    self._fatal_physics_error = message
+            self._physics_log_callback = physics_log
+            self._physics_log_handle = carb.logging.acquire_logging().add_logger(physics_log)
+
 
         self.default_coms = self._robot.root_physx_view.get_coms().clone()
         self.base_com_bias = torch.zeros((self.training_config.num_envs, 3), dtype=torch.float, device="cpu")
@@ -602,7 +613,7 @@ class IsaacSim(BaseSimulator):
                 )
                 if not torch.isfinite(bounds).all() or torch.any(bounds[:, 0] <= 0) or torch.any(bounds[:, 1] < bounds[:, 0]):
                     raise ValueError("Object scale bounds must be finite, positive, ordered pairs")
-                bbox_cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default", "render", "proxy"])
+                bbox_cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default", "render", "proxy"], True, True)
                 audit = []
                 for path in excluded_paths:
                     box = bbox_cache.ComputeWorldBound(stage.GetPrimAtPath(path)).ComputeAlignedRange()
@@ -689,6 +700,67 @@ class IsaacSim(BaseSimulator):
                     self.object_scale_factors.amax(dim=0).tolist(),
                     self.object_scale_factors[: min(4, len(object_paths))].tolist(),
                 )
+
+        if self.simulator_config.sitting_randomization_manifest:
+            import numpy as np
+            from isaacsim.core.utils.stage import get_current_stage
+            from pxr import Gf, Usd, UsdGeom
+
+            if self.simulator_config.randomize_object_scale or self.simulator_config.scene.replicate_physics:
+                raise ValueError("Paired sitting augmentation requires independent physics and no second object scale")
+            manifest_path = pathlib.Path(self.simulator_config.sitting_randomization_manifest)
+            entries = json.loads(manifest_path.read_text())["entries"]
+            if len(entries) != self.training_config.num_envs:
+                raise ValueError("Sitting requires exactly one geometry/reference assignment per environment")
+            stage = get_current_stage()
+            containers = []
+            # Capture authored operations before env_0 changes can be inherited by clones.
+            for i in range(self.training_config.num_envs):
+                path = f"/World/envs/env_{i}/Object/sit_support"
+                prim = stage.GetPrimAtPath(path)
+                if not prim.IsValid():
+                    raise ValueError(f"Missing stool rigid link: {path}")
+                children = [p for p in prim.GetChildren() if p.GetName() in ("visuals", "collisions")]
+                if len(children) != 2:
+                    raise ValueError(f"Expected stool visual and collision containers: {path}")
+                for child in children:
+                    xf = UsdGeom.Xformable(child)
+                    containers.append((i, xf, list(xf.GetOrderedXformOps())))
+            for i, xf, original_ops in containers:
+                matrix = np.asarray(entries[i]["matrix"], dtype=float)
+                if matrix.shape != (4, 4) or not np.isfinite(matrix).all():
+                    raise ValueError("Invalid sitting affine matrix")
+                op = next((o for o in xf.GetOrderedXformOps() if o.GetOpName() == "xformOp:transform:sittingBank"), None)
+                if op is None:
+                    op = xf.AddTransformOp(opSuffix="sittingBank")
+                op.Set(Gf.Matrix4d(*matrix.T.ravel().tolist()))
+                xf.SetXformOpOrder([op, *original_ops])
+            # Inspect composed transforms after all edits to detect clone inheritance errors.
+            audit = []
+            # URDF importer authors already-scaled Cube extent values; BBoxCache
+            # scales them a second time. Inspect actual Cube size and transforms.
+            cache = UsdGeom.XformCache(Usd.TimeCode.Default())
+            for i, xf, _ in containers:
+                actual = np.asarray(xf.GetOrderedXformOps()[0].Get()).T
+                expected = np.asarray(entries[i]["matrix"])
+                if not np.allclose(actual, expected):
+                    raise ValueError(f"Stool/reference pairing mismatch in env {i}")
+                if xf.GetPrim().GetName() == "collisions":
+                    corners = []
+                    for child in Usd.PrimRange(xf.GetPrim(), Usd.TraverseInstanceProxies()):
+                        if child.IsA(UsdGeom.Cube):
+                            half = UsdGeom.Cube(child).GetSizeAttr().Get() / 2
+                            transform = cache.GetLocalToWorldTransform(child)
+                            corners.extend(list(transform.Transform(Gf.Vec3d(x, y, z)))
+                                           for x in (-half, half) for y in (-half, half) for z in (-half, half))
+                    if len(corners) != 40:
+                        raise ValueError(f"Expected five stool collision boxes in env {i}")
+                    points = np.asarray(corners)
+                    audit.append(dict(env_id=i, reference=entries[i]["reference"], matrix=actual.tolist(),
+                                      world_bbox=[points.min(axis=0).tolist(), points.max(axis=0).tolist()]))
+            audit_path = manifest_path.parent / "simulator_geometry_audit.json"
+            audit_path.write_text(json.dumps(audit, indent=2))
+            logger.info("Paired sitting geometry: {} environment assignments; audit: {}", len(entries), audit_path)
 
         # add lights
         # light_config = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.98, 0.95, 0.88))
@@ -1230,6 +1302,7 @@ class IsaacSim(BaseSimulator):
             self.virtual_gantry.draw_debug()
 
     def simulate_at_each_physics_step(self):
+        self._check_sitting_physics_health()
         self._sim_step_counter += 1
         # Only render if actively recording (not just if video recorder exists)
         has_video_recording = self.video_recorder is not None and self.video_recorder.is_recording
@@ -1246,6 +1319,7 @@ class IsaacSim(BaseSimulator):
 
         # simulate
         self.sim.step(render=False)
+        self._check_sitting_physics_health()
 
         # Render between steps only IF the GUI or sensor need it
         # note: we assume the render interval to be the shortest accepted rendering interval.
@@ -1273,7 +1347,18 @@ class IsaacSim(BaseSimulator):
 
         # Call video recorder capture frame if recording is active
         if self.video_recorder:
-            self.capture_video_frame()
+            self.capture_video_frame(self.video_config.record_env_id)
+
+    def _check_sitting_physics_health(self):
+        if self._fatal_physics_error:
+            raise RuntimeError('PhysX failed; stop before corrupt transitions/checkpoints: ' + self._fatal_physics_error)
+        if self.simulator_config.sitting_randomization_manifest and self._sim_step_counter % 200 == 0:
+            free, total = torch.cuda.mem_get_info(self.device)
+            if free < 1024**3:
+                torch.cuda.empty_cache()
+                free, total = torch.cuda.mem_get_info(self.device)
+                if free < 1024**3:
+                    raise RuntimeError(f'Insufficient GPU headroom for PhysX: {free/1024**3:.2f}/{total/1024**3:.2f} GiB free; reduce num_envs')
 
     def setup_viewer(self):
         self.viewer = self.viewport_camera_controller

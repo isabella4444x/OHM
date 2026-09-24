@@ -20,6 +20,11 @@ wandb/
 results/
 
 # Local datasets
+/assets
+/data
+/logs
+/results
+/dataset
 assets/
 data/
 assets/*
@@ -50,3 +55,4 @@ data/retarget_data/wbt/*
 third_party/*
 tmp/*
 third_party/*/.git/
+ohm/retarget/data_utils/human_body_prior/

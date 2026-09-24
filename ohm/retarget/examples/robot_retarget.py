@@ -463,6 +463,8 @@ def build_retargeter_kwargs_from_config(
     """
     kwargs = {
         "task_constants": constants,
+        "static_scene_xml": retargeter_config.static_scene_xml,
+        "sitting_support_json": retargeter_config.sitting_support_json,
         "object_urdf_path": object_urdf_path,
         "q_a_init_idx": retargeter_config.q_a_init_idx,
         "activate_joint_limits": retargeter_config.activate_joint_limits,
