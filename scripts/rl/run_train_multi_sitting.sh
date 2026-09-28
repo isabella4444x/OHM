@@ -7,7 +7,7 @@ cd "$PROJECT_ROOT"
 
 # Comma-separated, ordered lists. Each motion receives a fixed, near-equal
 # share of environments in WholeBodyTrackingSitting.
-DEFAULT_MOTION_FILES="data/retargeting/converted_res/sitting/four_leg_stool/CMU_SitHighStoolStandUp_15_10_mj_fps50.npz"
+DEFAULT_MOTION_FILES="data/retargeting/converted_res/sitting/four_leg_stool/CMU_SitStepStool_13_04_mj_fps50.npz"
 
 MOTION_FILES="${MOTION_FILES:-$DEFAULT_MOTION_FILES}"
 CONTACT_FILES="${CONTACT_FILES:-}"
@@ -88,12 +88,21 @@ contact_files_literal="$(python_string_list "${contact_files[@]}")"
 # the variant script's legacy preflight checks; the lists take precedence.
 export MOTION_FILE="${motion_files[0]}"
 export CONTACT_FILE="${contact_files[0]:-}"
-export OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/scenes/sitting/CMU_SitHighStoolStandUp_15_10_mj_fps50/four_leg_stool/four_leg_stool.urdf}"
+export OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/scenes/sitting/CMU_SitStepStool_13_04_mj_fps50/four_leg_stool/four_leg_stool.urdf}"
 export TRAINING_NUM_ENVS="${TRAINING_NUM_ENVS:-1024}"
-export TRAINING_NAME="${TRAINING_NAME:-g1_29dof_wbt_sitting_multi_${#motion_files[@]}seq}"
+export TRAINING_NAME="${TRAINING_NAME:-sitting_13_04_ground_motion}"
 export TRAINING_HEADLESS="${TRAINING_HEADLESS:-True}"
 export ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-5.0}"
 TRAINING_ITERATIONS="${TRAINING_ITERATIONS:-1000000}"
+TRACKING_MODE="${TRACKING_MODE:-ground_motion}" # ground_motion | z_only
+GROUND_Z_THRESHOLD="${GROUND_Z_THRESHOLD:-0.25}"
+GROUND_XY_THRESHOLD="${GROUND_XY_THRESHOLD:-0.5}"
+GROUND_GRAVITY_THRESHOLD="${GROUND_GRAVITY_THRESHOLD:-0.8}"
+GROUND_BODY_THRESHOLD="${GROUND_BODY_THRESHOLD:-0.3}"
+GROUND_FAILURE_STEPS="${GROUND_FAILURE_STEPS:-3}"
+# Sitting intentionally supports the pelvis/hips on furniture, as ground skills
+# intentionally use non-foot contacts. Keep contact-label supervision enabled.
+UNDESIRED_CONTACT_WEIGHT="${UNDESIRED_CONTACT_WEIGHT:-0.0}"
 RESUME_CKPT="${RESUME_CKPT:-}"
 export OBJECT_SCALE_RANGE="${OBJECT_SCALE_RANGE:-(0.95,1.05)}"
 export VIDEO_ENABLED="${VIDEO_ENABLED:-True}"
@@ -130,6 +139,19 @@ echo "Fixed env split: $TRAINING_NUM_ENVS environments across ${#motion_files[@]
 echo "Original-reference fraction: $TRAJECTORY_ORIGINAL_REFERENCE_FRACTION per motion"
 
 resume_args=()
+tracking_args=()
+case "$TRACKING_MODE" in
+  ground_motion)
+    tracking_args+=(--termination.terms.bad-tracking.func ohm.rl.managers.termination.terms.wbt:BadTrackingGroundMotion)
+    for field in z_threshold xy_threshold gravity_threshold body_threshold failure_steps; do
+      variable="GROUND_${field^^}"
+      tracking_args+=("--termination.terms.bad-tracking.params.ground-${field//_/-}" "${!variable}")
+    done ;;
+  z_only)
+    tracking_args+=(--termination.terms.bad-tracking.func ohm.rl.managers.termination.terms.wbt:BadTrackingZOnly) ;;
+  *) echo "Invalid TRACKING_MODE: $TRACKING_MODE" >&2; exit 2 ;;
+esac
+echo "Tracking mode: $TRACKING_MODE"
 if [[ -n "$RESUME_CKPT" ]]; then
   [[ -f "$RESUME_CKPT" ]] || { echo "Missing checkpoint: $RESUME_CKPT" >&2; exit 1; }
   resume_args+=(--training.checkpoint "$RESUME_CKPT" --algo.config.load-optimizer True)
@@ -141,6 +163,7 @@ fi
 exec bash "$SCRIPT_DIR/run_train_variant.sh" \
   observation:g1-29dof-wbt \
   reward:g1-29dof-wbt \
+  --reward.terms.undesired-contacts.weight "$UNDESIRED_CONTACT_WEIGHT" \
   --robot.object.is-terrain True \
   --simulator.config.terrain-scale-anchor-bottom True \
   --algo.config.num-learning-iterations "$TRAINING_ITERATIONS" \
@@ -152,4 +175,5 @@ exec bash "$SCRIPT_DIR/run_train_variant.sh" \
   --command.setup-terms.motion-command.params.motion-config.motion-files "$motion_files_literal" \
   --command.setup-terms.motion-command.params.motion-config.contact-files "$contact_files_literal" \
   "${resume_args[@]}" \
+  "${tracking_args[@]}" \
   "$@"

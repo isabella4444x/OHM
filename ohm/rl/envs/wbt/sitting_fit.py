@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
 
 import mujoco
 import numpy as np
-from scipy.ndimage import gaussian_filter1d
+from scipy.ndimage import binary_opening, gaussian_filter1d
 from scipy.spatial.transform import Rotation
 
 
@@ -24,6 +24,35 @@ def angular_velocity(quat, dt):
         / dt
     )
     return np.concatenate([vel, vel[-1:]], axis=0)
+
+
+def infer_seated_frames(model, qpos, addresses, support_geoms, seat, labels, fps):
+    """Find sustained seat support, not incidental contact with any stool part.
+
+    Canonical object labels aggregate the seat and all four legs. A hip touching
+    a leg while approaching/getting up must not impose a seat-height constraint.
+    Evaluate the unchanged source geometry once to select support frames; keep
+    this mask fixed when checking the scaled candidate.
+    """
+    parts = labels["contact_part_names"].tolist()
+    target = labels["contact_target_names"].tolist().index("object")
+    indices = [parts.index(name) for name in ("Pelvis", "L_Hip", "R_Hip")]
+    object_contact = labels["contact"][:, indices, target].any(axis=1)
+    if len(object_contact) != len(qpos):
+        raise ValueError("Sitting motion/contact frame counts differ")
+    seated = np.zeros(len(qpos), dtype=bool)
+    data = mujoco.MjData(model)
+    for frame in np.flatnonzero(object_contact):
+        data.qpos[:7] = qpos[frame, :7]
+        data.qpos[addresses] = qpos[frame, 7:]
+        mujoco.mj_forward(model, data)
+        distance = min(
+            mujoco.mj_geomDistance(model, data, geom, seat, 1.0, None) for geom in support_geoms
+        )
+        seated[frame] = distance <= 0.03
+    # An isolated grazing contact is not a seated phase. Do not bridge standing
+    # frames or expand the contact interval across sit-down/get-up transitions.
+    return binary_opening(seated, structure=np.ones(max(1, round(fps * 0.1)), dtype=bool))
 
 
 def generate(
@@ -61,7 +90,9 @@ def generate(
             [any(s + 8 <= f * 30 / fps <= e - 8 for s, e in windows) for f in range(len(q0))]
         )
     else:
-        seated = np.any(labels["contact"][:, :3, 0], axis=1)
+        seated = infer_seated_frames(model, q0, adr, support, seat, labels, fps)
+    if not seated.any():
+        raise ValueError(f"No sustained seated support found in reference: {motion}")
     weights = gaussian_filter1d(seated.astype(float), max(1.0, fps * 0.12))
     anchor = model.geom_pos[seat].copy()
     anchor[2] = 0
@@ -152,6 +183,7 @@ def generate(
                 min(mujoco.mj_geomDistance(scaled, sd, g, seat, 1.0, None) for g in support)
             )
     audit = dict(
+        seated_frame_count=int(seated.sum()),
         scale=scale.tolist(),
         translation_xy=translation.tolist(),
         yaw=yaw,

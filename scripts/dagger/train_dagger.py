@@ -54,6 +54,10 @@ DEFAULT_ROBOT_PC_PATH = Path(
 
 def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[str]]:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--expert-groups", type=Path, default=None,
+                        help="JSON manifest of expert/motion/object groups.")
+    parser.add_argument("--expert-schedule", choices=("all", "round_robin"), default="all",
+                        help="all: collect every group before updating; round_robin: one group per epoch. Steps/bootstrap budgets are PER GROUP.")
     parser.add_argument("--expert-checkpoint", type=str, default=None)
     parser.add_argument("--student-checkpoint", type=Path, default=None)
     parser.add_argument("--student-config-name", default="train_ohm_dp3")
@@ -644,7 +648,7 @@ def make_isolated_collection_round(
             else dagger_cfg.steps_per_epoch
         )
         worker_count = int(dagger_cfg.num_workers)
-        latest_checkpoint = Path(args.output_dir) / "checkpoints" / "latest.ckpt"
+        latest_checkpoint = Path(getattr(args, "checkpoint_dir", Path(args.output_dir) / "checkpoints")) / "latest.ckpt"
         if not latest_checkpoint.is_file():
             raise FileNotFoundError(
                 f"Collection workers require {latest_checkpoint}"
@@ -1059,7 +1063,7 @@ def make_isolated_evaluation_round(
     """Run clean student evaluation without creating a simulator in parent."""
 
     def evaluate(epoch: int) -> dict[str, object]:
-        latest_checkpoint = Path(args.output_dir) / "checkpoints" / "latest.ckpt"
+        latest_checkpoint = Path(getattr(args, "checkpoint_dir", Path(args.output_dir) / "checkpoints")) / "latest.ckpt"
         if not latest_checkpoint.is_file():
             raise FileNotFoundError(
                 f"Evaluation worker requires {latest_checkpoint}"
@@ -1145,6 +1149,21 @@ def make_isolated_evaluation_round(
 def main() -> None:
     init_eval_logging()
     args, expert_overrides = parse_args()
+    groups = None
+    if args.expert_groups is not None:
+        from ohm.distill.dagger.multi_expert import load_groups
+        if args.collection_only or args.eval_only:
+            raise ValueError("--expert-groups is a training-parent option; workers use one expert")
+        if args.expert_checkpoint or args.object_pointcloud_path:
+            raise ValueError("Put expert checkpoints and object pointclouds in --expert-groups")
+        if args.bc_prefill_steps != 0:
+            raise ValueError("Multi-expert training currently requires --bc-prefill-steps 0")
+        groups = load_groups(args.expert_groups, project_root=PROJECT_ROOT, num_envs=args.num_envs)
+        args.expert_checkpoint = groups[0]["expert_checkpoint"]
+        if args.steps_per_epoch < args.num_workers:
+            raise ValueError("Per-group steps-per-epoch must be >= num-workers")
+        if args.collect_steps_before_training is not None and args.collect_steps_before_training < args.num_workers:
+            raise ValueError("Per-group bootstrap steps must be >= num-workers")
     requested_student_cfg = compose_student_config(
         args.student_config_name, args.student_override
     )
@@ -1158,6 +1177,9 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     plan = {
+        "expert_groups": groups,
+        "expert_schedule": args.expert_schedule if groups else None,
+        "steps_per_epoch_scope": "per_group" if groups else "global",
         "expert_checkpoint": args.expert_checkpoint,
         "student_checkpoint": (
             str(args.student_checkpoint.resolve()) if args.student_checkpoint else None
@@ -1355,7 +1377,12 @@ def main() -> None:
         config_overrides=args.student_override,
     )
     optimizer = make_optimizer(student, student_cfg, dagger_cfg.student_lr)
-    replay = DAggerReplayBuffer(dagger_cfg.buffer_capacity, dagger_cfg.seed)
+    if groups:
+        from ohm.distill.dagger.multi_expert import GroupedReplayBuffer
+        replay = GroupedReplayBuffer(dagger_cfg.buffer_capacity, dagger_cfg.seed,
+                                     [group["name"] for group in groups])
+    else:
+        replay = DAggerReplayBuffer(dagger_cfg.buffer_capacity, dagger_cfg.seed)
     dagger_logger = DAggerLogger(
         backend=dagger_cfg.logging_backend,
         output_dir=args.output_dir,
@@ -1391,6 +1418,12 @@ def main() -> None:
             args=args,
             dagger_cfg=dagger_cfg,
             expert_overrides=expert_overrides,
+        )
+    if groups:
+        from ohm.distill.dagger.multi_expert import make_rounds
+        trainer.collection_round, trainer.evaluation_round = make_rounds(
+            api=sys.modules[__name__], trainer=trainer, args=args,
+            dagger_cfg=dagger_cfg, expert_overrides=expert_overrides, groups=groups,
         )
     trainer.train()
 
