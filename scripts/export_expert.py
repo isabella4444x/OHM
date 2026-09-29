@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export the latest policy checkpoints and config from an RL run."""
+"""Export the latest policy checkpoints and config from one RL run or a tree of runs."""
 
 from __future__ import annotations
 
@@ -7,18 +7,20 @@ import argparse
 import re
 import shutil
 from pathlib import Path
+from collections import Counter
+import os
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Copy the latest .pt/.onnx checkpoints and config into logs/expert/<motion_name>."
+        description="Copy the latest .pt/.onnx checkpoints and config into logs/experts/<expert_name>."
     )
-    parser.add_argument("run_dir", type=Path, help="RL run directory under logs/rl (or any absolute path).")
+    parser.add_argument("run_dir", type=Path, help="A single RL run or a parent directory containing multiple runs.")
     parser.add_argument(
         "--output-root",
         type=Path,
         default=Path("logs/experts"),
-        help="Expert output root (default: logs/expert).",
+        help="Expert output root (default: logs/experts).",
     )
     parser.add_argument("--force", action="store_true", help="Replace an existing expert directory.")
     parser.add_argument("--dry-run", action="store_true", help="Print what would be copied without writing files.")
@@ -48,7 +50,7 @@ def checkpoint_step(path: Path) -> int:
 
 def latest_checkpoints(run_dir: Path) -> list[Path]:
     by_suffix = {
-        suffix: sorted(run_dir.rglob(f"*{suffix}"), key=lambda path: (checkpoint_step(path), path.stat().st_mtime_ns))
+        suffix: sorted((path for path in run_dir.rglob(f"*{suffix}") if path.is_file()), key=lambda path: (checkpoint_step(path), path.stat().st_mtime_ns))
         for suffix in (".pt", ".onnx")
     }
     if not any(by_suffix.values()):
@@ -71,7 +73,14 @@ def config_values(config_text: str, key: str) -> list[str]:
     return [match.strip().strip("'\"") for match in pattern.findall(config_text)]
 
 
-def expert_name(config_text: str) -> str:
+def expert_name(config_text: str, run_dir: Path | None = None) -> str:
+    # Multi-sequence policies represent an entire object/task collection, not
+    # the first motion listed in their config. Keep that collection's run name.
+    if run_dir is not None:
+        match = re.search(r"g1_29dof_wbt_(.+?_multi_\d+seq)(?=_|-|$)", run_dir.name)
+        if match:
+            return match.group(1)
+
     motion_files = [value for value in config_values(config_text, "motion_file") if value]
     if not motion_files:
         raise ValueError("Config does not contain a non-empty motion_file")
@@ -89,34 +98,85 @@ def expert_name(config_text: str) -> str:
     return name
 
 
+def discover_runs(root: Path, output_root: Path) -> list[Path]:
+    """Stop at run boundaries so configs/checkpoints never span sibling runs."""
+    runs = []
+    for directory, children, files in os.walk(root):
+        current = Path(directory)
+        children[:] = sorted(
+            name for name in children
+            if not name.startswith(".") and (current / name).resolve() != output_root
+        )
+        if "ohm_config.yaml" in files or any(
+            Path(name).suffix in (".pt", ".onnx") for name in files
+        ):
+            runs.append(current)
+            children[:] = []
+    return runs
+
+
 def main() -> None:
     args = parse_args()
-    run_dir = args.run_dir.expanduser().resolve()
-    if not run_dir.is_dir():
-        raise NotADirectoryError(run_dir)
+    root = args.run_dir.expanduser().resolve()
+    output_root = args.output_root.expanduser().resolve()
+    if not root.is_dir():
+        raise NotADirectoryError(root)
+    if root == output_root or output_root in root.parents:
+        raise ValueError("Input directory must not be inside the expert output root")
 
-    config_path = find_config(run_dir)
-    config_text = config_path.read_text(encoding="utf-8")
+    runs = discover_runs(root, output_root)
+    if not runs:
+        raise FileNotFoundError(f"No RL runs found in {root}")
 
-    checkpoints = latest_checkpoints(run_dir)
-    output_dir = args.output_root.expanduser().resolve() / expert_name(config_text)
-    sources = [*checkpoints, config_path]
+    plans = []
+    skipped = 0
+    for run_dir in runs:
+        try:
+            config_path = find_config(run_dir)
+            name = expert_name(config_path.read_text(encoding="utf-8"), run_dir)
+            checkpoints = latest_checkpoints(run_dir)
+            plans.append((run_dir, name, [*checkpoints, config_path]))
+        except (OSError, ValueError) as exc:
+            print(f"SKIP {run_dir}: {exc}")
+            skipped += 1
 
-    print(f"Run:    {run_dir}")
-    print(f"Export: {output_dir}")
-    for source in sources:
-        print(f"  {source.name}")
+    # Preserve the old motion-based name unless multiple runs would overwrite it.
+    counts = Counter(name for _, name, _ in plans)
+    destinations = set()
+    resolved_plans = []
+    for run_dir, name, sources in plans:
+        if counts[name] > 1:
+            name += "__" + "__".join(run_dir.relative_to(root).parts)
+        output_dir = output_root / name
+        if output_dir in destinations:
+            raise ValueError(f"Ambiguous expert output name: {output_dir}")
+        if output_dir == run_dir or output_dir in run_dir.parents or run_dir in output_dir.parents:
+            raise ValueError(f"Expert destination overlaps its source run: {output_dir}")
+        destinations.add(output_dir)
+        resolved_plans.append((run_dir, output_dir, sources))
 
-    if args.dry_run:
-        return
-    if output_dir.exists():
-        if not args.force:
-            raise FileExistsError(f"{output_dir} already exists; pass --force to replace it")
-        shutil.rmtree(output_dir)
+    exported = 0
+    for run_dir, output_dir, sources in resolved_plans:
+        print(f"Run:    {run_dir}")
+        print(f"Export: {output_dir}")
+        for source in sources:
+            print(f"  {source.relative_to(run_dir)}")
+        if output_dir.exists() and not args.force:
+            print("  SKIP: destination exists; pass --force to replace it")
+            skipped += 1
+            continue
+        if not args.dry_run:
+            if output_dir.exists():
+                shutil.rmtree(output_dir)
+            output_dir.mkdir(parents=True)
+            for source in sources:
+                shutil.copy2(source, output_dir / source.name)
+        exported += 1
 
-    output_dir.mkdir(parents=True)
-    for source in sources:
-        shutil.copy2(source, output_dir / source.name)
+    action = "Would export" if args.dry_run else "Exported"
+    print(f"{action} {exported}/{len(runs)} runs; skipped {skipped}.")
+    if not plans:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

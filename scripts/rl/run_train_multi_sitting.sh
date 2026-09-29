@@ -7,7 +7,7 @@ cd "$PROJECT_ROOT"
 
 # Comma-separated, ordered lists. Each motion receives a fixed, near-equal
 # share of environments in WholeBodyTrackingSitting.
-DEFAULT_MOTION_FILES="data/retargeting/converted_res/sitting/four_leg_stool/CMU_SitStepStool_13_04_mj_fps50.npz"
+DEFAULT_MOTION_FILES="data/retargeting/converted_res/sitting/four_leg_stool/CMU_SitStepStoolStandUp_13_06_mj_fps50.npz"
 
 MOTION_FILES="${MOTION_FILES:-$DEFAULT_MOTION_FILES}"
 CONTACT_FILES="${CONTACT_FILES:-}"
@@ -88,9 +88,9 @@ contact_files_literal="$(python_string_list "${contact_files[@]}")"
 # the variant script's legacy preflight checks; the lists take precedence.
 export MOTION_FILE="${motion_files[0]}"
 export CONTACT_FILE="${contact_files[0]:-}"
-export OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/scenes/sitting/CMU_SitStepStool_13_04_mj_fps50/four_leg_stool/four_leg_stool.urdf}"
+export OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-assets/scenes/sitting/CMU_SitStepStoolStandUp_13_06_mj_fps50/four_leg_stool/four_leg_stool.urdf}"
 export TRAINING_NUM_ENVS="${TRAINING_NUM_ENVS:-1024}"
-export TRAINING_NAME="${TRAINING_NAME:-sitting_13_04_ground_motion}"
+export TRAINING_NAME="${TRAINING_NAME:-sitting_13_06_ground_motion}"
 export TRAINING_HEADLESS="${TRAINING_HEADLESS:-True}"
 export ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-5.0}"
 TRAINING_ITERATIONS="${TRAINING_ITERATIONS:-1000000}"
