@@ -17,7 +17,10 @@ ulimit -Sn "$OPEN_FILE_LIMIT"
 
 # Conda activation hooks inspect optional, unset CUDA environment variables.
 set +u
-if [[ -f "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh" ]]; then
+if [[ -f "${CONDA_ROOT:-$HOME/miniconda3}/etc/profile.d/conda.sh" ]]; then
+  source "${CONDA_ROOT:-$HOME/miniconda3}/etc/profile.d/conda.sh"
+  conda activate "${CONDA_ENV_NAME:-hssim}"
+elif [[ -f "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh" ]]; then
   source "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh"
   conda activate hssim
 elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then

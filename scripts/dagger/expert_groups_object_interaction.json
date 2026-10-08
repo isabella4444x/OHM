@@ -2,7 +2,7 @@
   "groups": [
     {
       "name": "largebox",
-      "expert_checkpoint": "logs/rl/WholeBodyTracking/20260904_093554-g1_29dof_wbt_largebox_multi_30seq_traj_dr-locomotion/model_28000.pt",
+      "expert_checkpoint": "logs/experts/largebox_multi_30seq/model_28000.pt",
       "object_urdf": "assets/objects/largebox/largebox.urdf",
       "motion_files": [
         "data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz",
@@ -40,7 +40,7 @@
     },
     {
       "name": "smallbox",
-      "expert_checkpoint": "logs/rl/WholeBodyTracking/20260916_053803-g1_29dof_wbt_smallbox_multi_21seq_traj_dr-locomotion/model_12000.pt",
+      "expert_checkpoint": "logs/experts/smallbox_multi_21seq/model_12000.pt",
       "object_urdf": "assets/objects/smallbox/smallbox.urdf",
       "motion_files": [
         "data/retargeting/converted_res/object_interaction/sub4_smallbox_045_mj_w_obj.npz",
@@ -69,7 +69,7 @@
     },
     {
       "name": "trashcan",
-      "expert_checkpoint": "logs/rl/WholeBodyTracking/20260916_083825-g1_29dof_wbt_trashcan_multi_22seq_traj_dr-locomotion/model_12000.pt",
+      "expert_checkpoint": "logs/experts/trashcan_multi_22seq/model_12000.pt",
       "object_urdf": "assets/objects/trashcan/trashcan.urdf",
       "motion_files": [
         "data/retargeting/converted_res/object_interaction/sub2_trashcan_003_mj_w_obj.npz",

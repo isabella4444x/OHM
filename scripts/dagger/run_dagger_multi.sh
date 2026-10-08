@@ -16,7 +16,10 @@ ulimit -Sn "$OPEN_FILE_LIMIT"
 
 # Conda activation hooks inspect optional, unset CUDA environment variables.
 set +u
-if [[ -f "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh" ]]; then
+if [[ -f "${CONDA_ROOT:-$HOME/miniconda3}/etc/profile.d/conda.sh" ]]; then
+  source "${CONDA_ROOT:-$HOME/miniconda3}/etc/profile.d/conda.sh"
+  conda activate "${CONDA_ENV_NAME:-hssim}"
+elif [[ -f "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh" ]]; then
   source "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh"
   conda activate hssim
 elif [[ -f "$PROJECT_ROOT/scripts/source_isaacsim_setup.sh" ]]; then
@@ -45,7 +48,7 @@ set -u
 # RL teacher/expert checkpoint. Student and expert are intentionally separate.
 # EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260731_142914-g1_29dof_wbt_largebox_multi_3seq_traj_dr-locomotion/model_29999.pt}"
 # EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260821_163005-g1_29dof_wbt_largebox_multi_11seq_traj_dr-locomotion/model_29999.pt}"
-EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/rl/WholeBodyTracking/20260824_063716-g1_29dof_wbt_largebox_multi_10seq_traj_dr-locomotion/model_08000.pt}"
+EXPERT_CHECKPOINT="${EXPERT_CHECKPOINT:-logs/experts/largebox_multi_10seq/model_08000.pt}"
 
 # Empty means initialize a new student. A non-empty path loads that student.
 STUDENT_CHECKPOINT="${STUDENT_CHECKPOINT:-}"
@@ -84,6 +87,9 @@ DEFAULT_MOTION_FILES+=",data/retargeting/converted_res/object_interaction/sub8_l
 MOTION_FILES="${MOTION_FILES:-$DEFAULT_MOTION_FILES}"
 CONTACT_FILES="${CONTACT_FILES:-}"
 # sub3_largebox_003_004_005_multi_w_hands_contact_traj_dr
+# Online DAgger does not need an offline archive with fixed normalization.
+DAGGER_NORMALIZER="${DAGGER_NORMALIZER:-fixed}"
+case "$DAGGER_NORMALIZER" in fixed|dataset) ;; *) echo "DAGGER_NORMALIZER must be fixed or dataset" >&2; exit 2 ;; esac
 DATASET_NAME="${DATASET_NAME:-sub7_8_largebox_torso_0904_depth_joints}"
 export OHM_DP3_DATA="${OHM_DP3_DATA:-$PROJECT_ROOT/data/collect/processed/$DATASET_NAME/data.tar}"
 export OHM_DP3_CACHE="${OHM_DP3_CACHE:-$PROJECT_ROOT/data/collect/processed/.ohm_dp3_cache_$DATASET_NAME}"
@@ -271,9 +277,12 @@ if (( ${#motion_files[@]} != ${#contact_files[@]} )); then
   echo "CONTACT_FILES and MOTION_FILES must have the same number of entries" >&2
   exit 2
 fi
-for path in "$EXPERT_CHECKPOINT" "$OHM_DP3_DATA" "$OBJECT_URDF_FILE" "$OBJECT_POINTCLOUD_PATH" "$ROBOT_POINTCLOUD_PATH" "${motion_files[@]}" "${contact_files[@]}"; do
+for path in "$EXPERT_CHECKPOINT" "$OBJECT_URDF_FILE" "$OBJECT_POINTCLOUD_PATH" "$ROBOT_POINTCLOUD_PATH" "${motion_files[@]}" "${contact_files[@]}"; do
   [[ -e "$path" ]] || { echo "Missing required file: $path" >&2; exit 1; }
 done
+if (( BC_PREFILL_STEPS > 0 )) || [[ -z "$STUDENT_CHECKPOINT" && "$DAGGER_NORMALIZER" == dataset ]]; then
+  [[ -f "$OHM_DP3_DATA" ]] || { echo "Offline normalization/BC prefill requires dataset: $OHM_DP3_DATA" >&2; exit 1; }
+fi
 if [[ -n "$STUDENT_CHECKPOINT" && ! -e "$STUDENT_CHECKPOINT" ]]; then
   echo "Missing student checkpoint: $STUDENT_CHECKPOINT" >&2
   exit 1
@@ -345,6 +354,7 @@ ARGS=(
   --object-pointcloud-path "$OBJECT_POINTCLOUD_PATH"
   --robot-pointcloud-path "$ROBOT_POINTCLOUD_PATH"
   --object-condition-timestep-offset "$OBJECT_CONDITION_TIMESTEP_OFFSET"
+  --student-override "dagger_normalizer=$DAGGER_NORMALIZER"
   --student-override "camera.use_d435_camera=$USE_D435_CAMERA_HYDRA"
   --student-override "with_key_pose=${WITH_KEY_POSE,,}"
   --student-override "mask_vis_cond=${MASK_VIS_COND,,}"

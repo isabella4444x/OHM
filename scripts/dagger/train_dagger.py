@@ -439,6 +439,7 @@ def build_simulation_logger(args: argparse.Namespace, dagger_cfg: DAggerConfig):
         width=int(dagger_cfg.video_width),
         height=int(dagger_cfg.video_height),
         save_dir=str(args.output_dir / "videos"),
+        output_format=os.environ.get("OHM_VIDEO_OUTPUT_FORMAT", "h264"),
         upload_to_wandb=False,
         camera=camera,
         # Collection video is produced only by worker 0. Inside that worker,
@@ -715,7 +716,9 @@ def make_isolated_collection_round(
             # directory. Isolate workers to prevent temporary USD write races.
             worker_env["LOCAL_RANK"] = str(worker_id)
             worker_env["RANK"] = str(worker_id)
-            worker_env["WORLD_SIZE"] = str(worker_count)
+            # Collection workers are independent simulators, not a torchrun job.
+            # Keep LOCAL_RANK only for isolated URDF conversion directories.
+            worker_env["WORLD_SIZE"] = "1"
             process = subprocess.Popen(
                 command,
                 cwd=str(PROJECT_ROOT),
