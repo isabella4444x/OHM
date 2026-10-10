@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# across_groups: each GPU collects a different expert; idle slots take the next.
+# within_group: all workers share one expert, then move to the next.
+export EXPERT_WORKER_MODE="${EXPERT_WORKER_MODE:-across_groups}"
 
 # Standalone selected-object OHM DAgGER (11 expert groups / 203 motion pairs).
 # largebox: only 30seq; plasticbox excluded; all other object experts retained.
@@ -94,20 +97,28 @@ export OHM_DP3_CACHE="${OHM_DP3_CACHE:-$PROJECT_ROOT/data/collect/processed/.ohm
 # Motion/contact pairs are shuffled together deterministically every epoch.
 NUM_ENVS="${NUM_ENVS:-50}"
 NUM_WORKERS="${NUM_WORKERS:-2}"
+# One logical CUDA device per collection slot. CUDA_VISIBLE_DEVICES selects
+# physical cards; e.g. CUDA_VISIBLE_DEVICES=2,3,4 NUM_WORKERS=3.
+[[ "$NUM_WORKERS" =~ ^[1-9][0-9]*$ ]] || { echo "NUM_WORKERS must be positive" >&2; exit 2; }
 if [[ -z "${WORKER_DEVICES+x}" ]]; then
-  if (( NUM_WORKERS == 1 )); then
-    WORKER_DEVICES="${DEVICE:-cuda:0}"
-  else
-    WORKER_DEVICES="cuda:0,cuda:1"
-  fi
+  WORKER_DEVICES=""
+  for ((worker_index=0; worker_index<NUM_WORKERS; worker_index++)); do
+    WORKER_DEVICES+="${WORKER_DEVICES:+,}cuda:$worker_index"
+  done
+fi
+IFS=',' read -r -a requested_devices <<< "$WORKER_DEVICES"
+if (( ${#requested_devices[@]} != NUM_WORKERS )); then
+  echo "WORKER_DEVICES must contain NUM_WORKERS entries" >&2; exit 2
 fi
 NUM_EPOCHS="${NUM_EPOCHS:-250}"
-# Transition target PER EXPERT GROUP, split across workers, NOT per worker/env.
-# 11 groups x 10000 = 110000 nominal new transitions per all-groups epoch.
-# Two workers target 5000 each per group. Groups collect sequentially; workers
-# run concurrently. NUM_ENVS=32 is per worker and covers all <=30 group motions.
+# Transition target PER EXPERT GROUP, NOT per environment.
+# across_groups: one worker owns the full target for its assigned expert.
+# within_group: the target is split across workers for the same expert.
+# 11 groups x 2000 = 22000 nominal new transitions per all-groups epoch.
+# across_groups workers collect different experts concurrently from a queue.
+# Each group still selects all motions; NUM_ENVS must cover its motion count.
 # Workers finish in-flight episodes, so actual counts can exceed this target.
-STEPS_PER_EPOCH="${STEPS_PER_EPOCH:-10000}"
+STEPS_PER_EPOCH="${STEPS_PER_EPOCH:-2000}"
 MAX_SIM_STEPS_PER_EPOCH="${MAX_SIM_STEPS_PER_EPOCH:-}"
 # Optional one-time online bootstrap PER GROUP before epoch 0. Empty disables it.
 COLLECT_STEPS_BEFORE_TRAINING="${COLLECT_STEPS_BEFORE_TRAINING:-}"
@@ -116,7 +127,8 @@ STUDENT_LR="${STUDENT_LR:-8.0e-5}"
 CHECKPOINT_EVERY_EPOCHS="${CHECKPOINT_EVERY_EPOCHS:-50}"
 SEED="${SEED:-42}"
 # Total CPU replay capacity in TRANSITIONS, not batches/episodes or per worker.
-# 330000 / 11 = 30000 per expert: about 3 nominal collection rounds.
+# 330000 / 11 = 30000 per expert: about 15 nominal collection rounds (buffer_sample only).
+# In fresh mode this capacity bounds the current collection; no history survives.
 # Actual retention is shorter with episode overrun. Oldest whole episodes are
 # evicted; a single episode exceeding its quota is trimmed to its newest tail.
 # Point clouds (and optional depth) consume RAM; this is not a byte limit.
@@ -145,7 +157,7 @@ OBJECT_TRANSLATION_M="${OBJECT_TRANSLATION_M:-0.25}"
 OBJECT_ROTATION_RAD="${OBJECT_ROTATION_RAD:-1.5707963267948966}"
 REFERENCE_GRAVITY_ERROR="${REFERENCE_GRAVITY_ERROR:-0.8}"
 # buffer_sample updates = max(1, floor(actual_new_steps / BATCH_SIZE * ratio)).
-# At 110000 steps, batch=32, ratio=1: 3437 optimizer batches per epoch.
+# At 22000 steps, batch=32, ratio=1: 687 optimizer batches per epoch.
 # Samples are temporal windows WITH replacement, not one exhaustive replay pass.
 # TRAIN_PASSES_PER_COLLECTION applies only to DATA_MODE=fresh.
 UPDATE_BATCHES_RATIO="${UPDATE_BATCHES_RATIO:-1.0}"

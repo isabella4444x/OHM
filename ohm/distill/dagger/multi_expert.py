@@ -6,6 +6,11 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import random
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+from queue import Queue, Empty
+from threading import Event
 import re
 
 from ohm.distill.dagger.buffer import DAggerReplayBuffer
@@ -45,8 +50,8 @@ def load_groups(path, *, project_root, num_envs):
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', name) or name in names:
             raise ValueError(f'Invalid or duplicate group name: {name!r}')
         names.add(name)
-        if g.get('task_type', 'object_interaction') != 'object_interaction':
-            raise ValueError('Only object_interaction groups are currently supported')
+        if g.get('task_type', 'object_interaction') not in {'object_interaction', 'climbing'}:
+            raise ValueError('Supported task types: object_interaction, climbing')
         g['expert_checkpoint'] = file(g['expert_checkpoint'])
         g['object_urdf'] = file(g['object_urdf'])
         motions = g.get('motion_files')
@@ -95,6 +100,8 @@ def group_overrides(base, group, indices):
                OBJECT, group['object_urdf'],
                MOTION, repr([group['motion_files'][i] for i in indices]),
                CONTACT, repr([group['contact_files'][i] for i in indices])]
+    if group.get('task_type') == 'climbing':
+        result += ['--robot.object.is_terrain', 'True']
     return result
 
 
@@ -168,23 +175,66 @@ def make_rounds(*, api, trainer, args, dagger_cfg, expert_overrides, groups):
     def collect(epoch, replay):
         active = list(range(len(groups))) if args.expert_schedule == 'all' or epoch < 0 else [epoch % len(groups)]
         results = {}
-        for index in active:
+        mode = os.environ.get('EXPERT_WORKER_MODE', 'within_group')
+        if mode not in {'within_group', 'across_groups'}:
+            raise ValueError('EXPERT_WORKER_MODE must be within_group or across_groups')
+        def collect_group(index, device=None):
             group = groups[index]
             local = group_args(group, index)
             selected = select_motions(group, seed=args.seed, epoch=epoch, group_index=index)
             overrides = group_overrides(expert_overrides, group, selected)
             # Selection/order is already paired and deterministic in the parent.
             cfg = replace(dagger_cfg, seed=local.seed, shuffle_seqs=False)
+            if device is not None:
+                local.collection_slot = list(dagger_cfg.worker_devices).index(device)
+                local.num_workers = 1
+                local.device = device
+                cfg = replace(cfg, num_workers=1, worker_devices=(device,))
+            started = time.monotonic()
             collector = api.make_isolated_collection_round(trainer=trainer, args=local,
                         dagger_cfg=cfg, expert_overrides=overrides)
-            print(f"[MultiExpert] epoch={epoch} group={group['name']} motions={selected}", flush=True)
+            print(f"[MultiExpert] epoch={epoch} group={group['name']} device={device} motions={selected}", flush=True)
             metrics = collector(epoch, replay.groups[group['name']])
             metrics['motion_indices'] = selected
             if int(metrics['collected_steps']) <= 0 or not len(replay.groups[group['name']]):
                 raise RuntimeError(f"Group {group['name']} collected no usable data")
-            results[group['name']] = metrics
+            metrics['collection_wall_seconds'] = time.monotonic() - started
+            print(f"[MultiExpert] done group={group['name']} device={device} steps={metrics['collected_steps']}", flush=True)
+            return group['name'], metrics
+        if mode == 'across_groups':
+            devices = list(dagger_cfg.worker_devices)
+            if len(devices) != dagger_cfg.num_workers or len(set(devices)) != len(devices):
+                raise ValueError('across_groups needs one distinct worker device per worker')
+            pending, failed = Queue(), Event()
+            for index in active:
+                pending.put(index)
+            def run_slot(device):
+                completed = []
+                while not failed.is_set():
+                    try:
+                        index = pending.get_nowait()
+                    except Empty:
+                        break
+                    try:
+                        completed.append(collect_group(index, device))
+                    except BaseException:
+                        failed.set()
+                        raise
+                return completed
+            # Threads only supervise isolated simulator subprocesses. Each device
+            # has one slot; each replay partition has exactly one writer. Student
+            # weights remain unchanged until all slots finish this collection.
+            with ThreadPoolExecutor(max_workers=len(devices)) as pool:
+                futures = [pool.submit(run_slot, device) for device in devices]
+                for future in futures:
+                    results.update(future.result())
+            results = {groups[i]['name']: results[groups[i]['name']] for i in active}
+        else:
+            for index in active:
+                name, metrics = collect_group(index)
+                results[name] = metrics
         replay.refresh()
-        merged = {'expert_schedule': args.expert_schedule, 'expert_groups': results,
+        merged = {'expert_schedule': args.expert_schedule, 'expert_worker_mode': mode, 'expert_groups': results,
                   'active_expert_groups': list(results), 'collected_steps': 0,
                   'collection_target_steps': 0, 'saved_episodes': 0, 'executed_actions': 0,
                   'discarded_steps': 0, 'discarded_episodes': 0,

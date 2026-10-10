@@ -2,6 +2,15 @@
 
 Run: python benchmark/benchmark_expert.py run --manifest benchmark/benchmark_expert_manifest.json --output-dir results/benchmark/expert --gpus 0 --num-workers 1
 Recompute: python benchmark/benchmark_expert.py recompute --input results/benchmark/expert/benchmark_results.json
+
+Climbing:
+python benchmark/benchmark_expert.py run \
+  --manifest benchmark/benchmark_expert_climbing_manifest.json \
+  --output-dir results/benchmark/expert/climbing_experts_1009 \
+  --gpus 4,5 --num-workers 2 \
+  --object-translation-m none \
+  --object-rotation-rad none \
+  --video --video-length 1200
 """
 from __future__ import annotations
 

@@ -12,7 +12,7 @@ cd "$SCRIPT_DIR/../.."
   
 DEFAULT_MOTION_FILES=(
     data/retargeting/converted_res/climbing/mocap_climb_seq_0_mj.npz
-    data/retargeting/converted_res/climbing/hf_robot_terrain/climb_02_z_scale_1.0_mj.npz
+    # data/retargeting/converted_res/climbing/hf_robot_terrain/climb_02_z_scale_1.0_mj.npz
 )
 # Optional environment CSV list, like run_train_multi_trajs_randomization.sh.
 export MOTION_FILES="${MOTION_FILES:-$(IFS=,; echo "${DEFAULT_MOTION_FILES[*]}")}"
@@ -21,16 +21,16 @@ export CONTACT_FILES="${CONTACT_FILES:-}" # Ordered CSV; empty => infer contact_
 export CONTACT_ENABLED="${CONTACT_ENABLED:-True}"
 export OBJECT_URDF_FILE="${OBJECT_URDF_FILE:-}" # Empty => infer saved, scaled terrain from pipeline JSON.
 
-export TRAINING_NUM_ENVS="${TRAINING_NUM_ENVS:-2048}"
+export TRAINING_NUM_ENVS="${TRAINING_NUM_ENVS:-1024}"
 export TRAINING_HEADLESS="${TRAINING_HEADLESS:-True}"
-export TRAINING_NAME="${TRAINING_NAME:-g1_29dof_wbt_climbing_multi}"
+export TRAINING_NAME="${TRAINING_NAME:-g1_29dof_wbt_climb_seq_0}"
 export TRAINING_SEED="${TRAINING_SEED:-1}"
 export TRAINING_ITERATIONS="${TRAINING_ITERATIONS:-1000000}"
 # Resume training: paste the saved model_XXXXX.pt path here; empty starts a new run.
 # CLI --resume-ckpt PATH (alias: --checkpoint PATH) overrides this setting.
-export RESUME_CKPT="${RESUME_CKPT:-logs/rl/WholeBodyTracking/20260920_030318-g1_29dof_wbt_climbing_multi-locomotion/model_00000.pt}"
+export RESUME_CKPT="${RESUME_CKPT:-}"
 export TRAINING_CHECKPOINT="${RESUME_CKPT:-${TRAINING_CHECKPOINT:-}}"
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-4}"
 export ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-5.0}"
 export LOGGER_PRESET="${LOGGER_PRESET:-wandb}"
 export INIT_AT_RANDOM_EP_LEN="${INIT_AT_RANDOM_EP_LEN:-False}"
@@ -88,7 +88,7 @@ export VIDEO_UPLOAD_TO_WANDB="${VIDEO_UPLOAD_TO_WANDB:-True}"
 
 # Preflight needs numpy/trimesh, but never starts Isaac Sim. The existing variant
 # launcher activates hssim for the actual training command after checks pass.
-PREFLIGHT_PYTHON="${PREFLIGHT_PYTHON:-/root/miniconda3/envs/hsretargeting/bin/python}"
+PREFLIGHT_PYTHON="${PREFLIGHT_PYTHON:-${CONDA_PREFIX:-$HOME/miniconda3/envs/hssim}/bin/python}"
 # Keep NPZ/URDF preflight and CLI handling here; no external Python helper.
 export CLIMBING_PROJECT_ROOT="$PWD"
 exec "$PREFLIGHT_PYTHON" - "$@" <<'PYTHON'
@@ -168,15 +168,26 @@ def terrain_geometry(path):
 
 
 def saved_terrain(contact):
-    candidates = [contact.with_suffix('.pipeline.json'), contact.with_name(contact.stem.removesuffix('_mj') + '.pipeline.json')]
+    def localize(value):
+        path = Path(value)
+        legacy = Path("/root/OHM")
+        if path.is_absolute() and (str(path) == str(legacy) or str(path).startswith(str(legacy) + "/")):
+            path = ROOT / str(path)[len(str(legacy)) + 1:]
+        elif not path.is_absolute():
+            path = ROOT / path
+        return path.resolve()
+    candidates = [contact.with_suffix(".pipeline.json"), contact.with_name(contact.stem.removesuffix("_mj") + ".pipeline.json")]
     for candidate in candidates:
         if not candidate.is_file(): continue
         record = json.loads(candidate.read_text())
-        if record.get('urdf'): return Path(record['urdf']).resolve()
-        if record.get('assets') and record.get('terrain_scale'):
-            tag = '_'.join(f'{x:.2f}' for x in record['terrain_scale'])
-            return Path(record['assets']) / f'multi_boxes_scaled_{tag}.urdf'
-    raise ValueError(f'No terrain provenance for {contact}; expected paired pipeline JSON')
+        if record.get("urdf"):
+            urdf = localize(record["urdf"])
+            if urdf.is_file(): return urdf
+        if record.get("assets") and record.get("terrain_scale"):
+            tag = "_".join(f"{x:.2f}" for x in record["terrain_scale"])
+            urdf = localize(record["assets"]) / f"multi_boxes_scaled_{tag}.urdf"
+            if urdf.is_file(): return urdf
+    raise ValueError(f"No usable terrain provenance for {contact}; expected paired pipeline JSON")
 
 
 def main(argv=None):
@@ -261,7 +272,7 @@ def main(argv=None):
     if args.trajectory_original_reference_fraction > 1:
         p.error('trajectory-original-reference-fraction must be in [0,1]')
     names = args.motion_files if args.motion_files is not None else split_csv(os.getenv('MOTION_FILES',''))
-    if len(names) < 2: p.error('Provide at least two motion files')
+    if len(names) < 1: p.error('Provide at least one motion file')
     if args.num_envs < len(names): p.error('num-envs must be >= number of motions')
     if not 0 <= args.video_record_env_id < args.num_envs: p.error('video-record-env-id must be in [0,num-envs)')
     if not 0 <= args.video_camera_smoothing < 1: p.error('video-camera-smoothing must be in [0,1)')

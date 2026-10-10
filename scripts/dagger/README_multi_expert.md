@@ -124,3 +124,27 @@ Verified on 32359 (2026-09-24):
 - Real GPU `teacher_mix + buffer_sample` smoke: 3 groups, 2 sampled motions/group, 1 epoch, 1,187 collected transitions, 5 optimizer batches; independent evaluation of all three sampled groups succeeds. Artifacts: `/tmp/ohm_multi_smoke`.
 - Real GPU `half_half + fresh + use_actual_condition` smoke in `tmux 0:0.0`: 3 groups, 2 motions/group, 746 collected transitions, 162 optimizer batches / 647 temporal windows (643 expert-controller windows and 4 student-controller windows), finite training loss. All-group evaluation completes, macro-average equality is checked, and latest/best checkpoints are saved. Exit code 0. Artifacts: `/root/OHM/logs/dagger/smoke_multi_roll_half_half_20260924_fullbuffer/`; `verification.json` contains checked summary values.
 - These are small pipeline tests, with trajectory randomization and video disabled. They do not demonstrate policy convergence or full 73-sequence training performance. The fresh test's short student episodes yield few trainable windows; an equal environment split does not guarantee equal expert/student training-window counts. Use an adequately sized replay quota: an earlier tiny-buffer trial was stopped because long episodes evicted short student segments.
+
+## Parallel expert queue (2026-10-09)
+
+The all-object and all-climbing launchers default to `EXPERT_WORKER_MODE=across_groups`.
+`NUM_WORKERS=N` creates N GPU collection slots. Each slot processes one expert at a
+time and takes the next queued group when done. A group's `STEPS_PER_EPOCH` is its
+whole target, not divided by N. Each slot has NUM_ENVS environments. All slots read
+the same frozen student checkpoint; only after every group completes does the main
+process refresh grouped replay and update the student on DEVICE (single GPU).
+This is parallel collection, not DDP student training. Every group keeps its own
+replay quota; scheduling order does not change motion selection or group seed.
+
+Examples: `CUDA_VISIBLE_DEVICES=2,3,4 NUM_WORKERS=3` or
+`CUDA_VISIBLE_DEVICES=2,3,4,5 NUM_WORKERS=4`. Logical devices are generated as
+cuda:0,...,cuda:N-1; DEVICE defaults to cuda:0. Select available physical GPUs.
+With unequal episode lengths, dynamic scheduling balances work rather than
+forcing exactly equal expert counts. More workers than groups leave extra slots
+idle. `EXPERT_WORKER_MODE=within_group` restores sequential groups with N workers
+sharing each group's target. `EXPERT_SCHEDULE=round_robin` selects only one group
+per epoch, so across_groups has only one active slot in that mode.
+
+Robot USD conversion caches use a globally unique collection slot rank within the
+trainer. This prevents concurrent experts from racing on the same rank0 USD cache.
+Both modes retain complete-episode drain semantics; targets can be exceeded.

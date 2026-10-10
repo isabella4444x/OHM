@@ -705,6 +705,7 @@ def make_isolated_collection_round(
                     and int(dagger_cfg.video_interval_epochs) > 0
                     and (epoch + 1) % int(dagger_cfg.video_interval_epochs) == 0
                     and worker_id == video_worker_id
+                    and int(getattr(args, "collection_slot", 0)) == 0
                 ),
                 worker_video_steps=int(dagger_cfg.video_steps),
                 latest_checkpoint_path=latest_checkpoint,
@@ -714,11 +715,12 @@ def make_isolated_collection_round(
             worker_env = os.environ.copy()
             # IsaacLab's URDF converter writes USD assets under a rank-specific
             # directory. Isolate workers to prevent temporary USD write races.
-            worker_env["LOCAL_RANK"] = str(worker_id)
-            worker_env["RANK"] = str(worker_id)
+            worker_env["LOCAL_RANK"] = str(getattr(args, "collection_slot", worker_id))
+            worker_env["RANK"] = worker_env["LOCAL_RANK"]
             # Collection workers are independent simulators, not a torchrun job.
             # Keep LOCAL_RANK only for isolated URDF conversion directories.
             worker_env["WORLD_SIZE"] = "1"
+            worker_env["OHM_DAGGER_SINGLE_GPU_RENDER"] = "1"
             process = subprocess.Popen(
                 command,
                 cwd=str(PROJECT_ROOT),
@@ -729,7 +731,21 @@ def make_isolated_collection_round(
             processes.append((worker_id, process, log_handle))
         failures = []
         for worker_id, process, log_handle in processes:
-            code = process.wait()
+            try:
+                code = process.wait(timeout=1800)
+            except subprocess.TimeoutExpired:
+                # Preserve diagnostics before TemporaryDirectory is cleaned up.
+                failure_dir = Path(args.output_dir) / "collection_failures" / root.name
+                shutil.copytree(root, failure_dir, dirs_exist_ok=True)
+                for _, pending_process, _ in processes:
+                    if pending_process.poll() is None:
+                        pending_process.kill()
+                for _, pending_process, pending_log in processes:
+                    pending_process.wait()
+                    pending_log.close()
+                raise RuntimeError(
+                    f"Collection worker {worker_id} exceeded 1800s; logs: {failure_dir}"
+                )
             log_handle.close()
             if code != 0:
                 worker_log = root / f"worker_{worker_id:02d}" / "worker.log"
@@ -1093,7 +1109,7 @@ def make_isolated_evaluation_round(
             process = subprocess.run(
                 command,
                 cwd=str(PROJECT_ROOT),
-                env=os.environ.copy(),
+                env={**os.environ, "OHM_DAGGER_SINGLE_GPU_RENDER": "1"},
                 stdout=log_handle,
                 stderr=subprocess.STDOUT,
                 check=False,

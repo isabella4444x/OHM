@@ -40,8 +40,18 @@ done
 [[ "$(awk -F',' '{print NF}' <<< "$VIEWER_CAMERA_TARGET")" -eq 3 ]] || { echo "Invalid VIEWER_CAMERA_TARGET" >&2; exit 2; }
 
 set +u  # Conda CUDA activation hooks read optional unset variables.
-source "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh"
-conda activate hssim
+conda_root="${CONDA_ROOT:-}"
+if [[ -z "$conda_root" && -n "${CONDA_EXE:-}" ]]; then
+  conda_root="$(dirname -- "$(dirname -- "$CONDA_EXE")")"
+fi
+if [[ -z "$conda_root" ]]; then
+  for candidate in "${HOME}/miniconda3" "${HOME}/.holosoma_deps/miniconda3"; do
+    if [[ -f "$candidate/etc/profile.d/conda.sh" ]]; then conda_root="$candidate"; break; fi
+  done
+fi
+[[ -f "$conda_root/etc/profile.d/conda.sh" ]] || { echo "Cannot find Conda; set CONDA_ROOT to your installation directory." >&2; exit 1; }
+source "$conda_root/etc/profile.d/conda.sh"
+conda activate "${CONDA_ENV_NAME:-hssim}"
 set -u
 
 variant_args=()

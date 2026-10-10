@@ -1104,7 +1104,16 @@ def _install_isaaclab_51_plane_compat() -> None:
 
 def _restore_default_grid_visual() -> None:
     """Restore the native IsaacLab grid tint after its old hard-coded Kit path fails."""
-    from isaaclab.sim.utils import get_current_stage
+    try:
+        # Isaac Sim 4.5+ (including the superman hssim environment).
+        from isaacsim.core.utils.stage import get_current_stage
+    except ImportError:
+        try:
+            # Older standalone Isaac Sim packages.
+            from omni.isaac.core.utils.stage import get_current_stage
+        except ImportError:
+            # IsaacLab releases that re-export the helper.
+            from isaaclab.sim.utils import get_current_stage
     from pxr import Gf, Usd
 
     stage = get_current_stage()
@@ -2910,10 +2919,12 @@ def build_jobs(args: argparse.Namespace) -> tuple[dict[str, Any], list[Job]]:
         if not isinstance(method, dict):
             raise TypeError(f"Method {method_name!r} must be an object.")
         checkpoint_value = args.checkpoint or method.get("checkpoint")
-        if not checkpoint_value:
-            raise ValueError(f"Method {method_name!r} has no checkpoint.")
-        checkpoint = _resolve_manifest_path(checkpoint_value, manifest_dir)
         for group, case_record in _iter_manifest_cases(manifest):
+            # Expert suites may bind a different trained policy to each terrain case.
+            case_checkpoint = args.checkpoint or case_record.get("checkpoint") or checkpoint_value
+            if not case_checkpoint:
+                raise ValueError(f"Method {method_name!r}, case {group!r} has no checkpoint.")
+            checkpoint = _resolve_manifest_path(case_checkpoint, manifest_dir)
             motion_values = case_record.get("motion_files")
             if not isinstance(motion_values, list) or not motion_values:
                 raise ValueError(f"Case {group!r} requires non-empty motion_files.")
@@ -2984,6 +2995,8 @@ def validate_job(job: Job) -> None:
         required.extend(job.contact_files)
     for name in ("object_urdf_file", "object_pointcloud_path", "robot_pointcloud_path"):
         value = job.options.get(name)
+        if value is None and name.endswith("pointcloud_path") and not job.options.get("requires_pointcloud", True):
+            continue
         if value is None:
             raise KeyError(f"{job.key}: defaults.env.{name} is required.")
         required.append(_project_path(value))
@@ -3039,9 +3052,10 @@ def _build_worker_eval_argv(job: Job) -> tuple[list[str], Path, Path]:
         "--metrics-json", str(metrics_path),
         "--benchmark-raw-npz", str(raw_path),
         "--benchmark-contact-force-threshold", str(options.get("benchmark_contact_force_threshold", 1.0)),
-        "--object-pointcloud-path", str(_project_path(options["object_pointcloud_path"])),
-        "--robot-pointcloud-path", str(_project_path(options["robot_pointcloud_path"])),
     ]
+    for key in ("object_pointcloud_path", "robot_pointcloud_path"):
+        if options.get(key) is not None:
+            args.extend(["--" + key.replace("_", "-"), str(_project_path(options[key]))])
     if video:
         args.extend([
             "--video",
@@ -3665,7 +3679,17 @@ def command_run(args: argparse.Namespace) -> int:
                     args=(job, thresholds, args.include_partial, result_queue),
                     name=f"benchmark-{job.index}",
                 )
-                process.start()
+                # Spawn imports this module before entering benchmark_worker.
+                # Bind CUDA before those imports can initialize a CUDA context.
+                previous_cuda_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+                os.environ["CUDA_VISIBLE_DEVICES"] = str(job.gpu)
+                try:
+                    process.start()
+                finally:
+                    if previous_cuda_devices is None:
+                        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+                    else:
+                        os.environ["CUDA_VISIBLE_DEVICES"] = previous_cuda_devices
                 active[job.key] = process
                 print(f"[start] {job.key} physical_gpu={job.gpu} pid={process.pid}")
             try:
