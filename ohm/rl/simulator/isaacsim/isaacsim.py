@@ -254,11 +254,24 @@ class IsaacSim(BaseSimulator):
             )
             logger.info(f"Robot USD conversion cache: {usd_conversion_dir}")
 
+            # Isaac Sim 4.5 does not honor Isaac Gym's dont_collapse URDF tag.
+            # Keep fixed links when they are explicitly required by the robot state.
+            urdf_root = ET.parse(full_urdf_path).getroot()
+            fixed_children = {
+                joint.find("child").get("link")
+                for joint in urdf_root.findall("joint")
+                if joint.get("type") == "fixed" and joint.find("child") is not None
+            }
+            required_fixed_links = fixed_children.intersection(self.robot_config.body_names)
+            merge_fixed_joints = robot_asset_cfg.collapse_fixed_joints and not required_fixed_links
+            if required_fixed_links and robot_asset_cfg.collapse_fixed_joints:
+                logger.info(f"Preserving required fixed robot links: {sorted(required_fixed_links)}")
+
             spawn = sim_utils.UrdfFileCfg(
                 usd_dir=usd_conversion_dir,
                 asset_path=full_urdf_path,
                 fix_base=robot_asset_cfg.fix_base_link,
-                merge_fixed_joints=robot_asset_cfg.collapse_fixed_joints,
+                merge_fixed_joints=merge_fixed_joints,
                 replace_cylinders_with_capsules=robot_asset_cfg.replace_cylinder_with_capsule,
                 force_usd_conversion=False,
                 joint_drive=sim_utils.UrdfConverterCfg.JointDriveCfg(
@@ -402,7 +415,7 @@ class IsaacSim(BaseSimulator):
                 history_length=1,
                 update_period=0.005,
                 track_air_time=False,
-                track_contact_points=False,
+                # Contact-point tracking is off by default; Isaac Lab 2.1 has no such option.
                 force_threshold=self.simulator_config.contact_sensor_force_threshold,
                 filter_prim_paths_expr=self._contact_filter_prim_paths,
                 debug_vis=False,

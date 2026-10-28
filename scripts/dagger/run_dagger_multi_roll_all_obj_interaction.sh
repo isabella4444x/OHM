@@ -54,7 +54,7 @@ set -u
 
 # Expert groups: checkpoint + object_urdf + motion_files + motions_per_epoch.
 # Paths inside the JSON are relative to PROJECT_ROOT (absolute paths also work).
-EXPERT_GROUPS="${EXPERT_GROUPS:-scripts/dagger/expert_groups_all_obj_interaction.json}"
+EXPERT_GROUPS="${EXPERT_GROUPS:-scripts/dagger/expert_groups_all_obj_interaction_V2.json}"
 # all: collect every group in manifest order, then update the shared student.
 # round_robin: collect group[epoch % num_groups], then update.
 # Optional bootstrap always collects all groups before the first update.
@@ -95,7 +95,7 @@ export OHM_DP3_CACHE="${OHM_DP3_CACHE:-$PROJECT_ROOT/data/collect/processed/.ohm
 # NUM_ENVS is per worker and must cover the selected motions of each group.
 # motions_per_epoch=0 uses all group motions; a positive value samples a subset.
 # Motion/contact pairs are shuffled together deterministically every epoch.
-NUM_ENVS="${NUM_ENVS:-50}"
+NUM_ENVS="${NUM_ENVS:-40}"
 NUM_WORKERS="${NUM_WORKERS:-2}"
 # One logical CUDA device per collection slot. CUDA_VISIBLE_DEVICES selects
 # physical cards; e.g. CUDA_VISIBLE_DEVICES=2,3,4 NUM_WORKERS=3.
@@ -110,7 +110,7 @@ IFS=',' read -r -a requested_devices <<< "$WORKER_DEVICES"
 if (( ${#requested_devices[@]} != NUM_WORKERS )); then
   echo "WORKER_DEVICES must contain NUM_WORKERS entries" >&2; exit 2
 fi
-NUM_EPOCHS="${NUM_EPOCHS:-250}"
+NUM_EPOCHS="${NUM_EPOCHS:-150}"
 # Transition target PER EXPERT GROUP, NOT per environment.
 # across_groups: one worker owns the full target for its assigned expert.
 # within_group: the target is split across workers for the same expert.
@@ -118,13 +118,13 @@ NUM_EPOCHS="${NUM_EPOCHS:-250}"
 # across_groups workers collect different experts concurrently from a queue.
 # Each group still selects all motions; NUM_ENVS must cover its motion count.
 # Workers finish in-flight episodes, so actual counts can exceed this target.
-STEPS_PER_EPOCH="${STEPS_PER_EPOCH:-2000}"
+STEPS_PER_EPOCH="${STEPS_PER_EPOCH:-1000}"
 MAX_SIM_STEPS_PER_EPOCH="${MAX_SIM_STEPS_PER_EPOCH:-}"
 # Optional one-time online bootstrap PER GROUP before epoch 0. Empty disables it.
 COLLECT_STEPS_BEFORE_TRAINING="${COLLECT_STEPS_BEFORE_TRAINING:-}"
 BATCH_SIZE="${BATCH_SIZE:-32}"
 STUDENT_LR="${STUDENT_LR:-8.0e-5}"
-CHECKPOINT_EVERY_EPOCHS="${CHECKPOINT_EVERY_EPOCHS:-50}"
+CHECKPOINT_EVERY_EPOCHS="${CHECKPOINT_EVERY_EPOCHS:-10}"
 SEED="${SEED:-42}"
 # Total CPU replay capacity in TRANSITIONS, not batches/episodes or per worker.
 # 330000 / 11 = 30000 per expert: about 15 nominal collection rounds (buffer_sample only).
@@ -169,12 +169,12 @@ WANDB_NAME="${WANDB_NAME:-}"
 WANDB_ENTITY="${WANDB_ENTITY:-}"
 WANDB_GROUP="${WANDB_GROUP:-}"
 WANDB_MODE="${WANDB_MODE:-online}"
-VIDEO_INTERVAL_EPOCHS="${VIDEO_INTERVAL_EPOCHS:-20}"
+VIDEO_INTERVAL_EPOCHS="${VIDEO_INTERVAL_EPOCHS:-0}"
 VIDEO_STEPS="${VIDEO_STEPS:-500}"
 VIDEO_WIDTH="${VIDEO_WIDTH:-1280}"
 VIDEO_HEIGHT="${VIDEO_HEIGHT:-720}"
 VIDEO_CAMERA_MODE="${VIDEO_CAMERA_MODE:-fixed}"
-EVAL_INTERVAL_EPOCHS="${EVAL_INTERVAL_EPOCHS:-10}"
+EVAL_INTERVAL_EPOCHS="${EVAL_INTERVAL_EPOCHS:-40}"
 EVAL_NUM_EPISODES="${EVAL_NUM_EPISODES:-64}"
 # Record every periodic eval by default. Set explicitly to 0 for scalar-only.
 EVAL_VIDEO_INTERVAL_EPOCHS="${EVAL_VIDEO_INTERVAL_EPOCHS:-$EVAL_INTERVAL_EPOCHS}"

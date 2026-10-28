@@ -137,6 +137,10 @@ def setup_isaaclab_launcher(config: ExperimentConfig | RunSimConfig, device: str
     if video_enabled:
         args_cli.enable_cameras = True
 
+    # Independent DAgger workers must not render across all visible GPUs.
+    if os.environ.get("OHM_DAGGER_SINGLE_GPU_RENDER") == "1":
+        args_cli.multi_gpu = False
+
     app_launcher = AppLauncher(args_cli)
     simulation_app = app_launcher.app
     _install_local_default_ground_asset()

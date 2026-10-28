@@ -63,6 +63,13 @@ def _isaacsim_randomize_rigid_body_mass(
         from isaaclab.managers import EventTermCfg
     except ImportError as exc:  # pragma: no cover - defensive
         raise RuntimeError("IsaacSim mass randomization requires isaaclab.") from exc
+    # Isaac Lab 2.1 exposes a function; newer releases use a stateful term class.
+    if not isinstance(mdp.randomize_rigid_body_mass, type):
+        mdp.randomize_rigid_body_mass(
+            simulator, env_ids_cpu, asset_cfg=asset_cfg,
+            mass_distribution_params=mass_distribution_params, operation=operation,
+        )
+        return
     func = mdp.randomize_rigid_body_mass(
         EventTermCfg(
             func=mdp.randomize_rigid_body_mass,
