@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -16,9 +17,11 @@ from loguru import logger
 
 from ohm.rl.envs.wbt.wbt_manager import WholeBodyTrackingManager
 from ohm.rl.managers.command.terms.wbt import MotionCommand
+from ohm.rl.config_types.command import MotionConfig
 
 
 def geometry(path):
+    path = str(path).replace("/root/OHM/", str(Path(__file__).resolve().parents[4]) + "/")
     root = ET.parse(path).getroot()
     # Supported assets are primitive furniture at the world frame, fixed to world.
     for joint in root.findall("joint"):
@@ -96,6 +99,8 @@ class WholeBodyTrackingSitting(WholeBodyTrackingManager):
     def __init__(self, tyro_config, *, device):
         term = tyro_config.command.setup_terms["motion_command"]
         motion = term.params["motion_config"]
+        if isinstance(motion, dict):
+            motion = MotionConfig(**motion)
         paths = [str(Path(p).resolve()) for p in motion.motion_files]
         if not paths:
             raise ValueError("Sitting requires explicit motion-files")
@@ -136,10 +141,14 @@ class WholeBodyTrackingSitting(WholeBodyTrackingManager):
         (run / "request.json").write_text(json.dumps(request, indent=2))
         logger.info("Sitting CPU geometry/contact validation: {}", run)
         # Keep MuJoCo fitting on CPU in the existing retarget environment.
-        python = Path("/root/miniconda3/envs/hsretargeting/bin/python")
+        python = Path.home() / "miniconda3/envs/hsretargeting/bin/python"
+        fit_env = os.environ.copy()
+        for name in ("PYTHONPATH", "PYTHONHOME", "LD_LIBRARY_PATH"):
+            fit_env.pop(name, None)
         subprocess.run(
             [str(python), "-m", "ohm.rl.envs.wbt.sitting_fit", str(run / "request.json")],
             check=True,
+            env=fit_env,
         )
         self.sitting_manifest = json.loads((run / "manifest.json").read_text())
         references = self.sitting_manifest["references"]

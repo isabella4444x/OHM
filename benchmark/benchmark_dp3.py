@@ -5,15 +5,11 @@ The simulator and student policy run directly inside ``benchmark_worker``.
 No shell script or external evaluator process is invoked.
 
 
-/root/.holosoma_deps/miniconda3/envs/hssim/bin/python \
-  benchmark/benchmark_dp3.py run \
-  --manifest benchmark/benchmark_manifest.json \
-  --output-dir results/benchmark/0915_dagger_teacher_mix_no_actual \
-  --gpus 0,1 \
-  --num-workers 2 \
-  --video \
-  --video-length 500 \
-  --video-interval 1
+0python benchmark/benchmark_dp3.py run \
+  --manifest benchmark/benchmark_dagger_all_obj_V2_manifest.json \
+  --output-dir results/benchmark/student/all_obj_V2_20261029 \
+  --gpus 5,6 --num-workers 2 \
+  --video --video-length 500 --video-interval 1
   
 /root/.holosoma_deps/miniconda3/envs/hssim/bin/python \
   benchmark/benchmark_dp3.py recompute \
@@ -1026,6 +1022,22 @@ def _install_isaaclab_51_plane_compat() -> None:
     def launcher_with_compat(config: Any, device: str | None = None) -> Any | None:
         simulation_app = original_launcher(config, device)
 
+        # Isaac Sim 4.5 can hang constructing the URDF importer GUI StringField
+        # in headless benchmark workers. Native importer and Python commands
+        # still load; omit only the interactive extension lifecycle.
+        if config.training.headless:
+            from omni.ext._impl import _internal
+            original_startup = _internal.ExtensionModules._startup_ext
+            if not getattr(original_startup, "_ohm_headless_urdf", False):
+                def startup_without_urdf_gui(self, ext_class, module_name, path):
+                    if (ext_class.__module__ == "isaacsim.asset.importer.urdf.scripts.extension"
+                            and "IsaacSim-4.5" in str(path)):
+                        logger.info("Headless benchmark: skipping URDF importer GUI only")
+                        return
+                    return original_startup(self, ext_class, module_name, path)
+                startup_without_urdf_gui._ohm_headless_urdf = True
+                _internal.ExtensionModules._startup_ext = startup_without_urdf_gui
+
         from isaaclab.sim.spawners.from_files import from_files
 
         original_bind = from_files.bind_physics_material
@@ -1331,6 +1343,7 @@ def _parse_eval_args(argv: list[str] | None = None) -> tuple[argparse.Namespace,
     return parser.parse_known_args(argv)
 
 
+@torch.no_grad()
 def _run_eval(argv: list[str]) -> dict[str, Any]:
     init_eval_logging()
     args, tyro_args = _parse_eval_args(argv)
@@ -1351,6 +1364,24 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
         raise FileNotFoundError(f"DP3 checkpoint must be an existing .ckpt file: {dp3_checkpoint}")
     policy, cfg = _load_dp3_policy(dp3_checkpoint, args.device or "cuda:0", use_ema=not args.no_ema)
     student_metadata, student_data_tar = _read_student_dataset_metadata(cfg, dp3_checkpoint.parent.parent)
+    # Online DAgger checkpoints can have no offline dataset. Use their saved
+    # schema only in that case; keep dataset/checkpoint mismatch checks otherwise.
+    if student_data_tar is None:
+        for key in (
+            "include_vel", "include_prev",
+            "base_frame_convention", "base_body_name",
+            "pc_frame", "condition_pointcloud_coordinate_frame",
+            "motion_condition_remaining_coordinate_frame", "with_base",
+            "relative_pose_to_base", "use_delta_action", "use_joints_condition",
+            "joints_relative_base", "joints_condition_mode",
+            "condition_rotation_anchor", "actual_condition_timestep_offset",
+            "object_condition_frame_timestep_offset",
+        ):
+            value = OmegaConf.select(cfg, key)
+            if value is None:
+                value = OmegaConf.select(cfg, "task." + key)
+            if value is not None:
+                student_metadata.setdefault(key, value)
     from ohm.distill.dp3.base_frame import validate_dataset_base_frame
     validate_dataset_base_frame(student_metadata)
     if student_data_tar is not None:
@@ -1986,6 +2017,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                 *benchmark_stability_names,
             )
         }
+        first_rollout_finished = torch.zeros(env.num_envs, dtype=torch.bool, device=device)
         previous_benchmark_action: torch.Tensor | None = None
         previous_benchmark_action_valid = torch.zeros(
             env.num_envs, dtype=torch.bool, device=device
@@ -2580,6 +2612,11 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                     new_rollout
                 ].unsqueeze(1).expand(-1, observation_history_length)
 
+            first_rollout_finished |= new_rollout
+            if bool(torch.all(first_rollout_finished)):
+                cprint("[INFO] Every environment completed its first rollout; ending this case.", "green")
+                break
+
         metrics = {
             "checkpoint": str(dp3_checkpoint),
             "num_envs": int(env.num_envs),
@@ -2879,17 +2916,32 @@ def _merged_options(*records: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def _iter_manifest_cases(manifest: dict[str, Any]):
+def _iter_manifest_cases(manifest: dict[str, Any], max_motions: int | None = None):
     groups = manifest.get("groups", manifest.get("suites"))
     if not isinstance(groups, dict) or not groups:
-        raise ValueError("Manifest must contain a non-empty 'groups' object.")
+        raise ValueError("Manifest must contain a non-empty groups object.")
     for group, records in groups.items():
+        if isinstance(records, dict):
+            records = [records]
         if not isinstance(records, list) or not records:
-            raise ValueError(f"Manifest group {group!r} must be a non-empty list.")
+            raise ValueError(f"Manifest group {group!r} must be an object or non-empty list.")
         for record in records:
             if not isinstance(record, dict):
                 raise TypeError(f"Entries in group {group!r} must be objects.")
-            yield str(group), record
+            motions = record.get("motion_files")
+            if max_motions is None or not isinstance(motions, list) or len(motions) <= max_motions:
+                yield str(group), record
+                continue
+            contacts = record.get("contact_files")
+            if contacts is not None and len(contacts) != len(motions):
+                raise ValueError(f"Group {group!r} has mismatched motion/contact lists.")
+            for start in range(0, len(motions), max_motions):
+                part = dict(record)
+                part["name"] = f"batch_{start // max_motions + 1:02d}"
+                part["motion_files"] = motions[start:start + max_motions]
+                if contacts is not None:
+                    part["contact_files"] = contacts[start:start + max_motions]
+                yield str(group), part
 
 
 def build_jobs(args: argparse.Namespace) -> tuple[dict[str, Any], list[Job]]:
@@ -2898,9 +2950,11 @@ def build_jobs(args: argparse.Namespace) -> tuple[dict[str, Any], list[Job]]:
     if not isinstance(manifest, dict):
         raise TypeError("Manifest root must be a JSON object.")
     defaults = manifest.get("defaults", {})
-    methods = manifest.get("methods", {})
+    methods = manifest.get("methods")
+    if methods is None and manifest.get("checkpoint"):
+        methods = {"student": {"checkpoint": manifest["checkpoint"]}}
     if not isinstance(defaults, dict) or not isinstance(methods, dict) or not methods:
-        raise ValueError("Manifest requires non-empty 'methods' and object 'defaults'.")
+        raise ValueError("Manifest requires a checkpoint (or methods) and object defaults.")
     selected = args.method or list(methods)
     unknown = sorted(set(selected) - set(methods))
     if unknown:
@@ -2919,7 +2973,10 @@ def build_jobs(args: argparse.Namespace) -> tuple[dict[str, Any], list[Job]]:
         if not isinstance(method, dict):
             raise TypeError(f"Method {method_name!r} must be an object.")
         checkpoint_value = args.checkpoint or method.get("checkpoint")
-        for group, case_record in _iter_manifest_cases(manifest):
+        max_motions = int(args.num_envs or defaults.get("env", {}).get("num_envs", 1))
+        if max_motions < 1:
+            raise ValueError("num_envs must be positive.")
+        for group, case_record in _iter_manifest_cases(manifest, max_motions=max_motions):
             # Expert suites may bind a different trained policy to each terrain case.
             case_checkpoint = args.checkpoint or case_record.get("checkpoint") or checkpoint_value
             if not case_checkpoint:
@@ -2968,6 +3025,13 @@ def build_jobs(args: argparse.Namespace) -> tuple[dict[str, Any], list[Job]]:
                 )
             )
             index = len(jobs)
+            if manifest.get("checkpoint"):
+                group_output_dir = output_root / _slug(group)
+                group_record = manifest["groups"][group]
+                if not isinstance(group_record, dict) or len(group_record["motion_files"]) > max_motions:
+                    group_output_dir = group_output_dir / _slug(case_name)
+            else:
+                group_output_dir = output_root / _slug(str(method_name)) / _slug(group) / _slug(case_name)
             jobs.append(
                 Job(
                     index=index,
@@ -2980,7 +3044,7 @@ def build_jobs(args: argparse.Namespace) -> tuple[dict[str, Any], list[Job]]:
                     options=options,
                     extra_args=extra_args,
                     gpu=gpus[index % len(gpus)],
-                    output_dir=output_root / _slug(str(method_name)) / _slug(group) / _slug(case_name),
+                    output_dir=group_output_dir,
                 )
             )
     return manifest, jobs
@@ -3777,6 +3841,16 @@ def command_run(args: argparse.Namespace) -> int:
         },
     }
     _write_json_atomic(output_path, payload)
+    if manifest.get("checkpoint"):
+        for group, group_metrics in group_summaries.items():
+            group_records = {
+                record["key"]: _compact_result(record)
+                for record in sequence_records if record.get("group") == group
+            }
+            _write_json_atomic(
+                output_root / _slug(group) / RESULTS_NAME,
+                {"summary": group_metrics, "results": group_records},
+            )
     print(f"Results: {output_path}")
     return 1 if len(successful_cases) != len(results) else 0
 

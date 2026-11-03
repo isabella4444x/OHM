@@ -44,6 +44,10 @@ def simulator_object_scales(env) -> np.ndarray:
 
 
 def episode_object_scales(metadata: dict, object_count: int) -> np.ndarray:
+    # Climbing terrain has no tracked object pose. The collector can still
+    # record a unit placeholder scale, which is irrelevant to its condition.
+    if object_count == 0:
+        return np.ones((0, 3), dtype=np.float32)
     value = metadata.get("object_scale")
     if value is None:
         if metadata.get("randomize_object_scale"):

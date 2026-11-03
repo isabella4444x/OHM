@@ -105,7 +105,7 @@ RANDOMIZE_TRAJECTORY="${RANDOMIZE_TRAJECTORY:-True}"
 if [[ -z "${VALIDATE_TRAJECTORY+x}" ]]; then
   VALIDATE_TRAJECTORY="$RANDOMIZE_TRAJECTORY"
 fi
-USE_VIS_TRAJ="${USE_VIS_TRAJ:-True}"
+USE_VIS_TRAJ="${USE_VIS_TRAJ:-False}"
 
 TRAJECTORY_GLOBAL_ROTATION_RANGE="${TRAJECTORY_GLOBAL_ROTATION_RANGE:-0.05}"
 TRAJECTORY_GLOBAL_TRANSLATION_RANGE="${TRAJECTORY_GLOBAL_TRANSLATION_RANGE:-[0.02,0.02,0.0]}"
@@ -135,6 +135,9 @@ ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-2.5}"
 VIEWER_ENABLE_TRACKING="${VIEWER_ENABLE_TRACKING:-True}"
 VIEWER_CAMERA_POS="${VIEWER_CAMERA_POS:-3.0,-3.0,1.8}"
 VIEWER_CAMERA_TARGET="${VIEWER_CAMERA_TARGET:-0.0,0.0,0.8}"
+VIDEO_CAMERA_MODE="${VIDEO_CAMERA_MODE:-fixed}"
+VIDEO_CAMERA_OFFSET="${VIDEO_CAMERA_OFFSET:-2.2,-2.2,1.2}"
+VIDEO_CAMERA_TARGET_OFFSET="${VIDEO_CAMERA_TARGET_OFFSET:-0.0,0.0,0.3}"
 
 VIDEO_ENABLED="${VIDEO_ENABLED:-True}"
 VIDEO_CONTINUOUS="${VIDEO_CONTINUOUS:-True}"
@@ -199,6 +202,17 @@ fi
 VIDEO_SAVE_DIR="${VIDEO_SAVE_DIR:-/root/OHM/logs/videos/eval_multi_trajs_${TRAJECTORY_MODE}}"
 VIEWER_CAMERA_POS_ARG="[$VIEWER_CAMERA_POS]"
 VIEWER_CAMERA_TARGET_ARG="[$VIEWER_CAMERA_TARGET]"
+case "$VIDEO_CAMERA_MODE" in
+  fixed)
+    video_camera_args=(logger.video.camera:fixed-camera-config
+      --logger.video.camera.position "$VIEWER_CAMERA_POS_ARG"
+      --logger.video.camera.target "$VIEWER_CAMERA_TARGET_ARG") ;;
+  cartesian)
+    video_camera_args=(logger.video.camera:cartesian-camera-config
+      --logger.video.camera.offset "[$VIDEO_CAMERA_OFFSET]"
+      --logger.video.camera.target-offset "[$VIDEO_CAMERA_TARGET_OFFSET]") ;;
+  *) echo "VIDEO_CAMERA_MODE must be fixed or cartesian" >&2; exit 2 ;;
+esac
 
 echo "Evaluating multi-sequence largebox expert"
 echo "Checkpoint: $CHECKPOINT"
@@ -213,7 +227,7 @@ python -m ohm.rl.eval_agent \
   --checkpoint "$CHECKPOINT" \
   logger:"$LOGGER_PRESET" \
   simulator.config.viewer.camera:fixed-camera-config \
-  logger.video.camera:fixed-camera-config \
+  "${video_camera_args[@]}" \
   --env-class ohm.rl.envs.wbt.wbt_manager_multi.WholeBodyTrackingManagerMulti \
   --robot.object.object_urdf_path "$OBJECT_URDF_FILE" \
   --training.headless "$HEADLESS_TYRO" \
@@ -258,6 +272,4 @@ python -m ohm.rl.eval_agent \
   --logger.video.record-env-id "$VIDEO_RECORD_ENV_ID" \
   --logger.video.save-dir "$VIDEO_SAVE_DIR" \
   --logger.video.upload-to-wandb "$VIDEO_UPLOAD_TO_WANDB_TYRO" \
-  --logger.video.camera.position "$VIEWER_CAMERA_POS_ARG" \
-  --logger.video.camera.target "$VIEWER_CAMERA_TARGET_ARG" \
   "$@"

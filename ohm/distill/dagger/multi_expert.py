@@ -194,7 +194,20 @@ def make_rounds(*, api, trainer, args, dagger_cfg, expert_overrides, groups):
             collector = api.make_isolated_collection_round(trainer=trainer, args=local,
                         dagger_cfg=cfg, expert_overrides=overrides)
             print(f"[MultiExpert] epoch={epoch} group={group['name']} device={device} motions={selected}", flush=True)
-            metrics = collector(epoch, replay.groups[group['name']])
+            for attempt in range(3):
+                try:
+                    metrics = collector(epoch, replay.groups[group['name']])
+                    break
+                except RuntimeError as error:
+                    if "Transient Isaac GPU startup failure" not in str(error) or attempt == 2:
+                        raise
+                    delay = 30 * (attempt + 1)
+                    print(
+                        f"[MultiExpert] transient Isaac GPU startup failure for "
+                        f"{group['name']} on {device}; retry {attempt + 2}/3 "
+                        f"after {delay}s: {error}", flush=True,
+                    )
+                    time.sleep(delay)
             metrics['motion_indices'] = selected
             if int(metrics['collected_steps']) <= 0 or not len(replay.groups[group['name']]):
                 raise RuntimeError(f"Group {group['name']} collected no usable data")

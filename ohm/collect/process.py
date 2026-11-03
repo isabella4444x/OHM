@@ -116,7 +116,14 @@ def _validate_trajectory_reference_contract(
             "conditions from a potentially inconsistent augmented reference"
         )
 
-    required = (*_AUGMENTED_REFERENCE_FIELDS, *_TRAJECTORY_TRANSFORM_FIELDS)
+    terrain_only = bool(raw.metadata.get("include_terrain", False)) and not any(
+        name in raw.channels
+        for name in ("reference_object_pos_w", "reference_object_quat_w")
+    )
+    required = tuple(
+        name for name in (*_AUGMENTED_REFERENCE_FIELDS, *_TRAJECTORY_TRANSFORM_FIELDS)
+        if not (terrain_only and name in {"reference_object_pos_w", "reference_object_quat_w"})
+    )
     missing = [name for name in required if name not in raw.channels]
     if missing:
         raise KeyError(
@@ -966,7 +973,14 @@ def process_episode(
             raise RuntimeError("Missing t+offset actual camera pose")
 
     object_scales = episode_object_scales(raw.metadata, _as_object_pose(condition_pos, condition_quat).shape[-2])
-    if object_point_count > 0 and object_mesh_paths:
+    if object_point_count > 0 and not has_object:
+        # Terrain-only climbing motions still need the fixed condition-PC
+        # shape expected by the student, with no fictitious object pose.
+        condition_object_pointcloud = np.zeros(
+            (length, object_point_count, 3), dtype=np.float32
+        )
+        condition_object_pointcloud_frame = "torso" if pc_frame == "base" else "ego_camera"
+    elif object_point_count > 0 and object_mesh_paths:
         if pc_frame == "base":
             if condition_base_position is None or condition_base_quaternion is None:
                 raise RuntimeError("Missing condition torso pose")

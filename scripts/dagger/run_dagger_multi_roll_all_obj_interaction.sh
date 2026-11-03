@@ -110,7 +110,7 @@ IFS=',' read -r -a requested_devices <<< "$WORKER_DEVICES"
 if (( ${#requested_devices[@]} != NUM_WORKERS )); then
   echo "WORKER_DEVICES must contain NUM_WORKERS entries" >&2; exit 2
 fi
-NUM_EPOCHS="${NUM_EPOCHS:-150}"
+NUM_EPOCHS="${NUM_EPOCHS:-250}"
 # Transition target PER EXPERT GROUP, NOT per environment.
 # across_groups: one worker owns the full target for its assigned expert.
 # within_group: the target is split across workers for the same expert.
@@ -124,7 +124,7 @@ MAX_SIM_STEPS_PER_EPOCH="${MAX_SIM_STEPS_PER_EPOCH:-}"
 COLLECT_STEPS_BEFORE_TRAINING="${COLLECT_STEPS_BEFORE_TRAINING:-}"
 BATCH_SIZE="${BATCH_SIZE:-32}"
 STUDENT_LR="${STUDENT_LR:-8.0e-5}"
-CHECKPOINT_EVERY_EPOCHS="${CHECKPOINT_EVERY_EPOCHS:-10}"
+CHECKPOINT_EVERY_EPOCHS="${CHECKPOINT_EVERY_EPOCHS:-20}"
 SEED="${SEED:-42}"
 # Total CPU replay capacity in TRANSITIONS, not batches/episodes or per worker.
 # 330000 / 11 = 30000 per expert: about 15 nominal collection rounds (buffer_sample only).

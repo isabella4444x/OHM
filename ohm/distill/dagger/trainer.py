@@ -77,8 +77,14 @@ class DAggerTrainer:
         logger: DAggerLogger | None = None,
         collection_round: Callable[[int, Any], dict[str, Any]] | None = None,
         evaluation_round: Callable[[int], dict[str, Any]] | None = None,
+        resume_epoch_from: int = 0,
+        initial_best_eval_rank: tuple[float, float, float] | None = None,
     ) -> None:
         cfg.validate()
+        if not 0 <= int(resume_epoch_from) < int(cfg.num_epochs):
+            raise ValueError("resume_epoch_from must be in [0, num_epochs).")
+        self.resume_epoch_from = int(resume_epoch_from)
+        self.initial_best_eval_rank = initial_best_eval_rank
         self.env = env
         self.expert_policy = expert_policy
         self.expert_actor_obs_keys = list(expert_actor_obs_keys)
@@ -1341,6 +1347,14 @@ class DAggerTrainer:
             )
             batch_windows = [None] * num_batches
             train_sampling = "cumulative_replay_with_replacement"
+        # Isolated Isaac workers may leave a resumed policy with parameters on
+        # a different device from the replay batches. Reconcile before updates.
+        misplaced = [name for name, parameter in self.student_model.named_parameters()
+                     if parameter.device != self.device]
+        if misplaced:
+            print(f"[DAgger] moving {len(misplaced)} student parameters to {self.device}; "
+                  f"first misplaced: {misplaced[0]}", flush=True)
+            self.student_model.to(self.device)
         self.student_model.train()
         losses: list[float] = []
         action_mses: list[float] = []
@@ -1855,13 +1869,17 @@ class DAggerTrainer:
 
     def train(self) -> None:
         epoch_budget = int(self.cfg.num_epochs)
-        best_eval_rank: tuple[float, float, float] | None = None
+        start_epoch = self.resume_epoch_from
+        best_eval_rank = self.initial_best_eval_rank
         best_train_action_mse: float | None = None
-        print(f"[DAgger] training epoch budget: {epoch_budget}", flush=True)
+        print(f"[DAgger] training epochs: {start_epoch + 1}..{epoch_budget}", flush=True)
         try:
             prefilled = self.prefill_from_bc()
             log_path = self.output_dir / "dagger_log.jsonl"
-            self._save(epoch=-1, name="latest.ckpt")
+            # A resumed run must preserve the source latest.ckpt until it has
+            # completed and saved its first new epoch.
+            if start_epoch == 0:
+                self._save(epoch=-1, name="latest.ckpt")
 
             def finish_round(
                 *,
@@ -1904,7 +1922,7 @@ class DAggerTrainer:
             # COLLECT_STEPS_BEFORE_TRAINING is a one-time online bootstrap,
             # before epoch 0. It is not a per-epoch override for STEPS_PER_EPOCH.
             bootstrap_steps = self.cfg.collect_steps_before_training
-            if bootstrap_steps is not None and int(bootstrap_steps) > 0:
+            if start_epoch == 0 and bootstrap_steps is not None and int(bootstrap_steps) > 0:
                 print(
                     f"[DAgger] bootstrap collection before epoch 0: "
                     f"{int(bootstrap_steps)} transitions",
@@ -1930,7 +1948,7 @@ class DAggerTrainer:
                 if self.cfg.data_mode == "fresh":
                     self.replay.clear()
 
-            for epoch in range(epoch_budget):
+            for epoch in range(start_epoch, epoch_budget):
                 print(
                     f"[DAgger] starting epoch {epoch + 1}/{epoch_budget}",
                     flush=True,
@@ -1945,7 +1963,7 @@ class DAggerTrainer:
                     else self.collect_epoch(epoch)
                 )
                 update_steps = int(collection["collected_steps"])
-                if epoch == 0 and bootstrap_steps is None:
+                if epoch == start_epoch and bootstrap_steps is None:
                     update_steps += prefilled
                 update = self.update_student(update_steps)
                 evaluation: dict[str, float | int | str | None] = {}

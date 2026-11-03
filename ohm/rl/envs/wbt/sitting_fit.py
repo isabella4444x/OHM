@@ -68,9 +68,10 @@ def generate(
 ):
     a = dict(np.load(motion, allow_pickle=False))
     labels = np.load(contact, allow_pickle=False)
-    xml = Path(str(a["scene_xml_path"].item()))
-    urdf = Path(str(a["object_urdf_path"].item()))
-    model = mujoco.MjModel.from_xml_path(str(xml))
+    xml = Path(str(a["scene_xml_path"].item()).replace("/root/OHM/", str(Path(__file__).resolve().parents[4]) + "/"))
+    urdf = Path(str(a["object_urdf_path"].item()).replace("/root/OHM/", str(Path(__file__).resolve().parents[4]) + "/"))
+    xml_text = xml.read_text().replace("/root/OHM/", str(Path(__file__).resolve().parents[4]) + "/")
+    model = mujoco.MjModel.from_xml_string(xml_text)
     data = mujoco.MjData(model)
     fps = float(np.asarray(a["fps"]).item())
     q0 = a["joint_pos"].astype(float)
@@ -107,7 +108,7 @@ def generate(
     affine[:3, :3] = r @ np.diag(scale)
     affine[:3, 3] = anchor + np.r_[translation, 0.0] - affine[:3, :3] @ anchor
 
-    tree = ET.parse(xml)
+    tree = ET.ElementTree(ET.fromstring(xml_text))
     for g in tree.getroot().findall('.//body[@name="sit_support"]/geom'):
         pos = np.fromstring(g.get("pos"), sep=" ")
         size = np.fromstring(g.get("size"), sep=" ")
@@ -282,7 +283,7 @@ def prepare(request):
     for source_id, (motion, contact) in enumerate(zip(motions, contacts, strict=True)):
         env_ids = list(range(source_id, cfg["num_envs"], len(motions)))
         with np.load(motion, allow_pickle=False) as data:
-            xml = Path(str(data["scene_xml_path"].item()))
+            xml = Path(str(data["scene_xml_path"].item()).replace("/root/OHM/", str(Path(__file__).resolve().parents[4]) + "/"))
         tree = ET.parse(xml)
         gs = tree.getroot().findall('.//body[@name="sit_support"]/geom')
         if len(gs) != 5 or any(g.get("contype") == "0" and g.get("conaffinity") == "0" for g in gs):

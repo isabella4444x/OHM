@@ -4,8 +4,8 @@ set -euo pipefail
 # within_group: all workers share one expert, then move to the next.
 export EXPERT_WORKER_MODE="${EXPERT_WORKER_MODE:-across_groups}"
 
-# Standalone selected-object OHM DAgGER (4 expert groups / 13 motion pairs).
-# All four climbing experts; terrain URDFs and motion/contact lists preserved.
+# Standalone OHM climbing DAgGER (15 selected expert/motion pairs).
+# Each selected expert uses its matched motion, contact file, and terrain.
 # No delegation to another training shell script.
 # Example: CUDA_VISIBLE_DEVICES=2,3 bash scripts/dagger/run_dagger_multi_roll_all_climbing.sh
 # Each group binds one RL checkpoint, an object and motion_files in JSON.
@@ -54,7 +54,7 @@ set -u
 
 # Expert groups: checkpoint + object_urdf + motion_files + motions_per_epoch.
 # Paths inside the JSON are relative to PROJECT_ROOT (absolute paths also work).
-EXPERT_GROUPS="${EXPERT_GROUPS:-scripts/dagger/expert_groups_all_climbing.json}"
+EXPERT_GROUPS="${EXPERT_GROUPS:-scripts/dagger/expert_groups_all_climbing_V2.json}"
 # all: collect every group in manifest order, then update the shared student.
 # round_robin: collect group[epoch % num_groups], then update.
 # Optional bootstrap always collects all groups before the first update.
@@ -76,8 +76,8 @@ MASK_VIS_COND="${MASK_VIS_COND:-True}"
 # Student observation modalities. Task overrides propagate to policy and dataset.
 # These configure a fresh student; a loaded checkpoint retains its architecture.
 # D435 camera generation is separate from selecting PC/depth policy inputs.
-USE_OBSERVATION_POINTCLOUD="${USE_OBSERVATION_POINTCLOUD:-False}"
-USE_DEPTH="${USE_DEPTH:-True}"
+USE_OBSERVATION_POINTCLOUD="${USE_OBSERVATION_POINTCLOUD:-True}"
+USE_DEPTH="${USE_DEPTH:-False}"
 USE_SYNTHETIC_ROBOT_POINTCLOUD="${USE_SYNTHETIC_ROBOT_POINTCLOUD:-False}"
 for modality in USE_OBSERVATION_POINTCLOUD USE_DEPTH USE_SYNTHETIC_ROBOT_POINTCLOUD; do
   case "${!modality,,}" in
@@ -95,7 +95,7 @@ export OHM_DP3_CACHE="${OHM_DP3_CACHE:-$PROJECT_ROOT/data/collect/processed/.ohm
 # NUM_ENVS is per worker and must cover the selected motions of each group.
 # motions_per_epoch=0 uses all group motions; a positive value samples a subset.
 # Motion/contact pairs are shuffled together deterministically every epoch.
-NUM_ENVS="${NUM_ENVS:-50}"
+NUM_ENVS="${NUM_ENVS:-40}"
 NUM_WORKERS="${NUM_WORKERS:-2}"
 # One logical CUDA device per collection slot. CUDA_VISIBLE_DEVICES selects
 # physical cards; e.g. CUDA_VISIBLE_DEVICES=2,3,4 NUM_WORKERS=3.
@@ -110,33 +110,33 @@ IFS=',' read -r -a requested_devices <<< "$WORKER_DEVICES"
 if (( ${#requested_devices[@]} != NUM_WORKERS )); then
   echo "WORKER_DEVICES must contain NUM_WORKERS entries" >&2; exit 2
 fi
-NUM_EPOCHS="${NUM_EPOCHS:-250}"
+NUM_EPOCHS="${NUM_EPOCHS:-300}"
 # Transition target PER EXPERT GROUP, NOT per environment.
 # across_groups: one worker owns the full target for its assigned expert.
 # within_group: the target is split across workers for the same expert.
-# 4 groups x 3000 = 12000 nominal new transitions per all-groups epoch.
+# 15 groups x 1000 = 15000 nominal new transitions per all-groups epoch.
 # across_groups workers collect different experts concurrently from a queue.
 # Each group still selects all motions; NUM_ENVS must cover its motion count.
 # Workers finish in-flight episodes, so actual counts can exceed this target.
-STEPS_PER_EPOCH="${STEPS_PER_EPOCH:-3000}"
+STEPS_PER_EPOCH="${STEPS_PER_EPOCH:-1000}"
 MAX_SIM_STEPS_PER_EPOCH="${MAX_SIM_STEPS_PER_EPOCH:-}"
 # Optional one-time online bootstrap PER GROUP before epoch 0. Empty disables it.
 COLLECT_STEPS_BEFORE_TRAINING="${COLLECT_STEPS_BEFORE_TRAINING:-}"
 BATCH_SIZE="${BATCH_SIZE:-32}"
 STUDENT_LR="${STUDENT_LR:-8.0e-5}"
-CHECKPOINT_EVERY_EPOCHS="${CHECKPOINT_EVERY_EPOCHS:-50}"
+CHECKPOINT_EVERY_EPOCHS="${CHECKPOINT_EVERY_EPOCHS:-20}"
 SEED="${SEED:-42}"
 # Total CPU replay capacity in TRANSITIONS, not batches/episodes or per worker.
-# 120000 / 4 = 30000 per expert: about 10 nominal collection rounds.
+# In fresh mode, the buffer is cleared after each collection round.
 # Actual retention is shorter with episode overrun. Oldest whole episodes are
 # evicted; a single episode exceeding its quota is trimmed to its newest tail.
 # Point clouds (and optional depth) consume RAM; this is not a byte limit.
 # Sampling is uniform over nonempty EXPERT GROUPS, then their temporal windows.
-BUFFER_CAPACITY="${BUFFER_CAPACITY:-120000}"
+BUFFER_CAPACITY="${BUFFER_CAPACITY:-330000}"
 # Training-data mode is independent of rollout mode:
 # fresh = current collection only, shuffled/no replacement, then discarded.
 # buffer_sample = bounded cumulative episode buffer, sampled with replacement.
-DATA_MODE="${DATA_MODE:-buffer_sample}"
+DATA_MODE="${DATA_MODE:-fresh}"
 case "$DATA_MODE" in
   fresh|buffer_sample) ;;
   *) echo "DATA_MODE must be fresh or buffer_sample" >&2; exit 2 ;;
@@ -154,10 +154,10 @@ OBJECT_TRANSLATION_M="${OBJECT_TRANSLATION_M:-0.25}"
 OBJECT_ROTATION_RAD="${OBJECT_ROTATION_RAD:-1.5707963267948966}"
 REFERENCE_GRAVITY_ERROR="${REFERENCE_GRAVITY_ERROR:-0.8}"
 # buffer_sample updates = max(1, floor(actual_new_steps / BATCH_SIZE * ratio)).
-# At 12000 steps, batch=32, ratio=0.5: 187 optimizer batches per epoch.
+# Fresh mode runs one training pass over the current collection each epoch.
 # Samples are temporal windows WITH replacement, not one exhaustive replay pass.
 # TRAIN_PASSES_PER_COLLECTION applies only to DATA_MODE=fresh.
-UPDATE_BATCHES_RATIO="${UPDATE_BATCHES_RATIO:-0.5}"
+UPDATE_BATCHES_RATIO="${UPDATE_BATCHES_RATIO:-1.0}"
 TRAIN_PASSES_PER_COLLECTION="${TRAIN_PASSES_PER_COLLECTION:-1}"
 
 LOGGING_BACKEND="${LOGGING_BACKEND:-tensorboard}"
@@ -166,12 +166,12 @@ WANDB_NAME="${WANDB_NAME:-}"
 WANDB_ENTITY="${WANDB_ENTITY:-}"
 WANDB_GROUP="${WANDB_GROUP:-}"
 WANDB_MODE="${WANDB_MODE:-online}"
-VIDEO_INTERVAL_EPOCHS="${VIDEO_INTERVAL_EPOCHS:-20}"
+VIDEO_INTERVAL_EPOCHS="${VIDEO_INTERVAL_EPOCHS:-0}"
 VIDEO_STEPS="${VIDEO_STEPS:-500}"
 VIDEO_WIDTH="${VIDEO_WIDTH:-1280}"
 VIDEO_HEIGHT="${VIDEO_HEIGHT:-720}"
 VIDEO_CAMERA_MODE="${VIDEO_CAMERA_MODE:-fixed}"
-EVAL_INTERVAL_EPOCHS="${EVAL_INTERVAL_EPOCHS:-10}"
+EVAL_INTERVAL_EPOCHS="${EVAL_INTERVAL_EPOCHS:-40}"
 EVAL_NUM_EPISODES="${EVAL_NUM_EPISODES:-64}"
 # Record every periodic eval by default. Set explicitly to 0 for scalar-only.
 EVAL_VIDEO_INTERVAL_EPOCHS="${EVAL_VIDEO_INTERVAL_EPOCHS:-$EVAL_INTERVAL_EPOCHS}"
@@ -359,6 +359,9 @@ ENV_ARGS=(
   --simulator.config.viewer.enable-tracking "$VIEWER_ENABLE_TRACKING"
   --simulator.config.scene.ego-pointcloud.use-d435-camera "$USE_D435_CAMERA_TYRO"
   --simulator.config.use-contact-match True
+  # Multi-link climbing terrain cannot be represented by the single-object
+  # condition-PC scale export. Use the fixed benchmark terrain geometry.
+  --simulator.config.randomize-object-scale False
   --simulator.config.scene.ego-pointcloud.include-terrain True
   --simulator.config.scene.ego-pointcloud.include-hands True
   --simulator.config.scene.ego-pointcloud.include-foots False

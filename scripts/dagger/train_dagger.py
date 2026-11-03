@@ -8,6 +8,7 @@ import ast
 from collections.abc import Callable
 from dataclasses import replace
 import json
+import math
 import os
 import pickle
 import random
@@ -16,6 +17,7 @@ import subprocess
 from pathlib import Path
 import sys
 import tempfile
+import time
 
 import torch
 import tyro
@@ -60,6 +62,10 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
                         help="all: collect every group before updating; round_robin: one group per epoch. Steps/bootstrap budgets are PER GROUP.")
     parser.add_argument("--expert-checkpoint", type=str, default=None)
     parser.add_argument("--student-checkpoint", type=Path, default=None)
+    parser.add_argument("--resume-epoch-from", type=int, default=0,
+                        help="Number of completed epochs; resume at this zero-based schedule epoch.")
+    parser.add_argument("--resume-optimizer", action=argparse.BooleanOptionalAction,
+                        default=True, help="Restore optimizer moments when resuming.")
     parser.add_argument("--student-config-name", default="train_ohm_dp3")
     parser.add_argument(
         "--student-override",
@@ -407,6 +413,24 @@ def validate_paths(args: argparse.Namespace, contract: PointCloudContract) -> No
         raise FileNotFoundError(f"Missing point-cloud assets: {missing}")
 
 
+def _resume_best_rank(run_dir: Path) -> tuple[float, float, float] | None:
+    path = run_dir / "dagger_log.jsonl"
+    if not path.is_file():
+        return None
+    for line in reversed(path.read_text(encoding="utf-8").splitlines()):
+        try:
+            row = json.loads(line)
+            if row.get("best_checkpoint/metric") != "eval_success_rate,completion_ratio,mean_return":
+                continue
+            rank = tuple(float(row[f"best_checkpoint/{name}"])
+                         for name in ("success_rate", "completion_ratio", "mean_return"))
+            if all(math.isfinite(value) for value in rank):
+                return rank
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            continue
+    return None
+
+
 def build_simulation_logger(args: argparse.Namespace, dagger_cfg: DAggerConfig):
     """Enable capture for optional training and independent eval videos."""
     if (
@@ -634,6 +658,25 @@ def _sequence_overrides_for_collection(
     return result, permutation
 
 
+def _isaac_worker_device(device: str | None) -> tuple[str | None, bool]:
+    """Map a parent-visible CUDA index to its physical index for Isaac Sim.
+
+    Kit's Vulkan active_gpu uses physical indices, while PyTorch under
+    CUDA_VISIBLE_DEVICES uses logical indices. Give isolated workers the
+    physical index and an unrestricted CUDA view so both select one GPU.
+    """
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if not visible or device is None or not device.startswith("cuda:"):
+        return device, False
+    physical_ids = [item.strip() for item in visible.split(",")]
+    if not all(item.isdecimal() for item in physical_ids):
+        return device, False
+    logical_id = int(device.split(":", 1)[1])
+    if logical_id >= len(physical_ids):
+        raise ValueError(f"{device} is outside CUDA_VISIBLE_DEVICES={visible}")
+    return f"cuda:{int(physical_ids[logical_id])}", True
+
+
 def make_isolated_collection_round(
     *,
     trainer: DAggerTrainer, args: argparse.Namespace,
@@ -690,6 +733,7 @@ def make_isolated_collection_round(
             worker_dir = root / f"worker_{worker_id:02d}"
             worker_dir.mkdir(parents=True, exist_ok=True)
             device = devices[worker_id] if devices else args.device
+            isaac_device, clear_cuda_visibility = _isaac_worker_device(device)
             command = _collection_worker_command(
                 args=args, worker_dir=worker_dir, worker_envs=max(1, worker_envs),
                 worker_steps=worker_steps,
@@ -698,7 +742,7 @@ def make_isolated_collection_round(
                     + (max(epoch, 0) + (10_000 if is_bootstrap else 0)) * 1009
                     + worker_id
                 ),
-                worker_device=device,
+                worker_device=isaac_device,
                 worker_collection_epoch=max(epoch, 0),
                 worker_record_video=(
                     not is_bootstrap
@@ -713,6 +757,8 @@ def make_isolated_collection_round(
             )
             log_handle = (worker_dir / "worker.log").open("wb")
             worker_env = os.environ.copy()
+            if clear_cuda_visibility:
+                worker_env.pop("CUDA_VISIBLE_DEVICES", None)
             # IsaacLab's URDF converter writes USD assets under a rank-specific
             # directory. Isolate workers to prevent temporary USD write races.
             worker_env["LOCAL_RANK"] = str(getattr(args, "collection_slot", worker_id))
@@ -729,37 +775,64 @@ def make_isolated_collection_round(
                 stderr=subprocess.STDOUT,
             )
             processes.append((worker_id, process, log_handle))
-        failures = []
-        for worker_id, process, log_handle in processes:
-            try:
-                code = process.wait(timeout=1800)
-            except subprocess.TimeoutExpired:
-                # Preserve diagnostics before TemporaryDirectory is cleaned up.
-                failure_dir = Path(args.output_dir) / "collection_failures" / root.name
-                shutil.copytree(root, failure_dir, dirs_exist_ok=True)
-                for _, pending_process, _ in processes:
-                    if pending_process.poll() is None:
-                        pending_process.kill()
-                for _, pending_process, pending_log in processes:
-                    pending_process.wait()
-                    pending_log.close()
+        # Kit can log a fatal Vulkan/GPU Foundation startup error and then
+        # remain alive indefinitely. Detect that signature before the normal
+        # 30-minute collection timeout; the caller can retry this group.
+        gpu_startup_markers = (
+            "[gpu.foundation.plugin] No device could be created",
+            "[omni.gpu_foundation_factory.plugin] Failed to create any GPU devices",
+        )
+        deadline = time.monotonic() + 1800
+        failure: tuple[str, int] | None = None
+        while True:
+            running = False
+            for worker_id, process, _ in processes:
+                log_path = root / f"worker_{worker_id:02d}" / "worker.log"
+                log_tail = log_path.read_text(errors="replace")[-12000:] if log_path.is_file() else ""
+                if any(marker in log_tail for marker in gpu_startup_markers):
+                    failure = ("gpu_startup", worker_id)
+                    break
+                status = process.poll()
+                if status is None:
+                    running = True
+                elif status != 0:
+                    failure = ("exit", worker_id)
+                    break
+            if failure is not None or not running:
+                break
+            if time.monotonic() >= deadline:
+                worker_id = next(worker_id for worker_id, process, _ in processes if process.poll() is None)
+                failure = ("timeout", worker_id)
+                break
+            time.sleep(2)
+        if failure is not None:
+            reason, worker_id = failure
+            for _, process, _ in processes:
+                if process.poll() is None:
+                    process.kill()
+            for _, process, log_handle in processes:
+                process.wait()
+                log_handle.close()
+            failure_dir = Path(args.output_dir) / "collection_failures" / root.name
+            shutil.copytree(root, failure_dir, dirs_exist_ok=True)
+            temp_context.cleanup()
+            if reason == "gpu_startup":
+                raise RuntimeError(
+                    f"Transient Isaac GPU startup failure in worker {worker_id}; logs: {failure_dir}"
+                )
+            if reason == "timeout":
                 raise RuntimeError(
                     f"Collection worker {worker_id} exceeded 1800s; logs: {failure_dir}"
                 )
+            log_path = failure_dir / f"worker_{worker_id:02d}" / "worker.log"
+            log_tail = log_path.read_text(errors="replace")[-8000:] if log_path.is_file() else ""
+            raise RuntimeError(
+                f"Collection worker {worker_id} exited with code "
+                f"{processes[worker_id][1].returncode}; logs: {failure_dir}\n{log_tail}"
+            )
+        for _, process, log_handle in processes:
+            process.wait()
             log_handle.close()
-            if code != 0:
-                worker_log = root / f"worker_{worker_id:02d}" / "worker.log"
-                log_tail = (
-                    worker_log.read_text(errors="replace")[-8000:]
-                    if worker_log.is_file()
-                    else ""
-                )
-                failures.append(
-                    f"worker {worker_id} exited with code {code}\n{log_tail}"
-                )
-        if failures:
-            temp_context.cleanup()
-            raise RuntimeError("Isolated DAgGER collection failed: " + "; ".join(failures))
 
         merged = {
             "collected_steps": 0, "saved_episodes": 0, "discarded_episodes": 0,
@@ -829,10 +902,12 @@ def make_isolated_collection_round(
                     if worker_log.is_file()
                     else "<worker log missing>"
                 )
+                failure_dir = Path(args.output_dir) / "collection_failures" / root.name
+                shutil.copytree(root, failure_dir, dirs_exist_ok=True)
                 temp_context.cleanup()
                 raise RuntimeError(
                     f"collection worker {worker_id} exited successfully but did "
-                    f"not write {payload_path.name}; worker log tail:\n{log_tail}"
+                    f"not write {payload_path.name}; logs: {failure_dir}\n{log_tail}"
                 )
             with payload_path.open("rb") as handle:
                 payload = pickle.load(handle)
@@ -1096,20 +1171,24 @@ def make_isolated_evaluation_round(
         # Workers no longer have dedicated expert/student roles. Keep eval on
         # worker/device 0; the eval policy itself is explicitly pure_student.
         eval_device = devices[0] if devices else args.device
+        isaac_device, clear_cuda_visibility = _isaac_worker_device(eval_device)
         command = _evaluation_worker_command(
             args=args,
             worker_dir=root,
             latest_checkpoint_path=latest_checkpoint,
             eval_epoch=epoch,
-            worker_device=eval_device,
+            worker_device=isaac_device,
             expert_overrides=expert_overrides,
         )
         log_path = root / "eval_worker.log"
+        eval_env = {**os.environ, "OHM_DAGGER_SINGLE_GPU_RENDER": "1"}
+        if clear_cuda_visibility:
+            eval_env.pop("CUDA_VISIBLE_DEVICES", None)
         with log_path.open("wb") as log_handle:
             process = subprocess.run(
                 command,
                 cwd=str(PROJECT_ROOT),
-                env={**os.environ, "OHM_DAGGER_SINGLE_GPU_RENDER": "1"},
+                env=eval_env,
                 stdout=log_handle,
                 stderr=subprocess.STDOUT,
                 check=False,
@@ -1191,6 +1270,10 @@ def main() -> None:
         expert_overrides, requested_student_cfg
     )
     dagger_cfg = build_dagger_config(args)
+    if args.resume_epoch_from < 0 or args.resume_epoch_from >= dagger_cfg.num_epochs:
+        raise ValueError("resume_epoch_from must be >= 0 and less than num_epochs")
+    if args.resume_epoch_from > 0 and args.student_checkpoint is None:
+        raise ValueError("resume_epoch_from requires --student-checkpoint")
     pc_contract = build_pointcloud_contract(args)
     validate_paths(args, pc_contract)
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -1204,6 +1287,8 @@ def main() -> None:
             str(args.student_checkpoint.resolve()) if args.student_checkpoint else None
         ),
         "output_dir": str(args.output_dir.resolve()),
+        "resume_epoch_from": int(args.resume_epoch_from),
+        "resume_optimizer": bool(args.resume_optimizer),
         # Vid2Dex semantics: this is num_envs per collection worker.
         "num_envs_per_worker": args.num_envs,
         "training_device": args.device,
@@ -1217,7 +1302,11 @@ def main() -> None:
         "pointcloud": pc_contract.__dict__,
         "expert_config_overrides": expert_overrides,
     }
-    (args.output_dir / "launch_plan.json").write_text(
+    plan_name = (
+        f"launch_plan_resume_epoch_{args.resume_epoch_from:04d}.json"
+        if args.resume_epoch_from > 0 else "launch_plan.json"
+    )
+    (args.output_dir / plan_name).write_text(
         json.dumps(plan, indent=2), encoding="utf-8"
     )
     print(json.dumps(plan, indent=2))
@@ -1371,6 +1460,13 @@ def main() -> None:
                             eval_video_path, step=0, key="eval_video"
                         )
                     dagger_logger.close()
+        except BaseException:
+            # IsaacSim shutdown can exit the process before Python prints the
+            # original exception. Flush it before closing the simulator.
+            import traceback
+            traceback.print_exc()
+            sys.stderr.flush()
+            raise
         finally:
             if env is not None:
                 close_simulation_app(simulation_app)
@@ -1389,13 +1485,36 @@ def main() -> None:
         if dagger_cfg.worker_devices
         else ("cuda:0" if torch.cuda.is_available() else "cpu")
     )
-    student, student_cfg, _ = load_student(
+    student, student_cfg, checkpoint_payload = load_student(
         checkpoint=args.student_checkpoint,
         device=training_device,
         config_name=args.student_config_name,
         config_overrides=args.student_override,
     )
+    resume_states = None
+    if args.resume_epoch_from > 0:
+        if checkpoint_payload is None:
+            raise ValueError("Resume requested without a checkpoint payload")
+        resume_states = checkpoint_payload.get("state_dicts", {})
+        if "model" not in resume_states:
+            raise KeyError("Resume checkpoint has no raw student model state")
+        student.load_state_dict(resume_states["model"])
+        # LinearNormalizer rebuilds its entries on CPU while loading state.
+        student.to(training_device)
+        saved_epoch = int(checkpoint_payload.get("epoch", -1))
+        if saved_epoch + 1 != args.resume_epoch_from:
+            print(
+                f"[DAgger] resume schedule starts at {args.resume_epoch_from}, "
+                f"but checkpoint was saved after epoch {saved_epoch + 1}; "
+                "using the explicit schedule epoch.", flush=True,
+            )
     optimizer = make_optimizer(student, student_cfg, dagger_cfg.student_lr)
+    if args.resume_epoch_from > 0 and args.resume_optimizer:
+        if "optimizer" not in resume_states:
+            raise KeyError("Resume checkpoint has no optimizer state; use --no-resume-optimizer")
+        optimizer.load_state_dict(resume_states["optimizer"])
+        for group in optimizer.param_groups:
+            group["lr"] = float(dagger_cfg.student_lr)
     if groups:
         from ohm.distill.dagger.multi_expert import GroupedReplayBuffer
         replay = GroupedReplayBuffer(dagger_cfg.buffer_capacity, dagger_cfg.seed,
@@ -1412,6 +1531,9 @@ def main() -> None:
         wandb_group=dagger_cfg.wandb_group,
         wandb_mode=dagger_cfg.wandb_mode,
     )
+    resume_source_dir = args.student_checkpoint.resolve().parent.parent if args.student_checkpoint else None
+    same_run_dir = (resume_source_dir is not None and resume_source_dir == args.output_dir.resolve())
+    prior_best_rank = _resume_best_rank(resume_source_dir) if args.resume_epoch_from > 0 and same_run_dir else None
     trainer = DAggerTrainer(
         env=None,
         expert_policy=None,
@@ -1425,7 +1547,49 @@ def main() -> None:
         output_dir=args.output_dir,
         logger=dagger_logger,
         collection_round=None,
+        resume_epoch_from=args.resume_epoch_from,
+        initial_best_eval_rank=prior_best_rank,
     )
+    if args.resume_epoch_from > 0:
+        trainer.global_step = int(checkpoint_payload.get("global_step", 0))
+        if trainer.ema_model is not None:
+            if "ema_model" not in resume_states:
+                raise KeyError("Resume checkpoint has no EMA model state")
+            trainer.ema_model.load_state_dict(resume_states["ema_model"])
+            trainer.ema_model.to(training_device)
+            trainer.ema.optimization_step = trainer.global_step
+            trainer.ema.decay = trainer.ema.get_decay(trainer.global_step)
+        print(
+            f"[DAgger] restored raw model, EMA, "
+            f"{'optimizer' if args.resume_optimizer else 'fresh optimizer'}, "
+            f"global_step={trainer.global_step}; replay starts empty; "
+            f"best_rank={'previous run' if prior_best_rank else 'new run'}",
+            flush=True,
+        )
+    if args.resume_epoch_from > 0:
+        latest_path = args.output_dir.resolve() / "checkpoints" / "latest.ckpt"
+        source_path = args.student_checkpoint.resolve()
+        if same_run_dir and latest_path.is_file():
+            backup = latest_path.with_name(
+                f"latest_before_resume_epoch_{args.resume_epoch_from:04d}.ckpt"
+            )
+            if not backup.exists():
+                try:
+                    os.link(latest_path, backup)
+                except OSError:
+                    shutil.copy2(latest_path, backup)
+                print(f"[DAgger] preserved pre-resume latest: {backup}", flush=True)
+        elif latest_path.exists():
+            raise FileExistsError(
+                f"New output directory already has {latest_path}; choose an empty OUTPUT_DIR"
+            )
+        if source_path != latest_path:
+            # Collection workers always load output_dir/checkpoints/latest.ckpt.
+            # Seed that path with the selected best/other checkpoint before
+            # the first resumed collection, without touching the source file.
+            trainer._save(epoch=args.resume_epoch_from - 1, name="latest.ckpt")
+            print(f"[DAgger] seeded collection checkpoint: {latest_path}", flush=True)
+    del checkpoint_payload, resume_states
     trainer.collection_round = make_isolated_collection_round(
         trainer=trainer,
         args=args,

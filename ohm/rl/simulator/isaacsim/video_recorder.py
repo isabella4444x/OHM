@@ -212,10 +212,11 @@ class IsaacSimVideoRecorder(VideoRecorderInterface):
                 create_rotation_matrix_from_view(position, target, up_axis, device=self.simulator.device)
             )
 
+            # This view contains one camera prim, even when that prim is under env_N.
             self._view.set_world_poses(
                 position,
                 orientations,
-                torch.tensor([self.config.record_env_id], device=self.simulator.device, dtype=torch.int32),
+                torch.tensor([0], device=self.simulator.device, dtype=torch.int32),
             )
 
         except Exception as e:
