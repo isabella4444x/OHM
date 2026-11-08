@@ -15,6 +15,8 @@ class DAggerConfig:
     # optional offline BC prefill; subsequent epochs collect steps_per_epoch.
     collect_steps_before_training: int | None = None
     max_sim_steps_per_epoch: int | None = None
+    # End each environment after its first episode in a collection round.
+    single_episode_per_env: bool = False
 
     # Collection workers are isolated processes. Each process creates a fresh
     # IsaacSim instance, so startup domain randomization is sampled again for

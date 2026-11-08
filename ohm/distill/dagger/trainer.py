@@ -411,7 +411,9 @@ class DAggerTrainer:
         episode_buffers = [defaultdict(list) for _ in range(num_envs)]
         episode_steps = torch.zeros(num_envs, device=self.device, dtype=torch.long)
         active_envs = torch.ones(num_envs, device=self.device, dtype=torch.bool)
-        full_fill_step = None
+        # A single wave never restarts an environment after its first episode.
+        env.full_fill = bool(self.cfg.single_episode_per_env)
+        full_fill_step = 0 if self.cfg.single_episode_per_env else None
         takeover_steps = torch.zeros_like(episode_steps)
         if self.cfg.use_student_prefix_expert_takeover:
             takeover_steps = self._sample_takeover_steps(all_env_ids)
@@ -650,7 +652,7 @@ class DAggerTrainer:
         pbar.close()
         env.full_fill = False
 
-        if not collection_is_saved():
+        if not collection_is_saved() and (not self.cfg.single_episode_per_env or saved_steps == 0):
             raise RuntimeError(
                 "DAgger step-based collection hit max_sim_steps_per_epoch before "
                 "filling its transition budget: "

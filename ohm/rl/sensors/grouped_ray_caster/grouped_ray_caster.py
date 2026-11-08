@@ -320,11 +320,16 @@ class GroupedRayCaster(RayCaster):
         return np.concatenate(points, axis=0), np.concatenate(indices, axis=0)
 
     def _initialize_direct_obj_mesh(self, mesh_directive: str) -> None:
-        mesh_path = mesh_directive.removeprefix('@obj:')
+        mesh_path, separator, scale_text = mesh_directive.removeprefix('@obj:').partition('|scale=')
+        scale = np.ones(3, dtype=np.float32)
+        if separator:
+            scale = np.fromstring(scale_text, sep=',', dtype=np.float32)
+            if scale.shape != (3,) or not np.isfinite(scale).all() or (scale <= 0).any():
+                raise ValueError(f'Invalid direct object mesh scale: {mesh_directive}')
         loaded = trimesh.load(mesh_path, force='mesh', process=False)
         if loaded.vertices.size == 0 or loaded.faces.size == 0:
             raise RuntimeError(f'No vertices/faces found in object mesh: {mesh_path}')
-        points = np.asarray(loaded.vertices, dtype=np.float32)
+        points = np.asarray(loaded.vertices, dtype=np.float32) * scale
         indices = np.asarray(loaded.faces, dtype=np.int32).reshape(-1)
         wp_mesh = convert_to_warp_mesh(points, indices, device=self.device)
         self.meshes[mesh_directive] = [wp_mesh]
@@ -344,8 +349,8 @@ class GroupedRayCaster(RayCaster):
         self.mesh_collision_groups.extend(self._get_collision_groups_by_env_str(rigid_body_view))
         omni.log.info(
             'Loaded complete direct object ray-cast mesh: '
-            f'{mesh_path}; vertices={len(loaded.vertices)}, faces={len(loaded.faces)}, '
-            f'bounds={loaded.bounds.tolist()}, watertight={loaded.is_watertight}'
+            f'{mesh_path}; scale={scale.tolist()}, vertices={len(loaded.vertices)}, faces={len(loaded.faces)}, '
+            f'bounds={np.stack((points.min(axis=0), points.max(axis=0))).tolist()}, watertight={loaded.is_watertight}'
         )
 
     def _initialize_static_plane_mesh(self, mesh_directive: str) -> None:

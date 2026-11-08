@@ -1260,7 +1260,13 @@ class IsaacSim(BaseSimulator):
                 # semantic contact target, so add their force vectors together.
                 if object_forces.shape[2] != 1:
                     object_forces = object_forces.sum(dim=2, keepdim=True)
-                terrain_forces = link_net_forces.unsqueeze(2) - object_forces
+                if self.robot_config.object.is_terrain:
+                    # Climbing reference annotations classify both fixed boxes
+                    # and the global ground as terrain, never as movable objects.
+                    terrain_forces = link_net_forces.unsqueeze(2)
+                    object_forces = torch.zeros_like(object_forces)
+                else:
+                    terrain_forces = link_net_forces.unsqueeze(2) - object_forces
                 link_forces = torch.cat([object_forces, terrain_forces], dim=2)
             else:
                 link_forces = link_net_forces.unsqueeze(2)

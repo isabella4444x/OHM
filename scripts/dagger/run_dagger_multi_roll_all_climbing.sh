@@ -4,7 +4,7 @@ set -euo pipefail
 # within_group: all workers share one expert, then move to the next.
 export EXPERT_WORKER_MODE="${EXPERT_WORKER_MODE:-across_groups}"
 
-# Standalone OHM climbing DAgGER (15 selected expert/motion pairs).
+# Standalone OHM climbing DAgGER (10 selected expert/motion pairs).
 # Each selected expert uses its matched motion, contact file, and terrain.
 # No delegation to another training shell script.
 # Example: CUDA_VISIBLE_DEVICES=2,3 bash scripts/dagger/run_dagger_multi_roll_all_climbing.sh
@@ -114,11 +114,17 @@ NUM_EPOCHS="${NUM_EPOCHS:-300}"
 # Transition target PER EXPERT GROUP, NOT per environment.
 # across_groups: one worker owns the full target for its assigned expert.
 # within_group: the target is split across workers for the same expert.
-# 15 groups x 1000 = 15000 nominal new transitions per all-groups epoch.
+# 10 groups x 1000 = 10000 nominal new transitions per all-groups epoch.
 # across_groups workers collect different experts concurrently from a queue.
 # Each group still selects all motions; NUM_ENVS must cover its motion count.
 # Workers finish in-flight episodes, so actual counts can exceed this target.
 STEPS_PER_EPOCH="${STEPS_PER_EPOCH:-1000}"
+SINGLE_EPISODE_PER_ENV="${SINGLE_EPISODE_PER_ENV:-True}"
+case "${SINGLE_EPISODE_PER_ENV,,}" in
+  true|1|yes|y|on) SINGLE_EPISODE_ARG=--single-episode-per-env ;;
+  false|0|no|n|off) SINGLE_EPISODE_ARG=--no-single-episode-per-env ;;
+  *) echo "SINGLE_EPISODE_PER_ENV must be true/false" >&2; exit 2 ;;
+esac
 MAX_SIM_STEPS_PER_EPOCH="${MAX_SIM_STEPS_PER_EPOCH:-}"
 # Optional one-time online bootstrap PER GROUP before epoch 0. Empty disables it.
 COLLECT_STEPS_BEFORE_TRAINING="${COLLECT_STEPS_BEFORE_TRAINING:-}"
@@ -166,12 +172,12 @@ WANDB_NAME="${WANDB_NAME:-}"
 WANDB_ENTITY="${WANDB_ENTITY:-}"
 WANDB_GROUP="${WANDB_GROUP:-}"
 WANDB_MODE="${WANDB_MODE:-online}"
-VIDEO_INTERVAL_EPOCHS="${VIDEO_INTERVAL_EPOCHS:-0}"
+VIDEO_INTERVAL_EPOCHS="${VIDEO_INTERVAL_EPOCHS:-10}"
 VIDEO_STEPS="${VIDEO_STEPS:-500}"
 VIDEO_WIDTH="${VIDEO_WIDTH:-1280}"
 VIDEO_HEIGHT="${VIDEO_HEIGHT:-720}"
 VIDEO_CAMERA_MODE="${VIDEO_CAMERA_MODE:-fixed}"
-EVAL_INTERVAL_EPOCHS="${EVAL_INTERVAL_EPOCHS:-40}"
+EVAL_INTERVAL_EPOCHS="${EVAL_INTERVAL_EPOCHS:-20}"
 EVAL_NUM_EPISODES="${EVAL_NUM_EPISODES:-64}"
 # Record every periodic eval by default. Set explicitly to 0 for scalar-only.
 EVAL_VIDEO_INTERVAL_EPOCHS="${EVAL_VIDEO_INTERVAL_EPOCHS:-$EVAL_INTERVAL_EPOCHS}"
@@ -235,7 +241,7 @@ OBJECT_CONDITION_TIMESTEP_OFFSET="${OBJECT_CONDITION_TIMESTEP_OFFSET:-1}"
 # uses the reference motion condition, while replay pairs actual
 # object(t+offset) with the action that was really executed at t.
 USE_ACTUAL_CONDITION="${USE_ACTUAL_CONDITION:-False}"
-ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-2.5}"
+ISAAC_ENV_SPACING="${ISAAC_ENV_SPACING:-5.0}"
 VIEWER_ENABLE_TRACKING="${VIEWER_ENABLE_TRACKING:-True}"
 OUTPUT_DIR="${OUTPUT_DIR:-logs/dagger/$(date +%Y.%m.%d/%H.%M.%S)_all_climbing}"
 
@@ -271,6 +277,7 @@ ARGS=(
   --num-workers "$NUM_WORKERS"
   --num-epochs "$NUM_EPOCHS"
   --steps-per-epoch "$STEPS_PER_EPOCH"
+  "$SINGLE_EPISODE_ARG"
   --rollout-mode "$ROLLOUT_MODE"
   --batch-size "$BATCH_SIZE"
   --buffer-capacity "$BUFFER_CAPACITY"
@@ -363,6 +370,9 @@ ENV_ARGS=(
   # condition-PC scale export. Use the fixed benchmark terrain geometry.
   --simulator.config.randomize-object-scale False
   --simulator.config.scene.ego-pointcloud.include-terrain True
+  # Climbing boxes are static terrain objects. The raycaster reads each OBJ
+  # with the mesh scale declared by this group's URDF.
+  --simulator.config.scene.ego-pointcloud.include-rigid-objects True
   --simulator.config.scene.ego-pointcloud.include-hands True
   --simulator.config.scene.ego-pointcloud.include-foots False
   --command.setup-terms.motion-command.params.motion-config.randomize-trajectory "$RANDOMIZE_TRAJECTORY_TYRO"

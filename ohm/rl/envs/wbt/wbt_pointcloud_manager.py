@@ -102,11 +102,14 @@ class WholeBodyTrackingPointCloudManager(WholeBodyTrackingManager):
     legacy_ego_camera_settings = EgoRayCasterCameraSettings()
     d435_ego_camera_settings = replace(
         legacy_ego_camera_settings,
-        robot_urdf_file='g1/main_mesh_collision_halfspherehand_d435.urdf',
-        attachment_body_name='d435_link',
-        prim_path='/World/envs/env_.*/Robot/d435_link',
-        offset_pos=(0.0, 0.0, 0.0),
-        offset_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
+        # Preserve the expert's physical articulation. An empty imported D435
+        # link acquires simulator inertia and changes tracking dynamics.
+        # Apply the exact d435_joint transform as a sensor offset instead.
+        robot_urdf_file=None,
+        attachment_body_name='torso_link',
+        prim_path='/World/envs/env_.*/Robot/torso_link',
+        offset_pos=(0.0576235, 0.01753, 0.41987),
+        offset_quat_wxyz=(0.9149596678498247, 0.0, 0.40354529635239006, 0.0),
         height=120,
         width=213,
         max_distance=5.0,

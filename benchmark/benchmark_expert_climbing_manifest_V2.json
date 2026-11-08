@@ -1,6 +1,6 @@
 {
-  "version": 1,
-  "description": "One-motion climbing RL experts from the October 2026 training wave. Retains the top 15 of 20 expert/motion pairs by mean_pre_termination_ratio in climbing_one_motion_experts_1014_run1; each checkpoint is evaluated only on its matched motion, contact file, and terrain.",
+  "version": 2,
+  "description": "One-motion climbing RL experts from the October 2026 training wave. Retains the top 10 of 20 expert/motion pairs by mean_pre_termination_ratio in climbing_one_motion_experts_1014_run1; each checkpoint is evaluated only on its matched motion, contact file, and terrain.",
   "defaults": {
     "env": {
       "num_envs": 32,
@@ -26,33 +26,18 @@
     "rl_expert": {}
   },
   "groups": {
-    "hf_climb_14_mj_w_c_random": [
+    "mocap_climb_seq_4_mj_w_c_random": [
       {
         "name": "matched_motion",
-        "checkpoint": "../logs/climbing_experts/hf_climb_14_mj_w_c_random/model_04000.pt",
+        "checkpoint": "../logs/climbing_experts/mocap_climb_seq_4_mj_w_c_random/model_12000.pt",
         "motion_files": [
-          "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_14_mj.npz"
+          "../data/retargeting/converted_res/climbing/mocap_climb_seq_4_mj.npz"
         ],
         "contact_files": [
-          "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_14_mj.npz"
+          "../data/retargeting/contact_res/climbing/mocap_climb_seq_4_mj.npz"
         ],
         "env": {
-          "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_14/multi_boxes_scaled_0.74_0.74_0.74.urdf"
-        }
-      }
-    ],
-    "hf_climb_15_mj_w_c_random": [
-      {
-        "name": "matched_motion",
-        "checkpoint": "../logs/climbing_experts/hf_climb_15_mj_w_c_random/model_08000.pt",
-        "motion_files": [
-          "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_15_mj.npz"
-        ],
-        "contact_files": [
-          "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_15_mj.npz"
-        ],
-        "env": {
-          "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_15/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+          "object_urdf_file": "data/retargeting/demo_results/g1/climbing/mocap_climb/scenes/mocap_climb_seq_4/multi_boxes_scaled_0.74_0.74_0.74.urdf"
         }
       }
     ],
@@ -71,36 +56,6 @@
         }
       }
     ],
-    "hf_climb_17_mj_w_c_random": [
-      {
-        "name": "matched_motion",
-        "checkpoint": "../logs/climbing_experts/hf_climb_17_mj_w_c_random/model_04000.pt",
-        "motion_files": [
-          "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_17_mj.npz"
-        ],
-        "contact_files": [
-          "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_17_mj.npz"
-        ],
-        "env": {
-          "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_17/multi_boxes_scaled_0.74_0.74_0.74.urdf"
-        }
-      }
-    ],
-    "hf_climb_18_mj_w_c_random": [
-      {
-        "name": "matched_motion",
-        "checkpoint": "../logs/climbing_experts/hf_climb_18_mj_w_c_random/model_04000.pt",
-        "motion_files": [
-          "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_18_mj.npz"
-        ],
-        "contact_files": [
-          "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_18_mj.npz"
-        ],
-        "env": {
-          "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_18/multi_boxes_scaled_0.74_0.74_0.74.urdf"
-        }
-      }
-    ],
     "hf_climb_19_mj_w_c_random": [
       {
         "name": "matched_motion",
@@ -116,93 +71,33 @@
         }
       }
     ],
-    "hf_climb_21_mj_w_c_random": [
+    "hf_climb_15_mj_w_c_random": [
       {
         "name": "matched_motion",
-        "checkpoint": "../logs/climbing_experts/hf_climb_21_mj_w_c_random/model_04000.pt",
+        "checkpoint": "../logs/climbing_experts/hf_climb_15_mj_w_c_random/model_08000.pt",
         "motion_files": [
-          "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_21_mj.npz"
+          "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_15_mj.npz"
         ],
         "contact_files": [
-          "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_21_mj.npz"
+          "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_15_mj.npz"
         ],
         "env": {
-          "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_21/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+          "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_15/multi_boxes_scaled_0.74_0.74_0.74.urdf"
         }
       }
     ],
-    "hf_climb_22_mj_w_c_random": [
+    "hf_climb_14_mj_w_c_random": [
       {
         "name": "matched_motion",
-        "checkpoint": "../logs/climbing_experts/hf_climb_22_mj_w_c_random/model_04000.pt",
+        "checkpoint": "../logs/climbing_experts/hf_climb_14_mj_w_c_random/model_04000.pt",
         "motion_files": [
-          "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_22_mj.npz"
+          "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_14_mj.npz"
         ],
         "contact_files": [
-          "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_22_mj.npz"
+          "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_14_mj.npz"
         ],
         "env": {
-          "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_22/multi_boxes_scaled_0.74_0.74_0.74.urdf"
-        }
-      }
-    ],
-    "hf_climb_24_mj_w_c_random": [
-      {
-        "name": "matched_motion",
-        "checkpoint": "../logs/climbing_experts/hf_climb_24_mj_w_c_random/model_04000.pt",
-        "motion_files": [
-          "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_24_mj.npz"
-        ],
-        "contact_files": [
-          "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_24_mj.npz"
-        ],
-        "env": {
-          "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_24/multi_boxes_scaled_0.74_0.74_0.74.urdf"
-        }
-      }
-    ],
-    "hf_climb_25_mj_w_c_random": [
-      {
-        "name": "matched_motion",
-        "checkpoint": "../logs/climbing_experts/hf_climb_25_mj_w_c_random/model_04000.pt",
-        "motion_files": [
-          "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_25_mj.npz"
-        ],
-        "contact_files": [
-          "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_25_mj.npz"
-        ],
-        "env": {
-          "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_25/multi_boxes_scaled_0.74_0.74_0.74.urdf"
-        }
-      }
-    ],
-    "hf_climb_26_mj_w_c_random": [
-      {
-        "name": "matched_motion",
-        "checkpoint": "../logs/climbing_experts/hf_climb_26_mj_w_c_random/model_04000.pt",
-        "motion_files": [
-          "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_26_mj.npz"
-        ],
-        "contact_files": [
-          "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_26_mj.npz"
-        ],
-        "env": {
-          "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_26/multi_boxes_scaled_0.74_0.74_0.74.urdf"
-        }
-      }
-    ],
-    "hf_climb_27_mj_w_c_random": [
-      {
-        "name": "matched_motion",
-        "checkpoint": "../logs/climbing_experts/hf_climb_27_mj_w_c_random/model_16000.pt",
-        "motion_files": [
-          "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_27_mj.npz"
-        ],
-        "contact_files": [
-          "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_27_mj.npz"
-        ],
-        "env": {
-          "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_27/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+          "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_14/multi_boxes_scaled_0.74_0.74_0.74.urdf"
         }
       }
     ],
@@ -221,6 +116,36 @@
         }
       }
     ],
+    "hf_climb_17_mj_w_c_random": [
+      {
+        "name": "matched_motion",
+        "checkpoint": "../logs/climbing_experts/hf_climb_17_mj_w_c_random/model_04000.pt",
+        "motion_files": [
+          "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_17_mj.npz"
+        ],
+        "contact_files": [
+          "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_17_mj.npz"
+        ],
+        "env": {
+          "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_17/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+        }
+      }
+    ],
+    "hf_climb_24_mj_w_c_random": [
+      {
+        "name": "matched_motion",
+        "checkpoint": "../logs/climbing_experts/hf_climb_24_mj_w_c_random/model_04000.pt",
+        "motion_files": [
+          "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_24_mj.npz"
+        ],
+        "contact_files": [
+          "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_24_mj.npz"
+        ],
+        "env": {
+          "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_24/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+        }
+      }
+    ],
     "mocap_climb_seq_1_mj_w_c_random": [
       {
         "name": "matched_motion",
@@ -236,18 +161,18 @@
         }
       }
     ],
-    "mocap_climb_seq_4_mj_w_c_random": [
+    "hf_climb_25_mj_w_c_random": [
       {
         "name": "matched_motion",
-        "checkpoint": "../logs/climbing_experts/mocap_climb_seq_4_mj_w_c_random/model_12000.pt",
+        "checkpoint": "../logs/climbing_experts/hf_climb_25_mj_w_c_random/model_04000.pt",
         "motion_files": [
-          "../data/retargeting/converted_res/climbing/mocap_climb_seq_4_mj.npz"
+          "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_25_mj.npz"
         ],
         "contact_files": [
-          "../data/retargeting/contact_res/climbing/mocap_climb_seq_4_mj.npz"
+          "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_25_mj.npz"
         ],
         "env": {
-          "object_urdf_file": "data/retargeting/demo_results/g1/climbing/mocap_climb/scenes/mocap_climb_seq_4/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+          "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_25/multi_boxes_scaled_0.74_0.74_0.74.urdf"
         }
       }
     ]

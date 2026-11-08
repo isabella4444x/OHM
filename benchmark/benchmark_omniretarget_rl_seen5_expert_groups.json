@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "description": "Omniretarget RL, five SEEN motions per task, without trajectory augmentation or contact mismatch.",
+  "groups": [
+    {
+      "name": "largebox_multi_30seq",
+      "expert_checkpoint": "/home/jinxian/OHM/logs/omniretarget_rl/WholeBodyTracking/20261104_154554-g1_29dof_wbt_largebox_seen5_omniretarget_noaug-locomotion/model_04000.pt",
+      "trained_on": "SEEN only",
+      "training_iteration": 4000
+    },
+    {
+      "name": "largetable_multi_15seq",
+      "expert_checkpoint": "/home/jinxian/OHM/logs/omniretarget_rl/WholeBodyTracking/20261104_154917-g1_29dof_wbt_largetable_seen5_omniretarget_noaug-locomotion/model_04000.pt",
+      "trained_on": "SEEN only",
+      "training_iteration": 4000
+    },
+    {
+      "name": "smallbox_multi_21seq",
+      "expert_checkpoint": "/home/jinxian/OHM/results/benchmark/omniretarget_rl_seen5/checkpoints_from_spiderman/smallbox_model_03000.pt",
+      "trained_on": "SEEN only",
+      "training_iteration": 3000
+    },
+    {
+      "name": "smalltable_multi_14seq",
+      "expert_checkpoint": "/home/jinxian/OHM/results/benchmark/omniretarget_rl_seen5/checkpoints_from_spiderman/smalltable_model_01999.pt",
+      "trained_on": "SEEN only",
+      "training_iteration": 1999
+    },
+    {
+      "name": "suitcase_multi_14seq",
+      "expert_checkpoint": "/home/jinxian/OHM/logs/omniretarget_rl/WholeBodyTracking/20261105_014005-g1_29dof_wbt_suitcase_seen5_omniretarget_noaug-locomotion/model_03000.pt",
+      "trained_on": "SEEN only",
+      "training_iteration": 3000
+    },
+    {
+      "name": "trashcan_multi_22seq",
+      "expert_checkpoint": "/home/jinxian/OHM/logs/omniretarget_rl/WholeBodyTracking/20261105_013740-g1_29dof_wbt_trashcan_seen5_omniretarget_noaug-locomotion/model_03000.pt",
+      "trained_on": "SEEN only",
+      "training_iteration": 3000
+    },
+    {
+      "name": "whitechair_lift_multi_21seq",
+      "expert_checkpoint": "/home/jinxian/OHM/logs/omniretarget_rl/WholeBodyTracking/20261105_052115-g1_29dof_wbt_whitechair_lift_seen5_omniretarget_noaug-locomotion/model_04500.pt",
+      "trained_on": "SEEN only",
+      "training_iteration": 4500
+    },
+    {
+      "name": "suitcase_lift_multi_20seq",
+      "expert_checkpoint": "/home/jinxian/OHM/logs/omniretarget_rl/WholeBodyTracking/20261105_052115-g1_29dof_wbt_suitcase_lift_seen5_omniretarget_noaug-locomotion/model_03000.pt",
+      "trained_on": "SEEN only",
+      "training_iteration": 3000
+    }
+  ]
+}

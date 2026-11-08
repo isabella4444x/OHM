@@ -93,6 +93,7 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
         ),
     )
     parser.add_argument("--max-sim-steps-per-epoch", type=int, default=None)
+    parser.add_argument("--single-episode-per-env", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--num-workers", type=int, default=1,
                         help="Fresh IsaacSim collection processes per epoch.")
     parser.add_argument("--worker-device", action="append", default=[],
@@ -292,6 +293,7 @@ def build_dagger_config(args: argparse.Namespace) -> DAggerConfig:
         steps_per_epoch=args.steps_per_epoch,
         collect_steps_before_training=args.collect_steps_before_training,
         max_sim_steps_per_epoch=args.max_sim_steps_per_epoch,
+        single_episode_per_env=args.single_episode_per_env,
         num_workers=args.num_workers,
         worker_devices=tuple(args.worker_device),
         recreate_simulator_each_collection=args.recreate_simulator_each_collection,
@@ -547,6 +549,7 @@ def _collection_worker_command(
         else "--no-collection-trajectory-validation"
     )
     command.append("--shuffle-seqs" if args.shuffle_seqs else "--no-shuffle-seqs")
+    command.append("--single-episode-per-env" if args.single_episode_per_env else "--no-single-episode-per-env")
     command.append(
         "--use-actual-condition"
         if args.use_actual_condition
@@ -749,7 +752,6 @@ def make_isolated_collection_round(
                     and int(dagger_cfg.video_interval_epochs) > 0
                     and (epoch + 1) % int(dagger_cfg.video_interval_epochs) == 0
                     and worker_id == video_worker_id
-                    and int(getattr(args, "collection_slot", 0)) == 0
                 ),
                 worker_video_steps=int(dagger_cfg.video_steps),
                 latest_checkpoint_path=latest_checkpoint,
@@ -775,12 +777,13 @@ def make_isolated_collection_round(
                 stderr=subprocess.STDOUT,
             )
             processes.append((worker_id, process, log_handle))
-        # Kit can log a fatal Vulkan/GPU Foundation startup error and then
-        # remain alive indefinitely. Detect that signature before the normal
-        # 30-minute collection timeout; the caller can retry this group.
+        # Kit startup can fail transiently when a stale, system-wide carb
+        # shared-memory name collides with a reused PID. The group collector
+        # retries this worker with a new PID, as it does for GPU startup errors.
         gpu_startup_markers = (
             "[gpu.foundation.plugin] No device could be created",
             "[omni.gpu_foundation_factory.plugin] Failed to create any GPU devices",
+            "Failed to create shared memory named carb-RStringInternals-",
         )
         deadline = time.monotonic() + 1800
         failure: tuple[str, int] | None = None
@@ -1357,6 +1360,17 @@ def main() -> None:
             env, device, simulation_app = setup_simulation_environment(
                 config, device=args.device, allow_pc=True
             )
+            # A saved simulator timeout (often 10 s) must not truncate a longer
+            # reference. Collection/eval already stop at motion end or tracking failure.
+            motion_command = env.command_manager.get_state("motion_command")
+            reference_lengths = (motion_command.motion.motion_end_idx
+                                 - motion_command.motion.motion_start_idx)
+            reference_horizon = int(reference_lengths.max().item()) + 1
+            old_horizon = int(env.max_episode_length)
+            env.max_episode_length = max(old_horizon, reference_horizon)
+            env.max_episode_length_s = float(env.max_episode_length * env.dt)
+            print(f"[DAgger] timeout horizon: {old_horizon} -> {env.max_episode_length} steps; "
+                  f"longest reference={reference_horizon - 1}", flush=True)
             expert_policy = None
             expert_actor_obs_keys: list[str] = []
             if args.collection_only:

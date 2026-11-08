@@ -1289,6 +1289,7 @@ def _parse_eval_args(argv: list[str] | None = None) -> tuple[argparse.Namespace,
         action="store_false",
         default=None,
     )
+    parser.add_argument("--augmented-reference-npz", type=Path, default=None)
     parser.add_argument("--metrics-json", type=Path, default=None)
     parser.add_argument(
         "--distribution-dump-npz",
@@ -1841,6 +1842,38 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
             f"validation_stats={getattr(eval_motion, 'trajectory_validation_stats', {})}",
             "cyan",
         )
+        if args.augmented_reference_npz is not None:
+            if not args.randomize_trajectory or not eval_motion._has_validated_trajectory_reference:
+                raise RuntimeError("Augmented reference export requires validated randomized trajectories.")
+            frame_ids = torch.arange(
+                eval_motion.trajectory_joint_pos.shape[1], device=eval_motion.device
+            )
+            starts = eval_motion.motion.motion_start_idx[eval_motion.motion_ids]
+            ends = eval_motion.motion.motion_end_idx[eval_motion.motion_ids]
+            source_steps = torch.minimum(starts[:, None] + frame_ids[None, :], (ends - 1)[:, None])
+            object_pos = eval_motion._transform_trajectory_positions(
+                eval_motion.motion.object_pos_w[source_steps]
+            )
+            object_quat = eval_motion._transform_trajectory_quaternions(
+                eval_motion.motion.object_quat_w[source_steps]
+            )
+            export_path = args.augmented_reference_npz.expanduser()
+            export_path.parent.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(
+                export_path,
+                joint_pos=eval_motion.trajectory_joint_pos.detach().cpu().numpy(),
+                tracked_body_pos=eval_motion.trajectory_body_pos.detach().cpu().numpy(),
+                tracked_body_quat_xyzw=eval_motion.trajectory_body_quat.detach().cpu().numpy(),
+                object_pos=object_pos.detach().cpu().numpy(),
+                object_quat_xyzw=object_quat.detach().cpu().numpy(),
+                contact=eval_motion.trajectory_contact.detach().cpu().numpy(),
+                source_motion_id=eval_motion.motion_ids.detach().cpu().numpy(),
+                original_reference_mask=eval_motion.trajectory_original_reference_mask.detach().cpu().numpy(),
+                lengths=(ends - starts).detach().cpu().numpy(),
+                tracked_body_names=np.asarray(eval_motion.motion_cfg.body_names_to_track),
+                transform_rows=transform_rows.detach().cpu().numpy(),
+            )
+            cprint(f"[INFO] Exported validated augmented references to {export_path}", "green")
         episode_start_steps = eval_motion.time_steps.clone()
         cprint(
             "[INFO] Initial state source: motion/reference; "
@@ -3115,6 +3148,7 @@ def _build_worker_eval_argv(job: Job) -> tuple[list[str], Path, Path]:
         "--output-dir", str(job.output_dir),
         "--metrics-json", str(metrics_path),
         "--benchmark-raw-npz", str(raw_path),
+        *(["--augmented-reference-npz", str(job.output_dir / "augmented_references.npz")] if options.get("export_augmented_reference", False) else []),
         "--benchmark-contact-force-threshold", str(options.get("benchmark_contact_force_threshold", 1.0)),
     ]
     for key in ("object_pointcloud_path", "robot_pointcloud_path"):

@@ -5,10 +5,10 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
 PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/../.." >/dev/null && pwd)"
 cd "$PROJECT_ROOT"
 
-source "$HOME/.holosoma_deps/miniconda3/etc/profile.d/conda.sh"
+source "$HOME/miniconda3/etc/profile.d/conda.sh"
 conda activate hsretargeting
 
-TASK="${TASK:-sitting}"
+TASK="${TASK:-climbing}"
 
 case "$TASK" in
   object_interaction)
@@ -16,12 +16,12 @@ case "$TASK" in
     # OBJECT_URDF="${OBJECT_URDF:-assets/objects/trashcan/trashcan.urdf}"
     # QPOS_NPZ="${QPOS_NPZ:-data/retargeting/demo_results/g1/object_interaction/sub2_trashcan_010_original.npz}"
     # CONTACT_NPZ="${CONTACT_NPZ:-data/retargeting/contact_res/object_interaction/sub2_trashcan_010_mj_w_obj.npz}"
-    OBJECT_URDF="${OBJECT_URDF:-assets/objects/largetable/largetable.urdf}"
-    QPOS_NPZ="${QPOS_NPZ:-data/retargeting/demo_results/g1/object_interaction/sub1_largetable_087_original.npz}"
-    CONTACT_NPZ="${CONTACT_NPZ:-data/retargeting/contact_res/object_interaction/sub1_largetable_087_mj_w_obj.npz}"
-    # OBJECT_URDF="${OBJECT_URDF:-assets/objects/woodchair/woodchair.urdf}"
-    # QPOS_NPZ="${QPOS_NPZ:-data/retargeting/demo_results/g1/object_interaction/sub3_woodchair_002_original.npz}"
-    # CONTACT_NPZ="${CONTACT_NPZ:-data/retargeting/contact_res/object_interaction/sub3_woodchair_002_mj_w_obj.npz}"
+    # OBJECT_URDF="${OBJECT_URDF:-assets/objects/whitechair/whitechair.urdf}"
+    # QPOS_NPZ="${QPOS_NPZ:-data/retargeting/demo_results/g1/object_interaction/sub4_whitechair_000_original.npz}"
+    # CONTACT_NPZ="${CONTACT_NPZ:-data/retargeting/contact_res/object_interaction/sub4_whitechair_000_mj_w_obj.npz}"
+    OBJECT_URDF="${OBJECT_URDF:-assets/objects/largebox/largebox.urdf}"
+    QPOS_NPZ="${QPOS_NPZ:-data/retargeting/demo_results/g1/object_interaction/sub3_largebox_004_original.npz}"
+    CONTACT_NPZ="${CONTACT_NPZ:-data/retargeting/contact_res/object_interaction/sub3_largebox_004_mj_w_obj.npz}"
     VIS_CONTACT="${VIS_CONTACT:-True}"
     ASSUME_OBJECT_IN_QPOS="${ASSUME_OBJECT_IN_QPOS:-True}"
     ;;
@@ -30,13 +30,18 @@ case "$TASK" in
     OBJECT_URDF="${OBJECT_URDF:-data/retargeting/demo_data/climb/mocap_climb_seq_0/multi_boxes.urdf}"
     QPOS_NPZ="${QPOS_NPZ:-data/retargeting/demo_results/g1/climbing/mocap_climb/mocap_climb_seq_0_original.npz}"
     CONTACT_NPZ="${CONTACT_NPZ:-data/retargeting/contact_res/climbing/mocap_climb_seq_0_mj.npz}"
+
+    # OBJECT_URDF="${OBJECT_URDF:-data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_27/multi_boxes_scaled_0.74_0.74_0.74.urdf}"
+    # QPOS_NPZ="${QPOS_NPZ:-data/retargeting/demo_results/g1/climbing/hf_short15_retarget/hf_climb_27_original.npz}"
+    # CONTACT_NPZ="${CONTACT_NPZ:-data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_27_mj.npz}"
+
     VIS_CONTACT="${VIS_CONTACT:-True}"
     ASSUME_OBJECT_IN_QPOS="${ASSUME_OBJECT_IN_QPOS:-False}"
     ;;
   robot_only)
     ROBOT_URDF="${ROBOT_URDF:-assets/robots/g1/g1_29dof.urdf}"
     OBJECT_URDF="${OBJECT_URDF:-}"
-    QPOS_NPZ="${QPOS_NPZ:-data/retargeting/demo_results/g1/robot_only/sub5_whitechair_001.npz}"
+    QPOS_NPZ="${QPOS_NPZ:-data/retargeting/demo_results/g1/robot_only/omomo/sub3_largebox_003.npz}"
     CONTACT_NPZ="${CONTACT_NPZ:-}"
     VIS_CONTACT="${VIS_CONTACT:-False}"
     ASSUME_OBJECT_IN_QPOS="${ASSUME_OBJECT_IN_QPOS:-False}"
@@ -48,7 +53,7 @@ case "$TASK" in
       woodchair_raised) OBJECT=woodchair ;;
       whitechair_raised) OBJECT=whitechair ;;
     esac
-    SIT_SEQ="${SIT_SEQ:-CMU_SitStool_141_17}"
+    SIT_SEQ="${SIT_SEQ:-CMU_SitHighStoolStandUp_13_01}"
     # SIT_SEQ accepts a source name or converted filename (with/without .npz).
     if [[ -n "${QPOS_NPZ:-}" ]]; then
       SIT_SEQ="$(basename -- "$QPOS_NPZ")"

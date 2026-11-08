@@ -63,15 +63,24 @@ class IsaacSim(BaseIsaacSim):
         mesh_prim_paths = []
         mesh_semantic_labels = {}
         seen_mesh_directives: set[str] = set()
+        object_mesh_scales = self._object_mesh_scales()
         for source, depth, semantic_label in mesh_entries:
-            directive = source if source.startswith(('@plane:', '/World/')) else f'@obj:{Path(source).resolve()}'
+            if source.startswith(('@plane:', '/World/')):
+                directive = source
+            else:
+                source_path = Path(source).resolve()
+                scale = object_mesh_scales.get(source_path, (1.0, 1.0, 1.0))
+                directive = f'@obj:{source_path}|scale={scale[0]},{scale[1]},{scale[2]}'
             if directive in seen_mesh_directives:
                 continue
             seen_mesh_directives.add(directive)
             mesh_prim_paths.append((directive, depth))
             mesh_semantic_labels[directive] = semantic_label
             if directive.startswith('@obj:'):
-                source_mesh = trimesh.load(directive.removeprefix('@obj:'), force='mesh', process=False)
+                source_path, _, scale_text = directive.removeprefix('@obj:').partition('|scale=')
+                source_mesh = trimesh.load(source_path, force='mesh', process=False)
+                if scale_text:
+                    source_mesh.vertices = np.asarray(source_mesh.vertices) * np.asarray([float(value) for value in scale_text.split(',')])
                 logger.info(
                     'Raycaster object semantic={} uses complete mesh: vertices={}, faces={}, bounds={}, watertight={}',
                     semantic_label,
@@ -315,6 +324,30 @@ class IsaacSim(BaseIsaacSim):
                 mesh_entries.append((mesh_path, 3))
         return mesh_entries
 
+    def _object_mesh_scales(self) -> dict[Path, tuple[float, float, float]]:
+        object_urdf = self.robot_config.object.object_urdf_path
+        if not object_urdf:
+            return {}
+        urdf_path = Path(resolve_data_file_path(object_urdf))
+        if not urdf_path.is_file():
+            return {}
+        scales: dict[Path, tuple[float, float, float]] = {}
+        for mesh_elem in ET.parse(urdf_path).getroot().findall('.//mesh'):
+            filename = mesh_elem.attrib.get('filename')
+            if not filename:
+                continue
+            path = Path(filename)
+            if not path.is_absolute():
+                path = urdf_path.parent / path
+            scale = tuple(float(value) for value in mesh_elem.attrib.get('scale', '1 1 1').split())
+            if len(scale) != 3 or any(value <= 0 for value in scale):
+                raise ValueError(f'Invalid URDF mesh scale for {path}: {scale}')
+            resolved = path.resolve()
+            if resolved in scales and scales[resolved] != scale:
+                raise ValueError(f'Conflicting URDF mesh scales for {resolved}')
+            scales[resolved] = scale
+        return scales
+
     def _terrain_raycaster_mesh_entries(self) -> list[tuple[str, int | None, int]]:
         cfg = self.simulator_config.scene.ego_pointcloud
         if not cfg.include_terrain:
@@ -380,6 +413,7 @@ class IsaacSim(BaseIsaacSim):
             raise RuntimeError(f'No vertices found in object mesh: {object_mesh_paths[0]}')
         indices = np.linspace(0, len(vertices) - 1, num_points, dtype=np.int64)
         local_points = vertices[indices]
+        local_points *= np.asarray(self._object_mesh_scales().get(object_mesh_paths[0].resolve(), (1.0, 1.0, 1.0)), dtype=np.float32)
         self._ego_pointcloud_local_points = torch.tensor(local_points, device=self.device, dtype=torch.float32)
 
     def _get_ego_sensor_pose_w(self):

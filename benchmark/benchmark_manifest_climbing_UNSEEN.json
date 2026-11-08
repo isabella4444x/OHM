@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "defaults": {
+    "env": {
+      "num_envs": 16,
+      "num_eval_steps": 2000,
+      "headless": true,
+      "video_enabled": false,
+      "randomization_mode": "none",
+      "randomize_trajectory": false,
+      "validate_trajectory": false,
+      "contact_enabled": true,
+      "benchmark_contact_force_threshold": 1,
+      "object_pointcloud_path": null,
+      "robot_pointcloud_path": "assets/robots/g1/pointclouds/main_mesh_collision_halfspherehand_links_pc.npz",
+      "requires_pointcloud": false,
+      "start_at_timestep_zero_prob": 1,
+      "trajectory_original_reference_fraction": 1,
+      "overall_noise_scale": 0,
+      "isaac_env_spacing": 5.0
+    },
+    "extra_args": [
+      "--robot.object.is-terrain",
+      "True"
+    ]
+  },
+  "checkpoint": "/home/jinxian/OHM/logs/dagger/climbing_v2_top10_pc_fresh_250_steps1000_scaledmesh_20261103_run1/checkpoints/best.ckpt",
+  "groups": {
+    "hf_climb_26_new_000": {
+      "motion_files": [
+        "/home/jinxian/OHM/data/generated_new/climbing/hf_climb_26_new_000_mj.npz"
+      ],
+      "contact_files": [
+        "/home/jinxian/OHM/data/generated_new/contact_res/climbing/hf_climb_26_new_000_mj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "/home/jinxian/OHM/data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_26/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+      }
+    },
+    "mocap_climb_seq_0_new_000": {
+      "motion_files": [
+        "/home/jinxian/OHM/data/generated_new/climbing/mocap_climb_seq_0_new_000_mj.npz"
+      ],
+      "contact_files": [
+        "/home/jinxian/OHM/data/generated_new/contact_res/climbing/mocap_climb_seq_0_new_000_mj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "/home/jinxian/OHM/data/retargeting/demo_results/g1/climbing/mocap_climb/scenes/mocap_climb_seq_0/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+      }
+    },
+    "hf_climb_21_new_000": {
+      "motion_files": [
+        "/home/jinxian/OHM/data/generated_new/climbing/hf_climb_21_new_000_mj.npz"
+      ],
+      "contact_files": [
+        "/home/jinxian/OHM/data/generated_new/contact_res/climbing/hf_climb_21_new_000_mj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "/home/jinxian/OHM/data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_21/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+      }
+    },
+    "hf_climb_07_new_000": {
+      "motion_files": [
+        "/home/jinxian/OHM/data/generated_new/climbing/hf_climb_07_new_000_mj.npz"
+      ],
+      "contact_files": [
+        "/home/jinxian/OHM/data/generated_new/contact_res/climbing/hf_climb_07_new_000_mj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "/home/jinxian/OHM/data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_07/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+      }
+    },
+    "hf_climb_16_new_000": {
+      "motion_files": [
+        "/home/jinxian/OHM/data/generated_new/climbing/hf_climb_16_new_000_mj.npz"
+      ],
+      "contact_files": [
+        "/home/jinxian/OHM/data/generated_new/contact_res/climbing/hf_climb_16_new_000_mj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "/home/jinxian/OHM/data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_16/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+      }
+    },
+    "hf_climb_24_new_000": {
+      "motion_files": [
+        "/home/jinxian/OHM/data/generated_new/climbing/hf_climb_24_new_000_mj.npz"
+      ],
+      "contact_files": [
+        "/home/jinxian/OHM/data/generated_new/contact_res/climbing/hf_climb_24_new_000_mj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "/home/jinxian/OHM/data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_24/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+      }
+    }
+  },
+  "selection_note": "6 fixed generated climbing motions: four clipped from source-unseen motions and two CPU-IK-augmented from SEEN sources (hf_climb_16 and hf_climb_24). The latter are trajectory-unseen but not source-unseen. Each uses its source scene. hf_climb_22_new_000 was excluded because its reference root rises only 0.008 m above its start, so it does not test upward climbing."
+}

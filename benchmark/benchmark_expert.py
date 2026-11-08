@@ -184,7 +184,10 @@ def _expert_config(args, tyro_args):
     if isinstance(motion_params["motion_config"], dict):
         motion_params["motion_config"] = MotionConfig(**motion_params["motion_config"])
     video_dir = args.output_dir / "videos"
-    if args.video_camera_mode == "fixed":
+    if args.video and config.robot.object.is_terrain:
+        camera = CartesianCameraConfig(offset=[-2.0, 2.0, 1.0],
+            target_offset=[0.0, 0.0, 0.3], smoothing=0.95, tracking_body_name="auto")
+    elif args.video_camera_mode == "fixed":
         camera = FixedCameraConfig(position=common._parse_vec3(args.video_camera_position),
                                    target=common._parse_vec3(args.video_camera_target))
     else:
@@ -194,7 +197,24 @@ def _expert_config(args, tyro_args):
     config = replace(config, logger=replace(config.logger, video=replace(config.logger.video,
         enabled=args.video, continuous=True, auto_start=False, interval=args.video_interval,
         video_length=args.video_length, width=args.video_width, height=args.video_height,
-        save_dir=str(video_dir), upload_to_wandb=False, camera=camera)))
+        save_dir=str(video_dir), upload_to_wandb=False,
+        show_command_overlay=False, camera=camera)))
+    if args.randomization_mode == "none":
+        # The student DP3 benchmark uses a replicated scene for fixed assets.
+        # The expert checkpoint may have disabled replication during training
+        # for object randomization; restore the fixed-asset eval setting here.
+        scene = replace(config.simulator.config.scene, replicate_physics=True)
+        simulator = replace(config.simulator.config, scene=scene)
+        config = replace(config, simulator=replace(config.simulator, config=simulator))
+    if args.video:
+        # Keep the fixed paper camera independent of the interactive viewer
+        # tracker and hide reference-trajectory debug lines from the footage.
+        viewer = replace(config.simulator.config.viewer, enable_tracking=False)
+        simulator = replace(config.simulator.config, viewer=viewer)
+        config = replace(config, simulator=replace(config.simulator, config=simulator))
+        motion_cfg = config.command.setup_terms["motion_command"].params["motion_config"]
+        config.command.setup_terms["motion_command"].params["motion_config"] = replace(
+            motion_cfg, use_vis_traj=False)
     object.__setattr__(config, "use_pc", False)
     for key, value in dict(num_envs=args.num_envs, headless=args.headless,
                            seed=args.seed, export_onnx=False).items():
@@ -232,8 +252,12 @@ def run_expert_eval(argv):
         obs = common._reset_eval_envs_without_advancing_motion(env)
         common._validate_motion_initialization(env)
         motion = common._motion_command(env)
+        if motion is None:
+            raise RuntimeError("RL expert benchmark requires the WBT motion command")
         recorder = getattr(env.simulator, "video_recorder", None)
-        if args.video and recorder is not None:
+        if args.video and recorder is None:
+            raise RuntimeError("Video was requested but the simulator has no recorder")
+        if args.video:
             recorder.start_recording(episode_id=0)
         buffers = defaultdict(list)
         ep_ret = torch.zeros(env.num_envs, device=device)
@@ -241,6 +265,7 @@ def run_expert_eval(argv):
         returns, lengths = [], []
         previous = None
         previous_valid = torch.zeros(env.num_envs, device=device, dtype=torch.bool)
+        first_rollout_finished = torch.zeros(env.num_envs, device=device, dtype=torch.bool)
         wraps = resets = 0
         contact = getattr(motion.motion, "contact", None)
         contact_available = bool(getattr(env.simulator, "use_contact_match", False)
@@ -287,12 +312,22 @@ def run_expert_eval(argv):
                 env._post_compute_observations_callback()
                 env._clip_observations()
                 obs = env.obs_buf_dict
+            first_rollout_finished |= boundary
             if step % 25 == 0:
                 print(f"[expert] {step}/{args.num_eval_steps}", flush=True)
+            if bool(torch.all(first_rollout_finished)):
+                print("[expert] All environments completed their first rollout.", flush=True)
+                break
+        if not bool(torch.all(first_rollout_finished)):
+            raise RuntimeError(
+                f"Only {int(first_rollout_finished.sum())}/{env.num_envs} environments "
+                f"finished their first rollout in {args.num_eval_steps} steps"
+            )
         arrays = {name: np.stack(rows) for name, rows in buffers.items()}
         raw_meta = dict(format="ohm.dp3_benchmark_raw.v2", policy_type="rl_expert",
             checkpoint=str(args.checkpoint), num_envs=env.num_envs,
             num_eval_steps=args.num_eval_steps, seed=args.seed,
+            actual_eval_steps=len(buffers["reward"]),
             state_error_timing="before_action", reward_and_boundary_timing="after_action",
             rotation_error_unit="radian", termination_disabled=args.no_terminate,
             randomization_mode=args.randomization_mode, randomize_trajectory=args.randomize_trajectory,
@@ -303,8 +338,9 @@ def run_expert_eval(argv):
         np.savez_compressed(args.benchmark_raw_npz, **arrays)
         metrics = dict(checkpoint=str(args.checkpoint), policy_type="rl_expert",
             actor_obs_keys=actor_keys, actor_obs_shapes={key:list(obs[key].shape[1:]) for key in actor_keys},
-            action_dim=env.dim_actions, policy_predict_calls=args.num_eval_steps,
+            action_dim=env.dim_actions, policy_predict_calls=len(buffers["reward"]),
             execution_n_action_steps=1, num_envs=env.num_envs, num_eval_steps=args.num_eval_steps,
+            actual_eval_steps=len(buffers["reward"]),
             finished_episodes=len(returns), motion_wrap_resets=wraps, done_resets=resets,
             mean_reward=float(np.mean(returns)) if returns else 0.,
             mean_ep_length=float(np.mean(lengths)) if lengths else 0.,
@@ -334,6 +370,44 @@ def run_expert_eval(argv):
 # Reuse the scheduler/recovery/result aggregation without invoking the DP3
 # evaluator. Install the adapter inside each spawned worker as well.
 _shared_worker = common.benchmark_worker
+_shared_build_jobs = common.build_jobs
+
+
+def expert_build_jobs(args):
+    """Bind each manifest task to its Omniretarget RL checkpoint."""
+    manifest, jobs = _shared_build_jobs(args)
+    expert_groups_path = getattr(args, "expert_groups", None)
+    checkpoint_by_group = None
+    if expert_groups_path is not None:
+        if args.checkpoint is not None:
+            raise ValueError("Use either --expert-groups or --checkpoint, not both")
+        groups_data = common._load_json(expert_groups_path)
+        groups = groups_data.get("groups")
+        if not isinstance(groups, list):
+            raise ValueError("Expert groups file requires a groups list")
+        checkpoint_by_group = {}
+        for group in groups:
+            name = str(group["name"])
+            if name in checkpoint_by_group:
+                raise ValueError(f"Duplicate expert group {name!r}")
+            checkpoint_by_group[name] = common._project_path(group["expert_checkpoint"])
+    resolved = []
+    for job in jobs:
+        checkpoint = (
+            checkpoint_by_group[job.group]
+            if checkpoint_by_group is not None else job.checkpoint
+        )
+        if checkpoint.suffix != ".pt":
+            raise ValueError(
+                f"{job.group}: expected an RL expert .pt checkpoint, got {checkpoint}. "
+                "Pass --expert-groups for student Seen/Unseen manifests."
+            )
+        if not checkpoint.is_file():
+            raise FileNotFoundError(f"{job.group}: expert checkpoint missing: {checkpoint}")
+        resolved.append(replace(job, method="rl_expert", checkpoint=checkpoint))
+    return manifest, resolved
+
+
 def expert_worker(job, thresholds, include_partial, result_queue):
     common._run_eval = run_expert_eval
     _shared_worker(job, thresholds, include_partial, result_queue)
@@ -341,8 +415,14 @@ def expert_worker(job, thresholds, include_partial, result_queue):
 
 def main():
     common.benchmark_worker = expert_worker
+    common.build_jobs = expert_build_jobs
     parser = common.build_parser()
     parser.description = __doc__
+    run_parser = parser._subparsers._group_actions[0].choices["run"]
+    run_parser.add_argument(
+        "--expert-groups", type=Path, default=None,
+        help="Task-to-checkpoint mapping from scripts/dagger/expert_groups*.json",
+    )
     args = parser.parse_args()
     snapshot = common._capture_terminal_state()
     try:

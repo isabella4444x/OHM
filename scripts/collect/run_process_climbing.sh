@@ -14,6 +14,8 @@ PYTHON_BIN="${PYTHON_BIN:-${CONDA_ROOT:-$HOME/miniconda3}/envs/${CONDA_ENV_NAME:
 [[ -f "$INPUT_DIR/data.tar" ]] || { echo "Missing raw data: $INPUT_DIR/data.tar" >&2; exit 1; }
 [[ -x "$PYTHON_BIN" ]] || { echo "Missing Python: $PYTHON_BIN" >&2; exit 1; }
 
+"$PYTHON_BIN" "$SCRIPT_DIR/multi_dataset_info.py" "$INPUT_DIR" --anonymous --quiet
+
 "$PYTHON_BIN" -m ohm.collect.process \
   --input "$INPUT_DIR" \
   --output "$OUTPUT" \
@@ -28,6 +30,9 @@ PYTHON_BIN="${PYTHON_BIN:-${CONDA_ROOT:-$HOME/miniconda3}/envs/${CONDA_ENV_NAME:
   --num-condition-points 1024 \
   --num-object-condition-points 1024 \
   --num-terrain-condition-points 0 \
+  --anonymize-source-routing \
   --no-require-exact-state \
   --min-epi-len 15 \
   "$@"
+
+"$PYTHON_BIN" "$SCRIPT_DIR/multi_dataset_info.py" "$OUTPUT" --anonymous

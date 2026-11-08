@@ -31,7 +31,7 @@ def load_groups(path, *, project_root, num_envs):
         raise ValueError('groups must be a nonempty list')
     names, result = set(), []
     allowed = {'name', 'expert_checkpoint', 'motion_files', 'contact_files',
-               'object_urdf', 'object_pointcloud', 'motions_per_epoch', 'task_type'}
+               'object_urdf', 'object_pointcloud', 'motions_per_epoch', 'task_type', 'env_spacing'}
 
     def file(value):
         if not isinstance(value, str) or not value:
@@ -46,6 +46,8 @@ def load_groups(path, *, project_root, num_envs):
         if not isinstance(group, dict) or set(group) - allowed:
             raise ValueError(f'Invalid group fields: {group}')
         g = dict(group)
+        if 'env_spacing' in g and not (0 < float(g['env_spacing']) < 1000):
+            raise ValueError('env_spacing must be positive and finite')
         name = g.get('name', '')
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', name) or name in names:
             raise ValueError(f'Invalid or duplicate group name: {name!r}')
@@ -87,6 +89,8 @@ def select_motions(group, *, seed, epoch, group_index):
 
 def group_overrides(base, group, indices):
     owned = {MOTION, CONTACT, OBJECT, ENV}
+    if 'env_spacing' in group:
+        owned.add('--simulator.config.scene.env-spacing')
     result, skip = [], False
     for token in base:
         if skip:
@@ -96,12 +100,19 @@ def group_overrides(base, group, indices):
             skip = '=' not in token
             continue
         result.append(token)
-    result += [ENV, 'ohm.rl.envs.wbt.wbt_manager_multi.WholeBodyTrackingManagerMulti',
+    env_class = (
+        'ohm.rl.envs.wbt.wbt_pointcloud_manager_multi.WholeBodyTrackingPointCloudManagerMulti'
+        if group.get('task_type') == 'climbing'
+        else 'ohm.rl.envs.wbt.wbt_manager_multi.WholeBodyTrackingManagerMulti'
+    )
+    result += [ENV, env_class,
                OBJECT, group['object_urdf'],
                MOTION, repr([group['motion_files'][i] for i in indices]),
                CONTACT, repr([group['contact_files'][i] for i in indices])]
     if group.get('task_type') == 'climbing':
         result += ['--robot.object.is_terrain', 'True']
+    if 'env_spacing' in group:
+        result += ['--simulator.config.scene.env-spacing', str(group['env_spacing'])]
     return result
 
 
