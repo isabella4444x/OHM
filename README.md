@@ -5,14 +5,88 @@ and climbing. First, retarget human demonstrations to the Unitree G1. Then train
 tracking experts in simulation. Finally, distill their actions into a shared
 visuomotor diffusion policy.
 
-Run the examples from the repository root in Bash. Use the same shell for
-training and rollout collection so the motion and object settings carry over.
-The examples assume a configured simulation environment with Isaac Sim,
-Isaac Lab and PyTorch. On Superman, activate it with `conda activate hssim`.
+## Installation
 
-The repository expects local directories or symlinks for `assets/` (robot and
-scene models), `data/` (motions and rollouts), and `logs/` (training runs).
-A fresh clone requires these resources separately.
+Use Bash on Linux with Conda. Install only the environment you need.
+If you already have converted motions and contact labels, start with `hssim`.
+
+| Conda environment | Python | Use |
+| --- | --- | --- |
+| `hsretargeting` | 3.11 | Motion retargeting, MuJoCo conversion and contact labels |
+| `hssim` | 3.10 | RL experts, rollout collection, offline BC, DAgger and evaluation |
+
+```bash
+git clone https://github.com/isabella4444x/OHM.git
+cd OHM
+```
+
+Run all commands from the repository root. The requirements below install
+OHM in editable mode using the dependency groups in [pyproject.toml](pyproject.toml).
+They pin key versions from the working environments. The dated Conda exports
+under `docs/` contain machine-specific paths.
+
+### hsretargeting
+
+The retargeting example uses CPU PyTorch and does not require Isaac Sim.
+
+```bash
+conda create -n hsretargeting python=3.11 pip -y
+conda activate hsretargeting
+python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -r requirements/hsretargeting.txt
+python -c "import cvxpy, igl, mujoco, torch, ohm.retarget.examples.parallel_robot_retarget; print(torch.__version__)"
+```
+
+### hssim
+
+The simulation setup uses an NVIDIA GPU, Isaac Sim 4.5.0 (standalone Linux
+distribution), Isaac Lab 2.1.0 and PyTorch 2.5.1 with CUDA 11.8.
+Extract Isaac Sim to the directory below or adjust `ISAACSIM_PATH`.
+For an existing Isaac Lab checkout, skip the clone and use its actual path.
+The `_isaac_sim` symlink should point to the extracted simulator directory.
+
+```bash
+conda create -n hssim python=3.10 pip -y
+conda activate hssim
+export ISAACSIM_PATH="$HOME/software/IsaacSim-4.5.0"
+export ISAACLAB_PATH="$HOME/software/IsaacLab-2.1.0"
+test -f "$ISAACSIM_PATH/setup_conda_env.sh" || echo "Check ISAACSIM_PATH before continuing"
+git clone --branch v2.1.0 --depth 1 https://github.com/isaac-sim/IsaacLab.git "$ISAACLAB_PATH"
+ln -s "$ISAACSIM_PATH" "$ISAACLAB_PATH/_isaac_sim"
+python -m pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu118
+python -m pip install -e "$ISAACLAB_PATH/source/isaaclab" -e "$ISAACLAB_PATH/source/isaaclab_assets" -r requirements/hssim.txt
+```
+
+In each new training shell, activate the environment and load the simulator
+paths. Skip the last four lines if your Conda activation hook already sets
+them. Use the same installation paths as above.
+
+```bash
+conda activate hssim
+export ISAACSIM_PATH="$HOME/software/IsaacSim-4.5.0"
+export ISAACLAB_PATH="$HOME/software/IsaacLab-2.1.0"
+source "$ISAACSIM_PATH/setup_conda_env.sh"
+export PYTHONPATH="$CONDA_PREFIX/lib/python3.10/site-packages:${PYTHONPATH:-}"
+```
+
+Check that Python sees Isaac Sim and the GPU before starting a run.
+
+```bash
+python - <<'PYTHON'
+from importlib.util import find_spec
+import torch, isaaclab, hydra, accelerate, tensordict, warp, ohm
+assert find_spec("isaacsim") is not None, "Check the Isaac Sim environment setup"
+assert torch.cuda.is_available(), "Check the NVIDIA driver and PyTorch CUDA build"
+print(torch.__version__, torch.cuda.get_device_name(0))
+PYTHON
+```
+
+### Local files
+
+Provide `assets/` (robot and scene models) and `data/` (motions and rollouts)
+as directories or symlinks. They are distributed separately from the code.
+Use a writable `logs/` directory for checkpoints. Keep the same shell for
+RL and collection so the motion and object settings carry over.
 
 ## 1. Retargeting
 
@@ -20,6 +94,7 @@ This example uses two OMOMO sequences from
 `data/retargeting/demo_data/OMOMO_new/`. Pass the filenames without `.pt`.
 
 ```bash
+conda activate hsretargeting
 bash scripts/retarget/run_omomo_batch_retarget_obj_interact.sh \
   --object-name trashcan --file-list sub2_trashcan_003 sub2_trashcan_004
 ```
@@ -39,6 +114,7 @@ For other motion sources, see the [AMASS](scripts/retarget/run_amass_batch_retar
 
 ## 2. Train RL experts
 
+Switch to [hssim](#hssim) and load the simulator paths before proceeding.
 Train one whole-body tracking expert on the two converted motions. Each motion
 must have a corresponding contact file in the same position in the list.
 

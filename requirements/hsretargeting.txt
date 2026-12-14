@@ -1,0 +1,15 @@
+# Install CPU torch first as shown in README.md.
+-e .[retarget]
+torch==2.5.1
+numpy==1.26.4
+scipy==1.15.3
+cvxpy==1.6.5
+libigl==2.6.3
+mujoco==3.3.2
+smplx==0.1.28
+trimesh==4.5.1
+tyro==1.0.13
+viser==1.1.1
+yourdfpy==0.0.60
+tqdm
+loguru
