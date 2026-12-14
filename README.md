@@ -81,10 +81,14 @@ print(torch.__version__, torch.cuda.get_device_name(0))
 PYTHON
 ```
 
-### Local files
+### Assets and data
 
-Provide `assets/` (robot and scene models) and `data/` (motions and rollouts)
-as directories or symlinks. They are distributed separately from the code.
+The files required by the examples below are not yet available for download.
+
+- [ ] **TODO** Upload `assets/` (robot, object and scene models) and add the download link.
+- [ ] **TODO** Upload `data/` (motion data) and add the download link.
+
+If you already have these files, place or symlink both directories at the repository root.
 Use a writable `logs/` directory for checkpoints. Keep the same shell for
 RL and collection so the motion and object settings carry over.
 
