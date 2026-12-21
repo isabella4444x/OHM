@@ -83,6 +83,8 @@ PYTHON
 
 ### Assets, motions and weights
 
+**Release status:** Model and dataset downloads are pending. The commands below apply once the repositories are available.
+
 From a clean checkout, download both releases with the Hugging Face CLI.
 Set `HF_OWNER` to the publisher's account or organization. If access is
 restricted, run `hf auth login` with an authorized account first.
