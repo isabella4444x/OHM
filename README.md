@@ -1,5 +1,8 @@
 # OHM
 
+[![Hugging Face Model](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Model-FFD21E)](https://huggingface.co/isabella4444x/OHM-G1)
+[![Hugging Face Dataset](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Dataset-FFD21E)](https://huggingface.co/datasets/isabella4444x/OHM-Data)
+
 OHM trains a humanoid to follow human motion during object interaction, sitting,
 and climbing. First, retarget human demonstrations to the Unitree G1. Then train
 tracking experts in simulation. Finally, distill their actions into a shared
@@ -83,16 +86,16 @@ PYTHON
 
 ### Assets, motions and weights
 
-**Release status:** Model and dataset downloads are pending. The commands below apply once the repositories are available.
+Download the [OHM-G1 student](https://huggingface.co/isabella4444x/OHM-G1) and the [OHM-Data benchmark files](https://huggingface.co/datasets/isabella4444x/OHM-Data) from Hugging Face. Both repositories are public.
 
-From a clean checkout, download both releases with the Hugging Face CLI.
-Set `HF_OWNER` to the publisher's account or organization. If access is
-restricted, run `hf auth login` with an authorized account first.
+**Direct downloads** · [Epoch 250 checkpoint](https://huggingface.co/isabella4444x/OHM-G1/resolve/main/ohm_all3_pc_epoch0250.ckpt?download=true) · [Shared assets](https://huggingface.co/datasets/isabella4444x/OHM-Data/resolve/main/assets.zip?download=true) · [Object interaction](https://huggingface.co/datasets/isabella4444x/OHM-Data/resolve/main/object_interaction.zip?download=true) · [Climbing](https://huggingface.co/datasets/isabella4444x/OHM-Data/resolve/main/climbing.zip?download=true) · [Sitting](https://huggingface.co/datasets/isabella4444x/OHM-Data/resolve/main/sitting.zip?download=true)
+
+For automatic installation, run these commands from a clean checkout with the
+[Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/en/guides/cli) installed.
 
 ```bash
-: "${HF_OWNER:?Set HF_OWNER to the release publisher}"
-hf download "$HF_OWNER/OHM-Data" --repo-type dataset --local-dir ../ohm-data
-hf download "$HF_OWNER/OHM-G1" --local-dir ../ohm-model
+hf download isabella4444x/OHM-Data --repo-type dataset --local-dir ../ohm-data
+hf download isabella4444x/OHM-G1 --local-dir ../ohm-model
 bash benchmark/install_all3.sh ../ohm-data ../ohm-model
 ```
 
