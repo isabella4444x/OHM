@@ -44,7 +44,7 @@ and raw-trace capture all live in `benchmark_dp3.py`.
 Use the OHM simulation environment:
 
 ```bash
-cd /root/OHM
+# Run from the repository root
 source /root/.holosoma_deps/miniconda3/etc/profile.d/conda.sh
 conda activate hssim
 

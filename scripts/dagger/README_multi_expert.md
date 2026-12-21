@@ -3,7 +3,7 @@
 Run on SSH host `32359`, repository `/root/OHM`:
 
 ```bash
-cd /root/OHM
+# Run from the repository root
 bash scripts/dagger/run_dagger_multi_roll.sh
 ```
 

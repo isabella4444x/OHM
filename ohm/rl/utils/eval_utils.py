@@ -75,19 +75,20 @@ def _remap_legacy_runtime_targets(value):
         return tuple(_remap_legacy_runtime_targets(v) for v in value)
     if isinstance(value, str):
         if value.startswith("@holosoma/"):
-            return value.replace("@holosoma/", "/home/salty/holosoma/src/holosoma/holosoma/", 1)
-        if value.startswith("/root/holosoma/"):
-            value = value.replace("/root/holosoma/", "/home/salty/holosoma/", 1)
+            return value.replace("@holosoma/", str(PROJECT_ROOT) + "/", 1)
+        legacy_path = value
+        if "/holosoma/src/" in value:
+            legacy_path = "/holosoma/src/" + value.split("/holosoma/src/", 1)[1]
         retarget_prefixes = (
-            "/home/salty/holosoma/src/holosoma_retargeting/holosoma_retargeting/converted_res/object_interaction/",
-            "/home/salty/holosoma/src/holosoma/holosoma/data/motions/g1_29dof/whole_body_tracking/",
+            "/holosoma/src/holosoma_retargeting/holosoma_retargeting/converted_res/object_interaction/",
+            "/holosoma/src/holosoma/holosoma/data/motions/g1_29dof/whole_body_tracking/",
         )
         for retarget_prefix in retarget_prefixes:
-            if value.startswith(retarget_prefix):
-                candidate = PROJECT_ROOT / "data/retargeting/converted_res/object_interaction" / value.removeprefix(retarget_prefix)
+            if legacy_path.startswith(retarget_prefix):
+                candidate = PROJECT_ROOT / "data/retargeting/converted_res/object_interaction" / legacy_path.removeprefix(retarget_prefix)
                 return str(candidate) if candidate.exists() else value
         if value.startswith("holosoma/data/"):
-            return value.replace("holosoma/data/", "/home/salty/holosoma/src/holosoma/holosoma/data/", 1)
+            return value.replace("holosoma/data/", str(PROJECT_ROOT / "data") + "/", 1)
         return value.replace("holosoma.", "ohm.rl.").replace("rl_tmp.", "ohm.rl.").replace("ohm.rl_tmp.", "ohm.rl.")
     return value
 

@@ -1,0 +1,174 @@
+{
+  "version": 1,
+  "defaults": {
+    "env": {
+      "num_envs": 16,
+      "num_eval_steps": 2000,
+      "headless": true,
+      "video_enabled": false,
+      "randomization_mode": "none",
+      "randomize_trajectory": false,
+      "validate_trajectory": false,
+      "contact_enabled": true,
+      "benchmark_contact_force_threshold": 1,
+      "object_pointcloud_path": null,
+      "robot_pointcloud_path": "assets/robots/g1/pointclouds/main_mesh_collision_halfspherehand_links_pc.npz",
+      "requires_pointcloud": false
+    },
+    "extra_args": [
+      "--obs-object-points",
+      "1024",
+      "--obs-robot-points",
+      "1024",
+      "--obs-terrain-points",
+      "0",
+      "--cond-object-points",
+      "1024",
+      "--cond-terrain-points",
+      "0"
+    ]
+  },
+  "groups": {
+    "largebox_multi_30seq": {
+      "motion_files": [
+        "../data/generated_new/object_interaction/largebox_new_000_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/largebox_new_001_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/largebox_new_002_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/largebox_new_003_mj_w_obj.npz"
+      ],
+      "contact_files": [
+        "../data/generated_new/contact_res/object_interaction/largebox_new_000_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/largebox_new_001_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/largebox_new_002_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/largebox_new_003_mj_w_obj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "assets/objects/largebox/largebox.urdf"
+      }
+    },
+    "largetable_multi_15seq": {
+      "motion_files": [
+        "../data/generated_new/object_interaction/largetable_new_000_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/largetable_new_001_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/largetable_new_002_mj_w_obj.npz"
+      ],
+      "contact_files": [
+        "../data/generated_new/contact_res/object_interaction/largetable_new_000_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/largetable_new_001_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/largetable_new_002_mj_w_obj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "assets/objects/largetable/largetable.urdf"
+      }
+    },
+    "smallbox_multi_21seq": {
+      "motion_files": [
+        "../data/generated_new/object_interaction/smallbox_new_000_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/smallbox_new_001_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/smallbox_new_002_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/smallbox_new_003_mj_w_obj.npz"
+      ],
+      "contact_files": [
+        "../data/generated_new/contact_res/object_interaction/smallbox_new_000_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/smallbox_new_001_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/smallbox_new_002_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/smallbox_new_003_mj_w_obj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "assets/objects/smallbox/smallbox.urdf"
+      }
+    },
+    "smalltable_multi_14seq": {
+      "motion_files": [
+        "../data/generated_new/object_interaction/smalltable_new_000_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/smalltable_new_001_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/smalltable_new_002_mj_w_obj.npz"
+      ],
+      "contact_files": [
+        "../data/generated_new/contact_res/object_interaction/smalltable_new_000_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/smalltable_new_001_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/smalltable_new_002_mj_w_obj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "assets/objects/smalltable/smalltable.urdf"
+      }
+    },
+    "suitcase_multi_14seq": {
+      "motion_files": [
+        "../data/generated_new/object_interaction/suitcase_new_000_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/suitcase_new_001_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/suitcase_new_002_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/suitcase_new_003_mj_w_obj.npz"
+      ],
+      "contact_files": [
+        "../data/generated_new/contact_res/object_interaction/suitcase_new_000_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/suitcase_new_001_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/suitcase_new_002_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/suitcase_new_003_mj_w_obj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "assets/objects/suitcase/suitcase.urdf"
+      }
+    },
+    "trashcan_multi_22seq": {
+      "motion_files": [
+        "../data/generated_new/object_interaction/trashcan_new_000_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/trashcan_new_001_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/trashcan_new_002_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/trashcan_new_003_mj_w_obj.npz"
+      ],
+      "contact_files": [
+        "../data/generated_new/contact_res/object_interaction/trashcan_new_000_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/trashcan_new_001_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/trashcan_new_002_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/trashcan_new_003_mj_w_obj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "assets/objects/trashcan/trashcan.urdf"
+      }
+    },
+    "whitechair_lift_multi_21seq": {
+      "motion_files": [
+        "../data/generated_new/object_interaction/whitechair_lift_new_000_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/whitechair_lift_new_001_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/whitechair_lift_new_002_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/whitechair_lift_new_003_mj_w_obj.npz"
+      ],
+      "contact_files": [
+        "../data/generated_new/contact_res/object_interaction/whitechair_lift_new_000_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/whitechair_lift_new_001_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/whitechair_lift_new_002_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/whitechair_lift_new_003_mj_w_obj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "assets/objects/whitechair/whitechair.urdf"
+      }
+    },
+    "suitcase_lift_multi_20seq": {
+      "motion_files": [
+        "../data/generated_new/object_interaction/suitcase_lift_new_000_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/suitcase_lift_new_001_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/suitcase_lift_new_002_mj_w_obj.npz",
+        "../data/generated_new/object_interaction/suitcase_lift_new_003_mj_w_obj.npz"
+      ],
+      "contact_files": [
+        "../data/generated_new/contact_res/object_interaction/suitcase_lift_new_000_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/suitcase_lift_new_001_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/suitcase_lift_new_002_mj_w_obj.npz",
+        "../data/generated_new/contact_res/object_interaction/suitcase_lift_new_003_mj_w_obj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "assets/objects/suitcase/suitcase.urdf"
+      }
+    }
+  },
+  "selection_revision": "2026-11-03_seen_unseen_reselection",
+  "augmentation_selection_json": "results/benchmark/student/object_interaction_unseen_augmentation_20261103_v2/augmentation_selection.json",
+  "selection_note": "Thirty enhanced motions reselected from prior augmentation benchmark; filenames are ranked within task.",
+  "description": "Shared point-cloud policy | object_interaction | UNSEEN",
+  "methods": {
+    "all3_pc": {
+      "checkpoint": "../checkpoints/ohm_all3_pc_epoch0250.ckpt"
+    }
+  }
+}

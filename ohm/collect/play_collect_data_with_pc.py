@@ -264,6 +264,8 @@ def _collect_step_channels(
         channels['env_origin'] = origins
 
     if collect_debug_channels:
+        for key in ("contact_part_force_matrix_w", "contact_part_force_magnitude"):
+            _add_tensor(channels, "debug_" + key, getattr(sim, key, None), num_envs)
         actor_keys = getattr(algo, 'actor_obs_keys', [])
         critic_keys = getattr(algo, 'critic_obs_keys', [])
         actor_parts = [obs[key] for key in actor_keys if key in obs]
@@ -899,7 +901,7 @@ def main() -> None:
     ego_pointcloud_cfg = config.simulator.config.scene.ego_pointcloud
     ego_depth_max_distance = float(ego_pointcloud_cfg.max_distance)
 
-    env, device, simulation_app = setup_simulation_environment(config, allow_pc=True)
+    env, device, simulation_app = setup_simulation_environment(config, allow_pc=True, device=__import__("os").environ.get("OHM_COLLECT_DEVICE"))
     writer: RolloutTarWriter | None = None
     pbar_step = None
     pbar_collect = None

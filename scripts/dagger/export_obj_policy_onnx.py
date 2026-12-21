@@ -1,6 +1,6 @@
 import os,sys,json,types
 os.environ['CUDA_VISIBLE_DEVICES']=''
-sys.path.insert(0,'/home/jinxian/OHM')
+sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import torch,numpy as np,onnx,onnxruntime as ort
 from omegaconf import OmegaConf
 from ohm.distill.dagger.policy import load_student

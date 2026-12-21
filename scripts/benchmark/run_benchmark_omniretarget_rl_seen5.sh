@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd /home/jinxian/OHM
+cd "$(dirname "$0")/../.."
 ROOT=results/benchmark/omniretarget_rl_seen5
 MAPPING=benchmark/benchmark_omniretarget_rl_seen5_expert_groups.json
 set +u
-source /home/jinxian/miniconda3/etc/profile.d/conda.sh
+source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate hssim
 set -u
 PYTHON=python

@@ -60,8 +60,8 @@ EXPERT_GROUPS="${EXPERT_GROUPS:-scripts/dagger/expert_groups_all_obj_interaction
 # Optional bootstrap always collects all groups before the first update.
 EXPERT_SCHEDULE="${EXPERT_SCHEDULE:-all}"
 case "$EXPERT_SCHEDULE" in
-  all|round_robin) ;;
-  *) echo "EXPERT_SCHEDULE must be all or round_robin" >&2; exit 2 ;;
+  all|round_robin|round_robin_2|alternating_half|balanced_tasks) ;;
+  *) echo "EXPERT_SCHEDULE must be all, round_robin, round_robin_2, or alternating_half" >&2; exit 2 ;;
 esac
 
 # Empty means initialize a new student. A non-empty path loads that student.

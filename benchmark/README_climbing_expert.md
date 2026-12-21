@@ -36,8 +36,8 @@ of a live RL-vs-DAgger rollout comparison is made by recomputing scores.
 Choose free physical GPU IDs; the example uses 4,5. Do not reuse occupied cards.
 
 ```bash
-cd /home/jinxian/OHM
-source /home/jinxian/miniconda3/etc/profile.d/conda.sh
+# Run from the repository root
+source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate hssim
 python benchmark/benchmark_expert.py run \
   --manifest benchmark/benchmark_expert_climbing_manifest.json \

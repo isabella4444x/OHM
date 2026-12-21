@@ -58,8 +58,8 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expert-groups", type=Path, default=None,
                         help="JSON manifest of expert/motion/object groups.")
-    parser.add_argument("--expert-schedule", choices=("all", "round_robin"), default="all",
-                        help="all: collect every group before updating; round_robin: one group per epoch. Steps/bootstrap budgets are PER GROUP.")
+    parser.add_argument("--expert-schedule", choices=("all", "round_robin", "round_robin_2", "alternating_half", "balanced_tasks"), default="all",
+                        help="all: every group; round_robin: one group/epoch; round_robin_2: two groups/epoch; alternating_half: alternate halves of groups. Budgets are PER GROUP.")
     parser.add_argument("--expert-checkpoint", type=str, default=None)
     parser.add_argument("--student-checkpoint", type=Path, default=None)
     parser.add_argument("--resume-epoch-from", type=int, default=0,
@@ -198,6 +198,8 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
         ),
     )
     parser.add_argument("--update-batches-ratio", type=float, default=1.0)
+    parser.add_argument("--buffer-new-first", action="store_true")
+    parser.add_argument("--buffer-retention-ratio", type=float, default=1.0)
     parser.add_argument("--student-lr", type=float, default=8.0e-5)
     parser.add_argument("--checkpoint-every-epochs", type=int, default=1)
     parser.add_argument(
@@ -317,6 +319,8 @@ def build_dagger_config(args: argparse.Namespace) -> DAggerConfig:
         train_passes_per_collection=args.train_passes_per_collection,
         data_mode=args.data_mode,
         update_batches_ratio=args.update_batches_ratio,
+        buffer_new_first=args.buffer_new_first,
+        buffer_retention_ratio=args.buffer_retention_ratio,
         student_lr=args.student_lr,
         checkpoint_every_epochs=args.checkpoint_every_epochs,
         seed=args.seed,
@@ -785,7 +789,10 @@ def make_isolated_collection_round(
             "[omni.gpu_foundation_factory.plugin] Failed to create any GPU devices",
             "Failed to create shared memory named carb-RStringInternals-",
         )
-        deadline = time.monotonic() + 1800
+        worker_timeout_seconds = int(os.environ.get("OHM_DAGGER_COLLECTION_WORKER_TIMEOUT_SECONDS", "1800"))
+        if worker_timeout_seconds <= 0:
+            raise ValueError("OHM_DAGGER_COLLECTION_WORKER_TIMEOUT_SECONDS must be positive")
+        deadline = time.monotonic() + worker_timeout_seconds
         failure: tuple[str, int] | None = None
         while True:
             running = False
@@ -825,7 +832,7 @@ def make_isolated_collection_round(
                 )
             if reason == "timeout":
                 raise RuntimeError(
-                    f"Collection worker {worker_id} exceeded 1800s; logs: {failure_dir}"
+                    f"Collection worker {worker_id} exceeded {worker_timeout_seconds}s; logs: {failure_dir}"
                 )
             log_path = failure_dir / f"worker_{worker_id:02d}" / "worker.log"
             log_tail = log_path.read_text(errors="replace")[-8000:] if log_path.is_file() else ""
@@ -914,6 +921,14 @@ def make_isolated_collection_round(
                 )
             with payload_path.open("rb") as handle:
                 payload = pickle.load(handle)
+            if os.getenv("OHM_AUDIT_PC") == "1":
+                import numpy as np
+                records = payload["episode_records"]
+                ep = max(records, key=lambda e:len(e[0]["expert_action"]))[0]
+                np.savez_compressed(args.output_dir / "audit.npz", **ep)
+                for sample in payload_path.parent.glob("frame_*.npz"):
+                    shutil.copyfile(sample,args.output_dir / sample.name)
+                shutil.copyfile(payload_path.parent / "worker.log",args.output_dir / "audit.log")
             # Worker payloads are IPC only. Release their disk blocks as soon
             # as the parent has deserialized them; the surrounding temporary
             # directory also guarantees cleanup on failure/process exit.
@@ -1332,20 +1347,23 @@ def main() -> None:
             description="Override the saved OHM expert/environment config for DAgger.",
             config=TYRO_CONIFG,
         )
-        tracking = config.termination.terms["bad_tracking"]
-        tracking = replace(
-            tracking,
-            func="ohm.rl.managers.termination.terms.wbt:DAggerBadTracking",
-            params={**tracking.params,
-                    "bad_object_ori_threshold": args.object_rotation_rad,
-                    "bad_object_pos_threshold": args.object_translation_m,
-                    "bad_ref_ori_threshold": args.reference_gravity_error,
-                    "object_pos_error_mode": args.object_pos_error_mode,
-                    "consecutive_failure_steps": args.consecutive_failure_steps},
-        )
-        config = replace(config, termination=replace(
-            config.termination, terms={**config.termination.terms, "bad_tracking": tracking}
-        ))
+        # Sitting experts use BadTrackingGroundMotion in their play environment.
+        # Keep that saved termination rule for both collection and evaluation.
+        if "wbt_manager_sitting" not in str(saved_cfg.env_class) and "/sitting_experts/" not in str(args.expert_checkpoint):
+            tracking = config.termination.terms["bad_tracking"]
+            tracking = replace(
+                tracking,
+                func="ohm.rl.managers.termination.terms.wbt:DAggerBadTracking",
+                params={**tracking.params,
+                        "bad_object_ori_threshold": args.object_rotation_rad,
+                        "bad_object_pos_threshold": args.object_translation_m,
+                        "bad_ref_ori_threshold": args.reference_gravity_error,
+                        "object_pos_error_mode": args.object_pos_error_mode,
+                        "consecutive_failure_steps": args.consecutive_failure_steps},
+            )
+            config = replace(config, termination=replace(
+                config.termination, terms={**config.termination.terms, "bad_tracking": tracking}
+            ))
         config = replace(config, logger=build_simulation_logger(args, dagger_cfg))
         object.__setattr__(config, "use_pc", True)
         object.__setattr__(config.training, "num_envs", args.num_envs)

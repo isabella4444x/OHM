@@ -21,6 +21,7 @@ No shell script or external evaluator process is invoked.
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import multiprocessing
 import os
@@ -243,10 +244,16 @@ def _student_dataset_paths(cfg: Any, run_dir: Path) -> list[Path]:
             candidates.append(PROJECT_ROOT / "data" / "collect" / "processed" / suffix)
         for candidate in candidates:
             candidate = candidate.expanduser()
-            key = str(candidate)
-            if key not in seen:
-                expanded.append(candidate)
-                seen.add(key)
+            # Shared offline BC records multiple globbed shard families.
+            matches = (
+                [Path(match) for match in sorted(glob.glob(str(candidate)))]
+                if glob.has_magic(str(candidate)) else [candidate]
+            )
+            for match in matches:
+                key = str(match)
+                if key not in seen:
+                    expanded.append(match)
+                    seen.add(key)
     return expanded
 
 
@@ -668,6 +675,20 @@ def _build_policy_state(
     )
     if obs_pc is None:
         raise RuntimeError("Failed to build observation_pointcloud from ego camera.")
+
+    if hasattr(env, "_benchmark_pc_dir"):
+        idx = getattr(env, "_benchmark_pc_index", 0)
+        env._benchmark_pc_index = idx + 1
+        if idx in (0, 30, 90, 150, 220, 300):
+            audit = {k: _tensor_to_numpy(camera_obs[k][:2]) for k in
+                     ("depth", "intrinsics", "segmentation_labels", "depth_valid")
+                     if isinstance(camera_obs.get(k), torch.Tensor)}
+            if bool(getattr(getattr(motion, "motion", None), "has_object", False)):
+                obj = motion.simulator_object_pos_w.reshape(env.num_envs, -1, 3)[:, 0]
+                audit["object_local"] = _tensor_to_numpy(_localized_position(obj, _env_origins(env))[:2])
+                audit["object_xyzw"] = _tensor_to_numpy(motion.simulator_object_quat_w.reshape(env.num_envs, -1, 4)[:2, 0])
+            np.savez_compressed(env._benchmark_pc_dir / f"pc_{idx:04d}.npz",
+                                pc=_tensor_to_numpy(obs_pc[:2]), pose=_tensor_to_numpy(camera_pose[:2]), **audit)
 
     origins = _env_origins(env)
     previous_action = getattr(getattr(env, "action_manager", None), "action", None)
@@ -1786,6 +1807,9 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
             _validate_runtime_delta_contract(env, student_metadata)
         _restore_default_grid_visual()
         _assert_pointcloud_env(env)
+        # Opt-in geometry audit. Read only inputs already captured by the policy.
+        if (run_dir / "AUDIT_PC").is_file() or os.getenv("OHM_BENCHMARK_AUDIT_PC") == "1":
+            env._benchmark_pc_dir = run_dir
         policy.to(device)
         env.reset_all()
         _reset_eval_envs_without_advancing_motion(env)
@@ -2084,7 +2108,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
             current_motion_steps = eval_motion.time_steps.clone()
             benchmark_step_metrics: dict[str, torch.Tensor] = {}
             if args.benchmark_raw_npz is not None:
-                if all(
+                if bool(getattr(getattr(eval_motion, "motion", None), "has_object", False)) and all(
                     hasattr(eval_motion, name)
                     for name in (
                         "object_pos_w",
@@ -2092,7 +2116,7 @@ def _run_eval(argv: list[str]) -> dict[str, Any]:
                         "simulator_object_pos_w",
                         "simulator_object_quat_w",
                     )
-                ) and bool(getattr(getattr(eval_motion, "motion", None), "has_object", False)):
+                ):
                     benchmark_step_metrics["object_translation_error_m"] = torch.norm(
                         eval_motion.object_pos_w - eval_motion.simulator_object_pos_w,
                         dim=-1,
@@ -3173,10 +3197,12 @@ def _build_worker_eval_argv(job: Job) -> tuple[list[str], Path, Path]:
     )
     args.extend([
         "exp:g1-29dof-wbt-w-object",
+        *([str(options["observation_preset"])] if options.get("observation_preset") else []),
+        *([str(options["reward_preset"])] if options.get("reward_preset") else []),
         "logger:disabled",
         "simulator.config.viewer.camera:fixed-camera-config",
         randomization_preset,
-        "--env-class", "ohm.rl.envs.wbt.wbt_manager_multi.WholeBodyTrackingManagerMulti",
+        "--env-class", str(options.get("env_class", "ohm.rl.envs.wbt.wbt_manager_multi.WholeBodyTrackingManagerMulti")),
         "--robot.object.object-urdf-path", str(_project_path(options["object_urdf_file"])),
         "--training.num-envs", str(num_envs),
         "--training.headless", str(headless),
@@ -3184,7 +3210,7 @@ def _build_worker_eval_argv(job: Job) -> tuple[list[str], Path, Path]:
         "--training.export-onnx", "False",
         "--simulator.config.scene.env-spacing", str(options.get("isaac_env_spacing", 2.5)),
         "--simulator.config.viewer.enable-tracking", str(options.get("viewer_enable_tracking", True)),
-        "--simulator.config.scene.ego-pointcloud.include-terrain", "False",
+        "--simulator.config.scene.ego-pointcloud.include-terrain", str(options.get("include_terrain", False)),
         "--simulator.config.scene.ego-pointcloud.include-hands", "True",
         "--simulator.config.scene.ego-pointcloud.include-foots", "False",
         "--simulator.config.randomize-object-scale", str(object_random),
@@ -3760,18 +3786,36 @@ def command_run(args: argparse.Namespace) -> int:
     if worker_limit < 1:
         raise ValueError("--num-workers must be positive.")
     result_queue: multiprocessing.Queue = multiprocessing.Queue()
-    pending = iter(jobs)
+    pending = list(jobs)
     active: dict[str, multiprocessing.Process] = {}
     job_by_key = {job.key: job for job in jobs}
     results: list[dict[str, Any]] = []
     completed: set[str] = set()
+    if args.reuse_completed:
+        for job in list(pending):
+            try:
+                _, metrics_path, _ = _build_worker_eval_argv(job)
+                metrics = _load_json(metrics_path)
+                if Path(str(metrics.get("checkpoint", ""))).resolve() != job.checkpoint.resolve():
+                    continue
+                record = _result_from_job_outputs(job, thresholds, args.include_partial)
+            except (OSError, KeyError, ValueError, TypeError):
+                continue
+            results.append(record)
+            completed.add(job.key)
+            pending.remove(job)
+            print(f"[reuse] {job.key}")
     try:
         while len(completed) < len(jobs):
-            while len(active) < worker_limit:
-                try:
-                    job = next(pending)
-                except StopIteration:
+            while len(active) < worker_limit and pending:
+                busy_gpus = {job_by_key[key].gpu for key in active}
+                next_index = next(
+                    (i for i, candidate in enumerate(pending) if candidate.gpu not in busy_gpus),
+                    None,
+                )
+                if next_index is None:
                     break
+                job = pending.pop(next_index)
                 process = multiprocessing.Process(
                     target=benchmark_worker,
                     args=(job, thresholds, args.include_partial, result_queue),
@@ -4101,6 +4145,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Recorder interval; defaults to 1.",
     )
     run_parser.add_argument("--dry-run", action="store_true")
+    run_parser.add_argument("--reuse-completed", action="store_true",
+                            help="Reuse complete worker outputs from the same checkpoint.")
     _add_threshold_args(run_parser)
     run_parser.set_defaults(func=command_run)
     recompute_parser = subparsers.add_parser("recompute", help="Recompute from saved raw NPZ traces.")

@@ -500,6 +500,16 @@ class PolicyStateBuilder:
             from ohm.distill.dp3.base_frame import simulator_torso_ang_vel_w
             channels["robot_torso_ang_vel_w"] = _numpy(simulator_torso_ang_vel_w(simulator))
         camera_pose_np = _numpy(camera_pose)
+        import os
+        if os.environ.get("OHM_AUDIT_PC") == "1":
+            from pathlib import Path
+            import sys
+            idx = getattr(self, "_audit_index", 0)
+            if idx in (0,20,60,100,150,200,300):
+                dest = Path(sys.argv[sys.argv.index("--output-dir")+1])
+                dest.mkdir(exist_ok=True, parents=True)
+                np.savez_compressed(dest/f"frame_{idx}.npz",pc=_numpy(obs_pc),pose=camera_pose_np,body=channels["robot_body_pos_w"],ref=channels["reference_body_pos_w"])
+            self._audit_index = idx+1
         metadata = _metadata(env, motion)
         body_names = [str(name) for name in metadata["body_names"]]
         actual_base_index = _find_body_index(body_names)

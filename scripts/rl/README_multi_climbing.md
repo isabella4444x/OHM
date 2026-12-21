@@ -5,7 +5,7 @@
 `WholeBodyTrackingManagerMulti`。不会自动执行 retarget/convert/contact。
 
 ```bash
-cd /root/OHM
+# Run from the repository root
 # 只检查数据、场景、参数并打印命令，不启动 Isaac Sim / RL
 bash scripts/rl/run_train_multi_climbing.sh --dry-run
 

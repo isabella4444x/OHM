@@ -140,6 +140,10 @@ def setup_isaaclab_launcher(config: ExperimentConfig | RunSimConfig, device: str
     # Independent DAgger workers must not render across all visible GPUs.
     if os.environ.get("OHM_DAGGER_SINGLE_GPU_RENDER") == "1":
         args_cli.multi_gpu = False
+        # Headless DAgger workers do not need Kit extension hot reload. Disable
+        # its file watches so concurrent workers stay below the inotify limit.
+        watcher_arg = "--/app/extensions/fsWatcherEnabled=false"
+        args_cli.kit_args = f"{getattr(args_cli, 'kit_args', '')} {watcher_arg}".strip()
 
     app_launcher = AppLauncher(args_cli)
     simulation_app = app_launcher.app

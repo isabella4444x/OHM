@@ -38,7 +38,7 @@ and object trajectories because future actual states do not yet exist.
 ## Process and train on 31985
 
 ```bash
-cd /root/OHM
+# Run from the repository root
 USE_JOINTS_CONDITION=True USE_ACTUAL_CONDITION=True USE_DEPTH=True \
   DATASET_NAME=sub7_8_largebox_torso_0904 \
   bash scripts/collect/run_process_distill_data_multi.sh

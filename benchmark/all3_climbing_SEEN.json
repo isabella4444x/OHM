@@ -1,0 +1,163 @@
+{
+  "version": 1,
+  "defaults": {
+    "env": {
+      "num_envs": 16,
+      "num_eval_steps": 2000,
+      "headless": true,
+      "video_enabled": false,
+      "randomization_mode": "none",
+      "randomize_trajectory": false,
+      "validate_trajectory": false,
+      "contact_enabled": true,
+      "benchmark_contact_force_threshold": 1,
+      "object_pointcloud_path": null,
+      "robot_pointcloud_path": "assets/robots/g1/pointclouds/main_mesh_collision_halfspherehand_links_pc.npz",
+      "requires_pointcloud": false,
+      "start_at_timestep_zero_prob": 1,
+      "trajectory_original_reference_fraction": 1,
+      "overall_noise_scale": 0,
+      "isaac_env_spacing": 5.0,
+      "include_terrain": true,
+      "observation_preset": "observation:g1-29dof-wbt",
+      "reward_preset": "reward:g1-29dof-wbt"
+    },
+    "extra_args": [
+      "--robot.object.is-terrain",
+      "True",
+      "--simulator.config.scene.ego-pointcloud.include-rigid-objects",
+      "True",
+      "--simulator.config.scene.replicate-physics",
+      "False",
+      "--obs-object-points",
+      "0",
+      "--obs-robot-points",
+      "1024",
+      "--obs-terrain-points",
+      "1024",
+      "--cond-object-points",
+      "0",
+      "--cond-terrain-points",
+      "1024"
+    ]
+  },
+  "groups": {
+    "mocap_climb_seq_4": {
+      "motion_files": [
+        "../data/retargeting/converted_res/climbing/mocap_climb_seq_4_mj.npz"
+      ],
+      "contact_files": [
+        "../data/retargeting/contact_res/climbing/mocap_climb_seq_4_mj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "data/retargeting/demo_results/g1/climbing/mocap_climb/scenes/mocap_climb_seq_4/multi_boxes_scaled_0.74_0.74_0.74_no_floor.urdf"
+      }
+    },
+    "hf_climb_16": {
+      "motion_files": [
+        "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_16_mj.npz"
+      ],
+      "contact_files": [
+        "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_16_mj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_16/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+      }
+    },
+    "hf_climb_19": {
+      "motion_files": [
+        "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_19_mj.npz"
+      ],
+      "contact_files": [
+        "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_19_mj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_19/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+      }
+    },
+    "hf_climb_15": {
+      "motion_files": [
+        "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_15_mj.npz"
+      ],
+      "contact_files": [
+        "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_15_mj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_15/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+      }
+    },
+    "hf_climb_14": {
+      "motion_files": [
+        "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_14_mj.npz"
+      ],
+      "contact_files": [
+        "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_14_mj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_14/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+      }
+    },
+    "hf_climb_28": {
+      "motion_files": [
+        "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_28_mj.npz"
+      ],
+      "contact_files": [
+        "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_28_mj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_28/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+      }
+    },
+    "hf_climb_17": {
+      "motion_files": [
+        "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_17_mj.npz"
+      ],
+      "contact_files": [
+        "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_17_mj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_17/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+      }
+    },
+    "hf_climb_24": {
+      "motion_files": [
+        "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_24_mj.npz"
+      ],
+      "contact_files": [
+        "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_24_mj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_24/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+      }
+    },
+    "mocap_climb_seq_1": {
+      "motion_files": [
+        "../data/retargeting/converted_res/climbing/mocap_climb_seq_1_mj.npz"
+      ],
+      "contact_files": [
+        "../data/retargeting/contact_res/climbing/mocap_climb_seq_1_mj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "data/retargeting/demo_results/g1/climbing/mocap_climb/scenes/mocap_climb_seq_1/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+      }
+    },
+    "hf_climb_25": {
+      "motion_files": [
+        "../data/retargeting/converted_res/climbing/hf_short15_retarget/hf_climb_25_mj.npz"
+      ],
+      "contact_files": [
+        "../data/retargeting/contact_res/climbing/hf_short15_retarget/hf_climb_25_mj.npz"
+      ],
+      "env": {
+        "object_urdf_file": "data/retargeting/demo_results/g1/climbing/hf_short15_retarget/scenes/hf_climb_25/multi_boxes_scaled_0.74_0.74_0.74.urdf"
+      }
+    }
+  },
+  "selection_note": "10 fixed original SEEN climbing motions from exps.xlsx Sheet3. Each motion uses its own box scene. The checkpoint is the point-cloud climbing student; override at benchmark run time to evaluate depth.",
+  "description": "Shared point-cloud policy | climbing | SEEN",
+  "methods": {
+    "all3_pc": {
+      "checkpoint": "../checkpoints/ohm_all3_pc_epoch0250.ckpt"
+    }
+  }
+}

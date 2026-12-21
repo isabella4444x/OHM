@@ -253,7 +253,7 @@ class IsaacSim(BaseIsaacSim):
         elif asset_root.startswith('@ohm'):
             asset_root = asset_root.replace('@ohm', get_assets_root())
         elif asset_root.startswith('@holosoma'):
-            asset_root = asset_root.replace('@holosoma', '/home/salty/holosoma/src/holosoma/holosoma')
+            asset_root = asset_root.replace('@holosoma', get_assets_root())
         urdf_path = Path(asset_root) / asset.urdf_file
         return urdf_path if urdf_path.exists() else None
 
@@ -322,6 +322,27 @@ class IsaacSim(BaseIsaacSim):
             if mesh_path.exists() and mesh_path not in seen_mesh_paths:
                 seen_mesh_paths.add(mesh_path)
                 mesh_entries.append((mesh_path, 3))
+        if not mesh_entries and root.get("name") == "four_leg_stool":
+            import tempfile
+            parts = []
+            for visual in root.findall("./link/visual"):
+                box = visual.find("geometry/box")
+                if box is None:
+                    raise ValueError("Expected a stool box")
+                origin = visual.find("origin")
+                xyz = np.fromstring(origin.get("xyz", "0 0 0"), sep=" ")
+                rpy = np.fromstring(origin.get("rpy", "0 0 0"), sep=" ")
+                tf = trimesh.transformations.euler_matrix(*rpy)
+                tf[:3, 3] = xyz
+                parts.append(trimesh.creation.box(extents=np.fromstring(box.get("size"),sep=" "),transform=tf))
+            if len(parts) != 5:
+                raise ValueError("Expected seat and four stool legs")
+            if not hasattr(self, "_stool_mesh_dir"):
+                self._stool_mesh_dir = tempfile.TemporaryDirectory(prefix="ohm_stool_pc_")
+            path = Path(self._stool_mesh_dir.name) / "stool.obj"
+            if not path.exists():
+                trimesh.util.concatenate(parts).export(str(path))
+            mesh_entries.append((path,3))
         return mesh_entries
 
     def _object_mesh_scales(self) -> dict[Path, tuple[float, float, float]]:

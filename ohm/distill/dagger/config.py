@@ -92,6 +92,10 @@ class DAggerConfig:
     # Number of sampled batches relative to newly collected transitions in
     # buffer_sample mode. Ignored in fresh mode.
     update_batches_ratio: float = 1.0
+    # Use every current-round window once; only fill a short round from older
+    # replay, then retain a fraction of student/mixed episodes for future epochs.
+    buffer_new_first: bool = False
+    buffer_retention_ratio: float = 1.0
     student_lr: float | None = 8.0e-5
 
     checkpoint_every_epochs: int = 1
@@ -197,6 +201,10 @@ class DAggerConfig:
             raise ValueError("min_episode_len_to_save must be positive")
         if self.update_batches_ratio <= 0:
             raise ValueError("update_batches_ratio must be positive")
+        if not 0.0 <= self.buffer_retention_ratio <= 1.0:
+            raise ValueError("buffer_retention_ratio must be in [0, 1]")
+        if self.buffer_new_first and self.data_mode != "buffer_sample":
+            raise ValueError("buffer_new_first requires data_mode=buffer_sample")
         if self.data_mode == "fresh" and self.bc_prefill_steps != 0:
             raise ValueError(
                 "data_mode=fresh uses only the current online collection; "

@@ -12,7 +12,7 @@ import onnxruntime as ort
 import torch
 from scipy.spatial.transform import Rotation
 
-MODEL = Path(os.environ.get('SONIC_MODEL_DIR', '/home/jinxian/GR00T-WholeBodyControl/gear_sonic_deploy/policy/release'))
+MODEL = Path(os.environ.get('SONIC_MODEL_DIR', '../GR00T-WholeBodyControl/gear_sonic_deploy/policy/release'))
 MJ_TO_IL = np.array([0,3,6,9,13,17,1,4,7,10,14,18,2,5,8,11,15,19,21,23,25,27,12,16,20,22,24,26,28])
 IL_TO_MJ = np.argsort(MJ_TO_IL)
 DEFAULT_MJ = np.array([-.312,0,0,.669,-.363,0,-.312,0,0,.669,-.363,0,0,0,0,.2,.2,0,.6,0,0,0,.2,-.2,0,.6,0,0,0],np.float32)

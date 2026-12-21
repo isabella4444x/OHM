@@ -96,7 +96,7 @@ OUTPUT=data/collect/processed/woodchair_002_w_hands/data.tar \
 WITH_BASE=True RELATIVE_POSE_TO_BASE=True PC_FRAME=cam \
 bash scripts/collect/run_process_distill_data.sh
 
-OHM_DP3_DATA=/home/salty/OHM/data/collect/processed/woodchair_002_w_hands/data.tar \
+OHM_DP3_DATA=data/collect/processed/woodchair_002_w_hands/data.tar \
 WITH_BASE=True RELATIVE_POSE_TO_BASE=True PC_FRAME=cam \
 NUM_GPUS=1 MIXED_PRECISION=no \
 bash scripts/distill/train_ddp.sh

@@ -46,6 +46,42 @@ class DAggerReplayBuffer:
         self._episode_rollout_controllers.clear()
         self._num_steps = 0
 
+    def empty_like(self) -> "DAggerReplayBuffer":
+        return DAggerReplayBuffer(self.capacity)
+
+    def retain_fraction_from(
+        self, source: "DAggerReplayBuffer", fraction: float, seed: int
+    ) -> dict[str, int | float]:
+        """Keep whole segments from a finished collection for future rounds."""
+        rng = random.Random(seed)
+        records = list(source.episode_records)
+        retained_steps = retained_episodes = 0
+        controller_steps = {name: 0 for name in ROLLOUT_CONTROLLERS}
+        controller_episodes = {name: 0 for name in ROLLOUT_CONTROLLERS}
+        # Pure expert anchors are recollected every round. Keep only states
+        # visited by the student (including teacher_mix episodes) for replay.
+        for controller in ("student", "mixed"):
+            bucket = [record for record in records if record[2] == controller]
+            rng.shuffle(bucket)
+            count = round(len(bucket) * fraction)
+            for episode, provenance, label in bucket[:count]:
+                steps = self.add_episode(
+                    episode, provenance=provenance, rollout_controller=label
+                )
+                retained_steps += steps
+                retained_episodes += 1
+                controller_steps[controller] += steps
+                controller_episodes[controller] += 1
+        return {
+            "buffer_retained_steps": retained_steps,
+            "buffer_retained_episodes": retained_episodes,
+            "buffer_retained_step_fraction": retained_steps / max(len(source), 1),
+            **{f"buffer_retained_{name}_steps": count
+               for name, count in controller_steps.items()},
+            **{f"buffer_retained_{name}_episodes": count
+               for name, count in controller_episodes.items()},
+        }
+
     @property
     def num_episodes(self) -> int:
         return len(self._episodes)
@@ -150,20 +186,18 @@ class DAggerReplayBuffer:
         pad_before = n_obs_steps - 1
         pad_after = n_action_steps - 1
 
-        candidates = self.window_candidates(
-            horizon=horizon,
-            n_obs_steps=n_obs_steps,
-            n_action_steps=n_action_steps,
-            future_cond_offsets=offsets,
-        )
-        if not candidates:
-            raise RuntimeError("DAgger replay contains no sampleable windows")
-
-        selected_windows = (
-            [self._rng.choice(candidates) for _ in range(batch_size)]
-            if windows is None
-            else list(windows)
-        )
+        if windows is None:
+            candidates = self.window_candidates(
+                horizon=horizon,
+                n_obs_steps=n_obs_steps,
+                n_action_steps=n_action_steps,
+                future_cond_offsets=offsets,
+            )
+            if not candidates:
+                raise RuntimeError("DAgger replay contains no sampleable windows")
+            selected_windows = [self._rng.choice(candidates) for _ in range(batch_size)]
+        else:
+            selected_windows = list(windows)
         if not selected_windows:
             raise ValueError("windows must not be empty when explicitly supplied")
         if windows is not None and len(selected_windows) != batch_size:

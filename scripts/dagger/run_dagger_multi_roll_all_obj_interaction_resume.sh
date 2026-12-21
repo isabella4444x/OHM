@@ -8,7 +8,7 @@ export EXPERT_WORKER_MODE="${EXPERT_WORKER_MODE:-across_groups}"
 # Uses the filtered V2 expert groups and their matching objects/motions.
 # No delegation to another training shell script.
 # Example: CUDA_VISIBLE_DEVICES=0,1,2,3 NUM_WORKERS=4 \
-#   RESUME_PATH=/home/jinxian/Data/OHM_data/logs/dagger/2026.10.27/11.26.10_all_obj_interaction/checkpoints/latest.ckpt \
+#   RESUME_PATH=logs/dagger/2026.10.27/11.26.10_all_obj_interaction/checkpoints/latest.ckpt \
 #   RESUME_EPOCH_FROM=150 NUM_EPOCHS=250 \
 #   bash scripts/dagger/run_dagger_multi_roll_all_obj_interaction_resume.sh
 # Each group binds one RL checkpoint, an object and motion_files in JSON.
@@ -50,7 +50,7 @@ esac
 
 # Checkpoint owns the student architecture. LOAD_CKPT and STUDENT_CHECKPOINT
 # are accepted as aliases; RESUME_PATH takes precedence.
-RESUME_PATH="${RESUME_PATH:-${LOAD_CKPT:-${STUDENT_CHECKPOINT:-/home/jinxian/Data/OHM_data/logs/dagger/2026.10.27/11.26.10_all_obj_interaction/checkpoints/latest.ckpt}}}"
+RESUME_PATH="${RESUME_PATH:-${LOAD_CKPT:-${STUDENT_CHECKPOINT:-logs/dagger/2026.10.27/11.26.10_all_obj_interaction/checkpoints/latest.ckpt}}}"
 [[ -f "$RESUME_PATH" ]] || { echo "Missing resume checkpoint: $RESUME_PATH" >&2; exit 1; }
 STUDENT_CHECKPOINT="$(realpath "$RESUME_PATH")"
 RESUME_OPTIMIZER="${RESUME_OPTIMIZER:-True}"

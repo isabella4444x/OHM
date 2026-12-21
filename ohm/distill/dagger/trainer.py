@@ -5,8 +5,10 @@ from __future__ import annotations
 from collections import defaultdict
 import copy
 import json
+import os
 from pathlib import Path
 import random
+import shutil
 import time
 from typing import Any, Callable
 
@@ -1310,13 +1312,66 @@ class DAggerTrainer:
             "video_path": video_path,
         }
 
-    def update_student(self, new_steps: int) -> dict[str, float | int]:
-        if len(self.replay) < max(self.cfg.batch_size, self.cfg.min_buffer_size_before_training):
+    def update_student(
+        self,
+        new_steps: int,
+        *,
+        current_replay: DAggerReplayBuffer | None = None,
+        target_steps: int = 0,
+    ) -> dict[str, float | int]:
+        available_steps = len(self.replay) + (len(current_replay) if current_replay is not None else 0)
+        if available_steps < max(self.cfg.batch_size, self.cfg.min_buffer_size_before_training):
             return {
                 "num_update_batches": 0,
                 "num_train_samples": 0,
             }
-        if self.cfg.data_mode == "fresh":
+        if current_replay is not None:
+            current = current_replay.window_candidates(
+                horizon=self.horizon,
+                n_obs_steps=self.n_obs_steps,
+                n_action_steps=self.n_action_steps,
+                future_cond_offsets=self.future_cond_offsets,
+            )
+            rng = random.Random(int(self.cfg.seed) + 1_000_003 * int(self.global_step + 1))
+            rng.shuffle(current)
+            current_available_windows = len(current)
+            # A single completed vector wave may greatly exceed the requested
+            # transition budget. Update on new windows up to that budget and
+            # retain every collected episode in replay for later epochs.
+            if int(target_steps) > 0:
+                current = current[: int(target_steps)]
+            batch_windows = [
+                (current_replay, current[start : start + int(self.cfg.batch_size)])
+                for start in range(0, len(current), int(self.cfg.batch_size))
+            ]
+            historical_count = 0
+            shortfall = max(0, int(target_steps) - len(current))
+            if shortfall > 0 and len(self.replay) > 0:
+                historical = self.replay.window_candidates(
+                    horizon=self.horizon,
+                    n_obs_steps=self.n_obs_steps,
+                    n_action_steps=self.n_action_steps,
+                    future_cond_offsets=self.future_cond_offsets,
+                )
+                if historical:
+                    groups = getattr(self.replay, "_episode_groups", None)
+                    by_group: dict[str, list[tuple[int, int]]] = {}
+                    for window in historical:
+                        eid = window[0]
+                        group = groups[eid] if groups is not None else "all"
+                        by_group.setdefault(group, []).append(window)
+                    selected_history = []
+                    for _ in range(shortfall):
+                        group = rng.choice(list(by_group))
+                        selected_history.append(rng.choice(by_group[group]))
+                    historical_count = len(selected_history)
+                    batch_windows.extend(
+                        (self.replay, selected_history[start : start + int(self.cfg.batch_size)])
+                        for start in range(0, historical_count, int(self.cfg.batch_size))
+                    )
+            num_batches = len(batch_windows)
+            train_sampling = "current_round_once_then_historical_shortfall"
+        elif self.cfg.data_mode == "fresh":
             candidates = self.replay.window_candidates(
                 horizon=self.horizon,
                 n_obs_steps=self.n_obs_steps,
@@ -1365,15 +1420,19 @@ class DAggerTrainer:
         controller_sample_counts: dict[str, int] = defaultdict(int)
         sampled_offline_windows = 0
         sampled_online_windows = 0
-        for selected_windows in tqdm(
+        for selected in tqdm(
             batch_windows, desc="DAgger update", leave=False
         ):
+            if current_replay is not None:
+                source_replay, selected_windows = selected
+            else:
+                source_replay, selected_windows = self.replay, selected
             this_batch_size = (
                 len(selected_windows)
                 if selected_windows is not None
                 else int(self.cfg.batch_size)
             )
-            batch = self.replay.sample_batch(
+            batch = source_replay.sample_batch(
                 this_batch_size,
                 horizon=self.horizon,
                 n_obs_steps=self.n_obs_steps,
@@ -1467,6 +1526,11 @@ class DAggerTrainer:
             "bc_loss": mean_loss,
             "action_mse": mean_action_mse,
         }
+        if current_replay is not None:
+            metrics["train_current_windows"] = len(current)
+            metrics["train_current_available_windows"] = current_available_windows
+            metrics["train_historical_windows"] = historical_count
+            metrics["train_target_steps"] = int(target_steps)
         if sampled_offline_windows > 0:
             metrics["train_offline_windows"] = sampled_offline_windows
         if sampled_online_windows > 0:
@@ -1959,15 +2023,32 @@ class DAggerTrainer:
                     # Fresh-data semantics: train only this round's rollout.
                     # No episode/window survives from prior epochs.
                     self.replay.clear()
+                current_replay = (
+                    self.replay.empty_like()
+                    if self.cfg.data_mode == "buffer_sample" and self.cfg.buffer_new_first
+                    else None
+                )
                 collection = (
-                    self.collection_round(epoch, self.replay)
+                    self.collection_round(
+                        epoch, current_replay if current_replay is not None else self.replay
+                    )
                     if self.collection_round is not None
                     else self.collect_epoch(epoch)
                 )
                 update_steps = int(collection["collected_steps"])
                 if epoch == start_epoch and bootstrap_steps is None:
                     update_steps += prefilled
-                update = self.update_student(update_steps)
+                update = self.update_student(
+                    update_steps,
+                    current_replay=current_replay,
+                    target_steps=int(collection.get("collection_target_steps", 0)),
+                )
+                if current_replay is not None:
+                    update.update(self.replay.retain_fraction_from(
+                        current_replay,
+                        float(self.cfg.buffer_retention_ratio),
+                        int(self.cfg.seed) + epoch,
+                    ))
                 evaluation: dict[str, float | int | str | None] = {}
                 eval_interval = int(self.cfg.eval_interval_epochs)
                 saved_latest_for_eval = False
@@ -2087,7 +2168,17 @@ class DAggerTrainer:
                 if not saved_latest_for_eval:
                     self._save(epoch=epoch, name="latest.ckpt")
                 if (epoch + 1) % int(self.cfg.checkpoint_every_epochs) == 0:
-                    self._save(epoch=epoch, name=f"epoch={epoch + 1:04d}.ckpt")
+                    # latest.ckpt was saved just above. Link it into a durable
+                    # epoch snapshot without writing another ~1 GB model.
+                    latest = self.output_dir / "checkpoints" / "latest.ckpt"
+                    snapshot = self.output_dir / "checkpoints" / f"epoch={epoch + 1:04d}.ckpt"
+                    temporary = snapshot.with_suffix(snapshot.suffix + ".tmp")
+                    temporary.unlink(missing_ok=True)
+                    try:
+                        os.link(latest, temporary)
+                    except OSError:
+                        shutil.copy2(latest, temporary)
+                    temporary.replace(snapshot)
                 if self.cfg.data_mode == "fresh":
                     self.replay.clear()
         except BaseException as exc:

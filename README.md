@@ -81,16 +81,33 @@ print(torch.__version__, torch.cuda.get_device_name(0))
 PYTHON
 ```
 
-### Assets and data
+### Assets, motions and weights
 
-The files required by the examples below are not yet available for download.
+From a clean checkout, download both releases with the Hugging Face CLI.
+Set `HF_OWNER` to the publisher's account or organization. If access is
+restricted, run `hf auth login` with an authorized account first.
 
-- [ ] **TODO** Upload `assets/` (robot, object and scene models) and add the download link.
-- [ ] **TODO** Upload `data/` (motion data) and add the download link.
+```bash
+: "${HF_OWNER:?Set HF_OWNER to the release publisher}"
+hf download "$HF_OWNER/OHM-Data" --repo-type dataset --local-dir ../ohm-data
+hf download "$HF_OWNER/OHM-G1" --local-dir ../ohm-model
+bash benchmark/install_all3.sh ../ohm-data ../ohm-model
+```
 
-If you already have these files, place or symlink both directories at the repository root.
-Use a writable `logs/` directory for checkpoints. Keep the same shell for
-RL and collection so the motion and object settings carry over.
+The installer verifies the five SHA-256 hashes before extraction. For manual
+installation, unpack all four ZIPs at the repository root and copy the model
+to the path below. The benchmark subset includes 97 paired motion and contact
+files. It excludes raw human datasets, training logs and individual RL experts.
+With the simulator installed, skip to [Benchmark](#benchmark) for inference.
+
+| Path | Contents |
+| --- | --- |
+| `assets/` | G1 meshes, object and scene assets, and point clouds |
+| `data/retargeting/` | Converted motions, contact labels and climbing terrain files |
+| `data/generated_new/` | Generated clips and their matching labels |
+| `checkpoints/ohm_all3_pc_epoch0250.ckpt` | Shared point-cloud student, epoch 250, EMA weights for inference |
+
+Use a writable `logs/` directory. Run commands from the repository root.
 
 ## 1. Retargeting
 
@@ -138,9 +155,57 @@ For [sitting](scripts/rl/run_train_multi_sitting.sh) and
 [climbing](scripts/rl/run_train_multi_climbing.sh), use the task-specific
 launchers to pair the reference motions with their support geometry.
 
-## 3. Distill a visuomotor policy
+## 3. Train one point-cloud policy across all three tasks
 
-### Offline behavior cloning
+Activate `hssim`. Edit the expert checkpoint and configuration paths in the
+[training groups](scripts/dagger/expert_groups_all3_seen.json) and
+[smoke groups](scripts/dagger/expert_groups_all3_smoke.json) to match your RL runs.
+Keep each expert paired with its motions, contacts and scene. Online DAgger
+collects its own rollouts. It does not require an offline BC dataset.
+
+```bash
+# Check arguments and file paths without starting Isaac Sim.
+bash scripts/dagger/run_all3_seen_pc.sh --dry-run
+
+# Run one short epoch with all three tasks before a full run.
+CUDA_VISIBLE_DEVICES=0 bash scripts/dagger/run_all3_seen_pc.sh smoke
+
+# Use a new output directory for each independent run.
+CUDA_VISIBLE_DEVICES=0,1 OUTPUT_DIR=logs/dagger/all3_pc NUM_EPOCHS=250 \
+  bash scripts/dagger/run_all3_seen_pc.sh
+```
+
+The full run rotates through 25 expert groups covering 57 SEEN motions
+(40 object interaction, 10 climbing, 7 sitting). Each epoch selects two
+groups per task. By default each GPU runs one worker with 40 environments.
+The launcher saves checkpoints every 10 epochs and evaluates every 20.
+
+To resume after 100 completed epochs, keep the original output directory
+and its full training checkpoint `checkpoints/epoch=0100.ckpt`.
+Replay starts empty on restart. The inference download cannot resume training.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 OUTPUT_DIR=logs/dagger/all3_pc NUM_EPOCHS=250 \
+  bash scripts/dagger/run_all3_seen_pc.sh resume 100
+```
+
+## Benchmark
+
+Use the six manifests in `benchmark/all3_<task>_<split>.json`.
+The launcher defaults to the epoch 250 weights above. To evaluate another
+student, set `CHECKPOINT` to its path. Use a separate output directory for
+each run to avoid mixing results.
+
+```bash
+bash benchmark/run_all3_pc.sh object_interaction SEEN --dry-run
+GPUS=0 bash benchmark/run_all3_pc.sh sitting UNSEEN --video
+GPUS=0,1 bash benchmark/run_all3_pc.sh all all
+```
+
+Results go to `results/benchmark/all3_pc_<timestamp>/<task>/<split>/`.
+A dry run only checks the evaluation plan. Keep SEEN and UNSEEN results separate.
+
+## Optional baseline — offline behavior cloning
 
 Set `CHECKPOINT` to the expert file from step 2. The collector defaults to a
 largebox experiment, so keep the three exported variables from step 2 set.
@@ -162,23 +227,3 @@ configuration matching its observations and reference representation.
 read -r -p "Processed dataset directory name: " DATASET_NAME
 CONFIG_NAME=train_ohm_dp3_joint_relative NUM_GPUS=1 bash scripts/distill/train_ddp.sh
 ```
-
-### Online multi-expert DAgger
-
-DAgger collects states visited by the student, queries the corresponding
-experts for action labels, and updates one student across groups. Prepare a
-[manifest](scripts/dagger/expert_groups_all_obj_interaction_V2.json) with one
-entry per available expert. Match each checkpoint to its object URDF and
-training motions. The full example requires multiple experts.
-
-```bash
-EXPERT_GROUPS=scripts/dagger/expert_groups_all_obj_interaction_V2.json \
-  bash scripts/dagger/run_dagger_multi_roll_all_obj_interaction.sh
-```
-
-Check the student configuration and normalization dataset before launching.
-To initialize from offline training, set `STUDENT_CHECKPOINT` to a compatible
-student checkpoint and match `STUDENT_CONFIG_NAME` to its architecture.
-Runs are written under `logs/dagger/`. Use the
-[evaluation launcher](scripts/distill/run_eval_distill_multi.sh) with the
-student checkpoint and held-out motions.

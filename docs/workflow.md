@@ -27,7 +27,7 @@ python -m ohm.retarget.cli visualize data/retarget_data/wbt/lafan/walk.npz
 Run the editable retargeting example:
 
 ```bash
-bash scripts/retarget/run_omomo_retarget.sh
+bash scripts/retarget/run_omomo_batch_retarget_obj_interact.sh
 ```
 
 The full retargeting workflow has two outputs:
@@ -75,21 +75,31 @@ Object-interaction clips additionally contain `object_pos_w`,
 robot-only clips in separate directories.
 
 ```bash
-bash scripts/rl/run_g1_wbt_train.sh
+bash scripts/rl/run_train_multi_trajs_randomization.sh
 ```
 
-## 3. Collect Rollouts
+## 3. Shared online DAgger
 
-Rollout collection will connect directly to the real WBT environment,
-observation manager, and loaded expert policy.
+Start with the [training instructions](../README.md#3-train-one-point-cloud-policy-across-all-three-tasks).
+The [shared launcher](../scripts/dagger/run_all3_seen_pc.sh) sets the task
+schedule and passes its options to the common argument builder in
+`run_dagger_multi_roll_all_obj_interaction.sh`. Use the shared launcher
+for joint training.
 
-Each episode stores:
+In `teacher_mix`, 30% of environments follow the expert throughout the
+episode. The remaining environments use a teacher probability that starts
+at 0.95 and decays by a factor of 0.98 per epoch to a floor of 0.25.
+Collection stops after one episode per environment. Updates use current
+rollouts first and draw from replay to fill remaining batches.
 
-- `observation`: deployable proprioception without privileged reference state.
-- `condition`: a reference-motion token.
-- `action`: the expert action.
+## 4. Evaluate the student
 
-## 4. Distill
+Follow the [benchmark instructions](../README.md#benchmark).
+Check the scene and point cloud in a short run before evaluating all splits.
+Use the motion and contact files paired in each manifest, including generated
+UNSEEN clips. Keep the sitting termination settings in the evaluation launcher.
+
+## Optional offline distillation
 
 The processed tar stores deployable proprioception and segmented camera point
 clouds, retargeted `motion_condition`, object/terrain condition point clouds,
@@ -98,10 +108,4 @@ DP3 policy encodes point clouds before diffusion-policy training.
 
 ```bash
 bash scripts/distill/train_ddp.sh
-```
-
-## 5. Deploy
-
-```bash
-bash scripts/play/run_g1_wbt_policy.sh
 ```

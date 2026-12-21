@@ -1,0 +1,159 @@
+{
+  "version": 2,
+  "description": "Shared point-cloud policy | sitting | SEEN",
+  "defaults": {
+    "env": {
+      "num_envs": 8,
+      "num_eval_steps": 400,
+      "headless": true,
+      "video_enabled": false,
+      "randomization_mode": "none",
+      "randomize_trajectory": false,
+      "validate_trajectory": false,
+      "contact_enabled": true,
+      "benchmark_contact_force_threshold": 1,
+      "requires_pointcloud": false,
+      "start_at_timestep_zero_prob": 1.0,
+      "trajectory_original_reference_fraction": 1.0,
+      "overall_noise_scale": 0.0,
+      "robot_pointcloud_path": "assets/robots/g1/pointclouds/main_mesh_collision_halfspherehand_links_pc.npz",
+      "observation_preset": "observation:g1-29dof-wbt",
+      "reward_preset": "reward:g1-29dof-wbt",
+      "env_class": "ohm.rl.envs.wbt.wbt_pointcloud_manager_multi.WholeBodyTrackingPointCloudManagerMulti",
+      "include_terrain": true,
+      "isaac_env_spacing": 4.0
+    },
+    "extra_args": [
+      "--robot.object.is-terrain",
+      "True",
+      "--simulator.config.scene.ego-pointcloud.include-robot-all",
+      "True",
+      "--simulator.config.scene.ego-pointcloud.include-rigid-objects",
+      "True",
+      "--simulator.config.scene.replicate-physics",
+      "False",
+      "--obs-object-points",
+      "1024",
+      "--obs-robot-points",
+      "1024",
+      "--obs-terrain-points",
+      "0",
+      "--cond-object-points",
+      "1024",
+      "--cond-terrain-points",
+      "0"
+    ]
+  },
+  "groups": {
+    "CMU_SitHighStoolStandUp_13_01_mj_fps50_seen_clip": [
+      {
+        "name": "same_stool",
+        "motion_files": [
+          "../data/generated_new/sitting/converted_res/CMU_SitHighStoolStandUp_13_01_mj_fps50_seen_clip.npz"
+        ],
+        "contact_files": [
+          "../data/generated_new/sitting/contact_res/CMU_SitHighStoolStandUp_13_01_mj_fps50_seen_clip.npz"
+        ],
+        "env": {
+          "object_urdf_file": "assets/scenes/sitting/CMU_SitHighStoolStandUp_13_01_mj_fps50/four_leg_stool.urdf",
+          "object_pointcloud_path": "assets/scenes/sitting/CMU_SitHighStoolStandUp_13_01_mj_fps50/four_leg_stool_pc.npz"
+        }
+      }
+    ],
+    "CMU_SitStepStool_13_04_mj_fps50_seen_clip": [
+      {
+        "name": "same_stool",
+        "motion_files": [
+          "../data/generated_new/sitting/converted_res/CMU_SitStepStool_13_04_mj_fps50_seen_clip.npz"
+        ],
+        "contact_files": [
+          "../data/generated_new/sitting/contact_res/CMU_SitStepStool_13_04_mj_fps50_seen_clip.npz"
+        ],
+        "env": {
+          "object_urdf_file": "assets/scenes/sitting/CMU_SitStepStool_13_04_mj_fps50/four_leg_stool/four_leg_stool.urdf",
+          "object_pointcloud_path": "assets/scenes/sitting/CMU_SitStepStool_13_04_mj_fps50/four_leg_stool/four_leg_stool_pc.npz"
+        }
+      }
+    ],
+    "CMU_SitStepStoolStandUp_13_05_mj_fps50_seen_clip": [
+      {
+        "name": "same_stool",
+        "motion_files": [
+          "../data/generated_new/sitting/converted_res/CMU_SitStepStoolStandUp_13_05_mj_fps50_seen_clip.npz"
+        ],
+        "contact_files": [
+          "../data/generated_new/sitting/contact_res/CMU_SitStepStoolStandUp_13_05_mj_fps50_seen_clip.npz"
+        ],
+        "env": {
+          "object_urdf_file": "assets/scenes/sitting/CMU_SitStepStoolStandUp_13_05_mj_fps50/four_leg_stool/four_leg_stool.urdf",
+          "object_pointcloud_path": "assets/scenes/sitting/CMU_SitStepStoolStandUp_13_05_mj_fps50/four_leg_stool/four_leg_stool_pc.npz"
+        }
+      }
+    ],
+    "CMU_SitHighStoolStandUp_13_01_mj_fps50_seen_aug_000": [
+      {
+        "name": "same_stool",
+        "motion_files": [
+          "../data/generated_new/sitting/converted_res/CMU_SitHighStoolStandUp_13_01_mj_fps50_seen_aug_000.npz"
+        ],
+        "contact_files": [
+          "../data/generated_new/sitting/contact_res/CMU_SitHighStoolStandUp_13_01_mj_fps50_seen_aug_000.npz"
+        ],
+        "env": {
+          "object_urdf_file": "assets/scenes/sitting/CMU_SitHighStoolStandUp_13_01_mj_fps50/four_leg_stool.urdf",
+          "object_pointcloud_path": "assets/scenes/sitting/CMU_SitHighStoolStandUp_13_01_mj_fps50/four_leg_stool_pc.npz"
+        }
+      }
+    ],
+    "CMU_SitHighStoolStandUp_13_01_mj_fps50_seen_aug_001": [
+      {
+        "name": "same_stool",
+        "motion_files": [
+          "../data/generated_new/sitting/converted_res/CMU_SitHighStoolStandUp_13_01_mj_fps50_seen_aug_001.npz"
+        ],
+        "contact_files": [
+          "../data/generated_new/sitting/contact_res/CMU_SitHighStoolStandUp_13_01_mj_fps50_seen_aug_001.npz"
+        ],
+        "env": {
+          "object_urdf_file": "assets/scenes/sitting/CMU_SitHighStoolStandUp_13_01_mj_fps50/four_leg_stool.urdf",
+          "object_pointcloud_path": "assets/scenes/sitting/CMU_SitHighStoolStandUp_13_01_mj_fps50/four_leg_stool_pc.npz"
+        }
+      }
+    ],
+    "CMU_SitHighStoolStandUp_13_01_mj_fps50_seen_aug_002": [
+      {
+        "name": "same_stool",
+        "motion_files": [
+          "../data/generated_new/sitting/converted_res/CMU_SitHighStoolStandUp_13_01_mj_fps50_seen_aug_002.npz"
+        ],
+        "contact_files": [
+          "../data/generated_new/sitting/contact_res/CMU_SitHighStoolStandUp_13_01_mj_fps50_seen_aug_002.npz"
+        ],
+        "env": {
+          "object_urdf_file": "assets/scenes/sitting/CMU_SitHighStoolStandUp_13_01_mj_fps50/four_leg_stool.urdf",
+          "object_pointcloud_path": "assets/scenes/sitting/CMU_SitHighStoolStandUp_13_01_mj_fps50/four_leg_stool_pc.npz"
+        }
+      }
+    ],
+    "CMU_SitStepStoolStandUp_13_05_mj_fps50_seen_aug_000": [
+      {
+        "name": "same_stool",
+        "motion_files": [
+          "../data/generated_new/sitting/converted_res/CMU_SitStepStoolStandUp_13_05_mj_fps50_seen_aug_000.npz"
+        ],
+        "contact_files": [
+          "../data/generated_new/sitting/contact_res/CMU_SitStepStoolStandUp_13_05_mj_fps50_seen_aug_000.npz"
+        ],
+        "env": {
+          "object_urdf_file": "assets/scenes/sitting/CMU_SitStepStoolStandUp_13_05_mj_fps50/four_leg_stool/four_leg_stool.urdf",
+          "object_pointcloud_path": "assets/scenes/sitting/CMU_SitStepStoolStandUp_13_05_mj_fps50/four_leg_stool/four_leg_stool_pc.npz"
+        }
+      }
+    ]
+  },
+  "methods": {
+    "all3_pc": {
+      "checkpoint": "../checkpoints/ohm_all3_pc_epoch0250.ckpt"
+    }
+  }
+}

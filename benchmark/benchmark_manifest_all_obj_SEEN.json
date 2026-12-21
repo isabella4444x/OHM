@@ -28,158 +28,158 @@
       "0"
     ]
   },
-  "checkpoint": "/home/jinxian/OHM/logs/dagger/2026.10.27/11.26.10_all_obj_interaction/checkpoints/best.ckpt",
+  "checkpoint": "../logs/dagger/2026.10.27/11.26.10_all_obj_interaction/checkpoints/best.ckpt",
   "groups": {
     "largebox_multi_30seq": {
       "motion_files": [
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub10_largebox_014_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub8_largebox_042_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub7_largebox_045_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub7_largebox_046_mj_w_obj.npz"
+        "../data/retargeting/converted_res/object_interaction/sub10_largebox_014_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub8_largebox_042_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub3_largebox_003_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub7_largebox_045_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub7_largebox_046_mj_w_obj.npz"
       ],
       "contact_files": [
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub10_largebox_014_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub8_largebox_042_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub3_largebox_003_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub7_largebox_045_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub7_largebox_046_mj_w_obj.npz"
+        "../data/retargeting/contact_res/object_interaction/sub10_largebox_014_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub8_largebox_042_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub3_largebox_003_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub7_largebox_045_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub7_largebox_046_mj_w_obj.npz"
       ],
       "env": {
-        "object_urdf_file": "/home/jinxian/Data/OHM_data/assets/objects/largebox/largebox.urdf"
+        "object_urdf_file": "assets/objects/largebox/largebox.urdf"
       }
     },
     "largetable_multi_15seq": {
       "motion_files": [
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub1_largetable_051_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub1_largetable_055_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub3_largetable_019_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub3_largetable_021_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub1_largetable_054_mj_w_obj.npz"
+        "../data/retargeting/converted_res/object_interaction/sub1_largetable_051_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub1_largetable_055_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub3_largetable_019_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub3_largetable_021_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub1_largetable_054_mj_w_obj.npz"
       ],
       "contact_files": [
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub1_largetable_051_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub1_largetable_055_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub3_largetable_019_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub3_largetable_021_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub1_largetable_054_mj_w_obj.npz"
+        "../data/retargeting/contact_res/object_interaction/sub1_largetable_051_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub1_largetable_055_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub3_largetable_019_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub3_largetable_021_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub1_largetable_054_mj_w_obj.npz"
       ],
       "env": {
-        "object_urdf_file": "/home/jinxian/Data/OHM_data/assets/objects/largetable/largetable.urdf"
+        "object_urdf_file": "assets/objects/largetable/largetable.urdf"
       }
     },
     "smallbox_multi_21seq": {
       "motion_files": [
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub4_smallbox_046_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub4_smallbox_045_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub10_smallbox_021_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub8_smallbox_046_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub10_smallbox_029_mj_w_obj.npz"
+        "../data/retargeting/converted_res/object_interaction/sub4_smallbox_046_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub4_smallbox_045_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub10_smallbox_021_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub8_smallbox_046_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub10_smallbox_029_mj_w_obj.npz"
       ],
       "contact_files": [
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub4_smallbox_046_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub4_smallbox_045_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub10_smallbox_021_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub8_smallbox_046_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub10_smallbox_029_mj_w_obj.npz"
+        "../data/retargeting/contact_res/object_interaction/sub4_smallbox_046_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub4_smallbox_045_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub10_smallbox_021_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub8_smallbox_046_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub10_smallbox_029_mj_w_obj.npz"
       ],
       "env": {
-        "object_urdf_file": "/home/jinxian/Data/OHM_data/assets/objects/smallbox/smallbox.urdf"
+        "object_urdf_file": "assets/objects/smallbox/smallbox.urdf"
       }
     },
     "smalltable_multi_14seq": {
       "motion_files": [
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub3_smalltable_019_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub6_smalltable_032_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub6_smalltable_035_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub6_smalltable_030_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub6_smalltable_034_mj_w_obj.npz"
+        "../data/retargeting/converted_res/object_interaction/sub3_smalltable_019_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub6_smalltable_032_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub6_smalltable_035_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub6_smalltable_030_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub6_smalltable_034_mj_w_obj.npz"
       ],
       "contact_files": [
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub3_smalltable_019_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub6_smalltable_032_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub6_smalltable_035_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub6_smalltable_030_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub6_smalltable_034_mj_w_obj.npz"
+        "../data/retargeting/contact_res/object_interaction/sub3_smalltable_019_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub6_smalltable_032_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub6_smalltable_035_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub6_smalltable_030_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub6_smalltable_034_mj_w_obj.npz"
       ],
       "env": {
-        "object_urdf_file": "/home/jinxian/Data/OHM_data/assets/objects/smalltable/smalltable.urdf"
+        "object_urdf_file": "assets/objects/smalltable/smalltable.urdf"
       }
     },
     "suitcase_multi_14seq": {
       "motion_files": [
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub1_suitcase_002_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub1_suitcase_001_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub5_suitcase_003_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub1_suitcase_003_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub4_suitcase_003_mj_w_obj.npz"
+        "../data/retargeting/converted_res/object_interaction/sub1_suitcase_002_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub1_suitcase_001_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub5_suitcase_003_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub1_suitcase_003_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub4_suitcase_003_mj_w_obj.npz"
       ],
       "contact_files": [
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub1_suitcase_002_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub1_suitcase_001_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub5_suitcase_003_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub1_suitcase_003_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub4_suitcase_003_mj_w_obj.npz"
+        "../data/retargeting/contact_res/object_interaction/sub1_suitcase_002_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub1_suitcase_001_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub5_suitcase_003_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub1_suitcase_003_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub4_suitcase_003_mj_w_obj.npz"
       ],
       "env": {
-        "object_urdf_file": "/home/jinxian/Data/OHM_data/assets/objects/suitcase/suitcase.urdf"
+        "object_urdf_file": "assets/objects/suitcase/suitcase.urdf"
       }
     },
     "trashcan_multi_22seq": {
       "motion_files": [
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub2_trashcan_010_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub6_trashcan_006_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub7_trashcan_008_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub7_trashcan_007_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub8_trashcan_008_mj_w_obj.npz"
+        "../data/retargeting/converted_res/object_interaction/sub2_trashcan_010_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub6_trashcan_006_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub7_trashcan_008_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub7_trashcan_007_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub8_trashcan_008_mj_w_obj.npz"
       ],
       "contact_files": [
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub2_trashcan_010_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub6_trashcan_006_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub7_trashcan_008_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub7_trashcan_007_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub8_trashcan_008_mj_w_obj.npz"
+        "../data/retargeting/contact_res/object_interaction/sub2_trashcan_010_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub6_trashcan_006_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub7_trashcan_008_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub7_trashcan_007_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub8_trashcan_008_mj_w_obj.npz"
       ],
       "env": {
-        "object_urdf_file": "/home/jinxian/Data/OHM_data/assets/objects/trashcan/trashcan.urdf"
+        "object_urdf_file": "assets/objects/trashcan/trashcan.urdf"
       }
     },
     "whitechair_lift_multi_21seq": {
       "motion_files": [
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub10_whitechair_006_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub6_whitechair_002_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub4_whitechair_000_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub7_whitechair_004_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub5_whitechair_003_mj_w_obj.npz"
+        "../data/retargeting/converted_res/object_interaction/sub10_whitechair_006_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub6_whitechair_002_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub4_whitechair_000_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub7_whitechair_004_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub5_whitechair_003_mj_w_obj.npz"
       ],
       "contact_files": [
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub10_whitechair_006_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub6_whitechair_002_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub4_whitechair_000_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub7_whitechair_004_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub5_whitechair_003_mj_w_obj.npz"
+        "../data/retargeting/contact_res/object_interaction/sub10_whitechair_006_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub6_whitechair_002_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub4_whitechair_000_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub7_whitechair_004_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub5_whitechair_003_mj_w_obj.npz"
       ],
       "env": {
-        "object_urdf_file": "/home/jinxian/Data/OHM_data/assets/objects/whitechair/whitechair.urdf"
+        "object_urdf_file": "assets/objects/whitechair/whitechair.urdf"
       }
     },
     "suitcase_lift_multi_20seq": {
       "motion_files": [
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub1_suitcase_071_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub8_suitcase_009_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub5_suitcase_043_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub1_suitcase_072_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/converted_res/object_interaction/sub5_suitcase_046_mj_w_obj.npz"
+        "../data/retargeting/converted_res/object_interaction/sub1_suitcase_071_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub8_suitcase_009_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub5_suitcase_043_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub1_suitcase_072_mj_w_obj.npz",
+        "../data/retargeting/converted_res/object_interaction/sub5_suitcase_046_mj_w_obj.npz"
       ],
       "contact_files": [
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub1_suitcase_071_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub8_suitcase_009_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub5_suitcase_043_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub1_suitcase_072_mj_w_obj.npz",
-        "/home/jinxian/Data/OHM_data/data/retargeting/contact_res/object_interaction/sub5_suitcase_046_mj_w_obj.npz"
+        "../data/retargeting/contact_res/object_interaction/sub1_suitcase_071_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub8_suitcase_009_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub5_suitcase_043_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub1_suitcase_072_mj_w_obj.npz",
+        "../data/retargeting/contact_res/object_interaction/sub5_suitcase_046_mj_w_obj.npz"
       ],
       "env": {
-        "object_urdf_file": "/home/jinxian/Data/OHM_data/assets/objects/suitcase/suitcase.urdf"
+        "object_urdf_file": "assets/objects/suitcase/suitcase.urdf"
       }
     }
   },

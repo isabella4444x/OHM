@@ -222,7 +222,7 @@ class IsaacSim(BaseSimulator):
         elif asset_root.startswith("@ohm/"):
             asset_root = asset_root.replace("@ohm", get_asset_root())
         elif asset_root.startswith("@holosoma/"):
-            asset_root = asset_root.replace("@holosoma", "/home/salty/holosoma/src/holosoma/holosoma")
+            asset_root = asset_root.replace("@holosoma", get_asset_root())
 
         robot_rigid_props = sim_utils.RigidBodyPropertiesCfg(
             disable_gravity=False,

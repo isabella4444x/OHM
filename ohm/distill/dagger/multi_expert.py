@@ -52,8 +52,8 @@ def load_groups(path, *, project_root, num_envs):
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', name) or name in names:
             raise ValueError(f'Invalid or duplicate group name: {name!r}')
         names.add(name)
-        if g.get('task_type', 'object_interaction') not in {'object_interaction', 'climbing'}:
-            raise ValueError('Supported task types: object_interaction, climbing')
+        if g.get('task_type', 'object_interaction') not in {'object_interaction', 'climbing', 'sitting'}:
+            raise ValueError('Supported task types: object_interaction, climbing, sitting')
         g['expert_checkpoint'] = file(g['expert_checkpoint'])
         g['object_urdf'] = file(g['object_urdf'])
         motions = g.get('motion_files')
@@ -82,13 +82,28 @@ def load_groups(path, *, project_root, num_envs):
 
 def select_motions(group, *, seed, epoch, group_index):
     indices = list(range(len(group['motion_files'])))
+    if group.get("task_type") == "object_interaction" and group.get("motions_per_epoch") == 2 and len(indices)==5 and os.getenv("OHM_ROTATE_SEEN")=="1":
+        random.Random(seed + group_index).shuffle(indices)
+        start = 2*(epoch//4)
+        return [indices[(start+i)%5] for i in range(2)]
     random.Random(seed + 1_000_003 * (epoch + 1) + 10007 * group_index).shuffle(indices)
     count = group['motions_per_epoch'] or len(indices)
     return indices[:count]
 
 
 def group_overrides(base, group, indices):
+    task_type = group.get('task_type', 'object_interaction')
     owned = {MOTION, CONTACT, OBJECT, ENV}
+    scene = '--simulator.config.scene.ego-pointcloud.'
+    aug = '--command.setup-terms.motion-command.params.motion-config.randomize-trajectory'
+    overrides = {}
+    if task_type in ('sitting','climbing'):
+        overrides = {scene+'include-terrain':'True',scene+'include-rigid-objects':'True',
+                     '--simulator.config.randomize-object-scale':'False'}
+        if task_type == 'sitting':
+            overrides[aug]='False'
+            overrides['--simulator.config.scene.replicate-physics']='False'
+        owned.update(overrides)
     if 'env_spacing' in group:
         owned.add('--simulator.config.scene.env-spacing')
     result, skip = [], False
@@ -100,17 +115,19 @@ def group_overrides(base, group, indices):
             skip = '=' not in token
             continue
         result.append(token)
-    env_class = (
-        'ohm.rl.envs.wbt.wbt_pointcloud_manager_multi.WholeBodyTrackingPointCloudManagerMulti'
-        if group.get('task_type') == 'climbing'
-        else 'ohm.rl.envs.wbt.wbt_manager_multi.WholeBodyTrackingManagerMulti'
-    )
+    env_class = {
+        'climbing': 'ohm.rl.envs.wbt.wbt_pointcloud_manager_multi.WholeBodyTrackingPointCloudManagerMulti',
+        'sitting': 'ohm.rl.envs.wbt.wbt_pointcloud_manager_multi.WholeBodyTrackingPointCloudManagerMulti',
+        'object_interaction': 'ohm.rl.envs.wbt.wbt_manager_multi.WholeBodyTrackingManagerMulti',
+    }[task_type]
     result += [ENV, env_class,
                OBJECT, group['object_urdf'],
                MOTION, repr([group['motion_files'][i] for i in indices]),
                CONTACT, repr([group['contact_files'][i] for i in indices])]
-    if group.get('task_type') == 'climbing':
+    if task_type in {'climbing', 'sitting'}:
         result += ['--robot.object.is_terrain', 'True']
+    for flag,value in overrides.items():
+        result += [flag,value]
     if 'env_spacing' in group:
         result += ['--simulator.config.scene.env-spacing', str(group['env_spacing'])]
     return result
@@ -136,6 +153,34 @@ class GroupedReplayBuffer(DAggerReplayBuffer):
         for buffer in self.groups.values():
             buffer.clear()
         self._episode_groups = []
+
+    def empty_like(self):
+        return GroupedReplayBuffer(self.capacity, 42, list(self.groups))
+
+    def retain_fraction_from(self, source, fraction, seed):
+        if set(source.groups) != set(self.groups):
+            raise ValueError("Replay groups differ between collection and history")
+        retained_steps = retained_episodes = 0
+        controller_totals = {
+            f"buffer_retained_{controller}_{unit}": 0
+            for controller in ("expert", "student", "mixed", "offline")
+            for unit in ("steps", "episodes")
+        }
+        for index, name in enumerate(self.groups):
+            stats = self.groups[name].retain_fraction_from(
+                source.groups[name], fraction, seed + index
+            )
+            retained_steps += int(stats["buffer_retained_steps"])
+            retained_episodes += int(stats["buffer_retained_episodes"])
+            for key in controller_totals:
+                controller_totals[key] += int(stats[key])
+        self.refresh()
+        return {
+            "buffer_retained_steps": retained_steps,
+            "buffer_retained_episodes": retained_episodes,
+            "buffer_retained_step_fraction": retained_steps / max(len(source), 1),
+            **controller_totals,
+        }
 
     def add_episode(self, *args, **kwargs):
         raise RuntimeError("Add episodes to the matching expert-group partition")
@@ -184,7 +229,25 @@ def make_rounds(*, api, trainer, args, dagger_cfg, expert_overrides, groups):
         return local
 
     def collect(epoch, replay):
-        active = list(range(len(groups))) if args.expert_schedule == 'all' or epoch < 0 else [epoch % len(groups)]
+        if args.expert_schedule == 'all' or epoch < 0:
+            active = list(range(len(groups)))
+        elif args.expert_schedule == 'balanced_tasks':
+            active = []
+            for task in ('sitting','climbing','object_interaction'):
+                ids = [i for i,g in enumerate(groups) if g.get('task_type') == task]
+                if not ids:
+                    raise ValueError('Missing task: '+task)
+                count = min(2,len(ids))
+                active.extend(ids[(epoch*count+k)%len(ids)] for k in range(count))
+        elif args.expert_schedule == 'round_robin_2':
+            active = [(2 * epoch + offset) % len(groups) for offset in range(min(2, len(groups)))]
+        elif args.expert_schedule == 'alternating_half':
+            # Alternate disjoint halves; every group is collected over two epochs.
+            half = (len(groups) + 1) // 2
+            start = (epoch % 2) * half
+            active = list(range(start, min(start + half, len(groups))))
+        else:
+            active = [epoch % len(groups)]
         results = {}
         mode = os.environ.get('EXPERT_WORKER_MODE', 'within_group')
         if mode not in {'within_group', 'across_groups'}:
@@ -277,15 +340,55 @@ def make_rounds(*, api, trainer, args, dagger_cfg, expert_overrides, groups):
         return merged
 
     def evaluate(epoch):
-        results = {}
-        for index, group in enumerate(groups):
+        devices = list(dagger_cfg.worker_devices)
+        parallel = os.environ.get("OHM_PARALLEL_EVAL") == "1" and len(devices) > 1
+
+        def run_group(index, device=None):
+            group = groups[index]
             local = group_args(group, index)
-            # Evaluate every configured motion, even when training samples a subset.
-            if len(group['motion_files']) > local.num_envs:
-                local.num_envs = len(group['motion_files'])
-            evaluator = api.make_isolated_evaluation_round(args=local, dagger_cfg=dagger_cfg,
-                expert_overrides=group_overrides(expert_overrides, group, list(range(len(group['motion_files'])))))
-            results[group['name']] = evaluator(epoch)
+            local.num_envs = max(local.num_envs, len(group["motion_files"]))
+            cfg = dagger_cfg
+            if device is not None:
+                local.device = device
+                local.num_workers = 1
+                local.worker_device = [device]
+                cfg = replace(cfg, num_workers=1, worker_devices=(device,))
+            evaluator = api.make_isolated_evaluation_round(
+                args=local, dagger_cfg=cfg,
+                expert_overrides=group_overrides(expert_overrides, group, list(range(len(group["motion_files"])))))
+            print(f"[Eval] epoch={epoch+1} group={group['name']} device={device or local.device}", flush=True)
+            return evaluator(epoch)
+
+        if parallel:
+            if len(set(devices)) != len(devices):
+                raise ValueError("Parallel evaluation requires distinct worker devices")
+            pending = Queue()
+            for index in range(len(groups)):
+                pending.put(index)
+            stop = Event()
+
+            def run_device(device):
+                completed = {}
+                while not stop.is_set():
+                    try:
+                        index = pending.get_nowait()
+                    except Empty:
+                        break
+                    try:
+                        completed[index] = run_group(index, device)
+                    except BaseException:
+                        stop.set()
+                        raise
+                return completed
+
+            ordered = {}
+            with ThreadPoolExecutor(max_workers=len(devices)) as pool:
+                futures = [pool.submit(run_device, device) for device in devices]
+                for future in futures:
+                    ordered.update(future.result())
+            results = {g["name"]: ordered[i] for i,g in enumerate(groups)}
+        else:
+            results = {g["name"]: run_group(i) for i,g in enumerate(groups)}
         merged = {'eval/groups': results}
         for key in ('eval/success_rate', 'eval/completion_ratio', 'eval/mean_return'):
             merged[key] = sum(float(m[key]) for m in results.values()) / len(results)
